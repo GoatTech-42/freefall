@@ -74,7 +74,6 @@ export interface Provider {
   key_account: string | null
   default_model: string
   key_hint: string
-  recipient: string | null
 }
 
 export interface Settings {
@@ -92,6 +91,7 @@ export interface Settings {
   auto_start_brain: boolean
   launch_at_login: boolean
   update_daily: boolean
+  consent_given: boolean
   consent_recipients: string[]
   private_app: string
   drive_consent: boolean

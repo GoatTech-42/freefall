@@ -92,6 +92,8 @@ impl BackendFactory for OsFactory {
             hooks: RunHooks {
                 target: real.target.unwrap_or(FAKE_TARGET),
                 user_events: freefall_linux::user_monitor(monitor),
+                consent: None,
+                owner_token: None,
             },
         })
     }
@@ -130,6 +132,8 @@ impl BackendFactory for OsFactory {
             hooks: RunHooks {
                 target: target.unwrap_or(FAKE_TARGET),
                 user_events: Box::new(move || monitor.drain()),
+                consent: None,
+                owner_token: None,
             },
         })
     }

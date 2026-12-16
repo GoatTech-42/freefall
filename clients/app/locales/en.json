@@ -243,5 +243,7 @@
   "drive.revoke": "Turn Drive mode off",
   "drive.on": "Drive mode is allowed.",
   "drive.off": "Drive mode is off.",
-  "error.drive_owner": "Drive mode needs the brain Freefall started itself. Turn on Start the brain automatically in Settings."
+  "error.drive_owner": "Drive mode needs the brain Freefall started itself. Turn on Start the brain automatically in Settings.",
+  "pill.consent.title": "Freefall asks before sending your screen",
+  "pill.accept": "Accept"
 }

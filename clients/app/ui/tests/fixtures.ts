@@ -5,13 +5,13 @@ import type { Settings, SettingsView } from '../src/types'
 export const settings = (over: Partial<Settings> = {}): Settings => ({
   language: '', onboarded: true, onboarding_step: 'agent', provider: 'demo', model: '', default_mode: 'dry-run',
   talk_shortcut: 'ctrl+space', voice_on: false, voice_rate: 0.5, stt: '', stt_language: '', auto_start_brain: true,
-  launch_at_login: false, update_daily: false, consent_recipients: [], private_app: '', drive_consent: false, ...over,
+  launch_at_login: false, update_daily: false, consent_given: true, consent_recipients: [], private_app: '', drive_consent: false, ...over,
 })
 
 export const providers = [
-  { id: 'openai', name: 'OpenAI', vendor: 'openai', key_account: 'OPENAI_API_KEY', default_model: 'gpt', key_hint: '', recipient: 'OpenAI' },
-  { id: 'chatgpt', name: 'ChatGPT plan', vendor: 'chatgpt', key_account: null, default_model: 'default', key_hint: '', recipient: 'OpenAI, through your Codex CLI' },
-  { id: 'demo', name: 'Demo', vendor: 'fake', key_account: null, default_model: 'demo', key_hint: '', recipient: null },
+  { id: 'openai', name: 'OpenAI', vendor: 'openai', key_account: 'OPENAI_API_KEY', default_model: 'gpt', key_hint: '', },
+  { id: 'chatgpt', name: 'ChatGPT plan', vendor: 'chatgpt', key_account: null, default_model: 'default', key_hint: '', },
+  { id: 'demo', name: 'Demo', vendor: 'fake', key_account: null, default_model: 'demo', key_hint: '', },
 ]
 
 export const view = (over: Partial<SettingsView> = {}, s: Partial<Settings> = {}): SettingsView => ({

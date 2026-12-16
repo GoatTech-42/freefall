@@ -11,8 +11,8 @@ extracted and run under a virtual display only.
 
 ```
 sha256sum --check SHA256SUMS
-sudo apt install ./Freefall_0.2.0_amd64.deb        # Debian, Ubuntu
-sudo dnf install ./Freefall-0.2.0-1.x86_64.rpm     # Fedora
+sudo apt install ./Freefall_0.3.0_amd64.deb        # Debian, Ubuntu
+sudo dnf install ./Freefall-0.3.0-1.x86_64.rpm     # Fedora
 chmod +x Freefall*.AppImage && ./Freefall*.AppImage
 ```
 
@@ -32,7 +32,7 @@ Limits:
 ## Windows (MSI, NSIS)
 
 ```
-Get-FileHash .\Freefall_0.2.0_x64_en-US.msi -Algorithm SHA256     # compare with SHA256SUMS
+Get-FileHash .\Freefall_0.3.0_x64_en-US.msi -Algorithm SHA256     # compare with SHA256SUMS
 ```
 
 Windows SmartScreen warns about unsigned installers: choose More info, then Run anyway, only after the checksum

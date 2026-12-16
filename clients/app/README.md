@@ -136,15 +136,23 @@ headless binaries set none of it and behave as before.
   explanation (it uses the real mouse and keyboard; touching them stops the steps and lets go of held keys; Esc
   twice stops everything; risky actions still ask). Revoking stops a Drive task at once. The bridge refuses Drive
   without consent (`drive_gated`); the bare CLIs still refuse it.
-- Owner proof: the brain grants Drive only to the app that started it. The app starts its brain with a random
-  owner token in its environment only, every session presents a nonce and an HMAC-SHA256 proof, and the client
-  trusts nothing (no frame, no audio) until the brain's session.created carries the brain's proof. Without the
+- Owner proof: the brain grants Drive only to the app that started it. This is the client core's own owner
+  handshake (`clients/core/src/owner.rs`, `ClientConfig::owner_token`, 0.3.0): the app starts its brain with a
+  random owner token in its environment only, every session sends a nonce and an HMAC-SHA256 proof, and the
+  client sends and acts on nothing until the brain's session.created carries the brain's proof. Without the
   brain the app started (a brain you run yourself, auto-start off) Drive is refused with an explanation
-  (`drive_owner`). Brains the app starts now serve only the app.
+  (`drive_owner`). The launcher also probes the port as the command-line clients do: a Freefall brain there is
+  used, another program is never talked to and the app's brain moves to the next free port.
+- Consent before the first frame: also the client core's (`consent.rs`, `disclosure.rs`, 0.3.0). Real runs
+  name who receives the screen from the brain's own session.created (planner, safety check, speech service) and
+  ask before any frame; the question appears on the confirm pill (Accept or Cancel, no answer in two minutes is
+  no) and the answer is kept in `~/.freefall/client-consent.json`, shared with the command-line clients. The
+  disclosure page in onboarding and Settings names the planner's company with the same code and writes the same
+  file. `--fake` runs ask nothing and keep nothing.
 - Linux X11: `XTestInput` now tracks what the agent holds, leaves it out of the "user holds a modifier"
   check, and lets go on takeover, Esc twice and a failed post. Before, a held Shift stayed down.
-- Tests: bridge and owner proof against the real brain and a stand-in that verifies the proof with the brain's
-  own HMAC; `clients/linux/scripts/e2e.sh` runs Drive against the GTK fixture under Xvfb with XTest (click only
+- Tests: bridge, owner proof and consent against the real brain and a stand-in that verifies the proof with the
+  brain's own HMAC; `clients/linux/scripts/e2e.sh` runs Drive against the GTK fixture under Xvfb with XTest (click only
   with consent, takeover and Esc twice release Shift). User input in those tests is injected into the session
   (XTest events are always the agent's), the real XInput2 monitor and its tagging are covered separately.
 - Windows Drive: written, type-checked only.

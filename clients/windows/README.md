@@ -12,12 +12,20 @@ freefall-windows --fake ...      # fake backends, any OS: nothing captured or to
 
 Dry-run is the default. Full screen is the default capture scope; `--private
 APP` (the executable name, e.g. `notepad`) binds the session to the topmost
-running instance of that app (pid plus process creation time). The client
-prints what it shares before the first frame, and Windows draws its yellow
-capture border around it while the run lasts. `--private WindowsTerminal` is
-refused: its tabs can hold other programs, so the agent could see or type into
-the wrong one. Start a shell in a console window of its own (`conhost.exe
-powershell`) and name the shell. Esc twice stops everything.
+running instance of that app (pid plus process creation time). Background
+mode needs `--private APP`: it only acts on the bound app, and a full-screen
+session binds none. The client prints what it shares before the first
+frame, and Windows draws its yellow capture border around it while the run
+lasts. `--private WindowsTerminal` is refused: its tabs can hold other
+programs, so the agent could see or type into the wrong one. Start a shell in
+a console window of its own (`conhost.exe powershell`) and name the shell.
+A Store app is found by its own executable (`Notepad`, `CalculatorApp`), not by
+ApplicationFrameHost, which draws every Store app's frame:
+`--private ApplicationFrameHost` is refused for that reason. When no window
+matches, the error lists the visible windows it considered (title, executable
+file name, and why each did not count); titles can name your files, so edit
+them before sharing that list.
+Esc twice stops everything.
 
 Command results and replies go to stdout. The exit status is 0 when the task
 is done, when you stopped it with Esc twice, or when there was no `--text`
@@ -40,7 +48,7 @@ $env:CARGO_TARGET_DIR = "C:\ft"
 | Part | Windows API | Decisions (tested on any OS) |
 |---|---|---|
 | Process identity, window list | `OpenProcess` + `GetProcessTimes` (exited processes refused), `EnumWindows`, `IsWindowVisible`, `IsIconic`, `DWMWA_CLOAKED`, `DWMWA_EXTENDED_FRAME_BOUNDS` | `winlist.rs` |
-| Capture, full screen | Windows.Graphics.Capture monitor item, D3D11 staging readback, WIC JPEG | `frame.rs` (crop, downscale to 1920 wide) |
+| Capture, full screen | Windows.Graphics.Capture monitor item, D3D11 staging readback, WIC JPEG | `frame.rs` (crop, fit the longer edge to 1920) |
 | Capture, Private mode | one capture item per top-level window of the target, composited on black; no window or a failed window capture means no frame; `Frame.owner` is the target | `frame.rs` (composite), `winlist.rs` (paint order) |
 | Accessibility | `IUIAutomation`, `ElementFromHandleBuildCache` on the target's windows, one cache request (control view, subtree) | `uia.rs` (`to_ax`, rect mapping, re-locating an element) |
 | Secure fields | `IsPassword` cached; the value is never in the cache request and is read afterwards for plain fields only, never for a password field or under one; a password field is never acted on by element | `uia.rs` (`reads_value`, `plan_act`) |
@@ -95,16 +103,15 @@ appeared in any tree, every read and frame was the fixture's, a full-screen
 frame is a JPEG of the primary display, and the hooks turn the user's Esc
 twice into a stop while ignoring the agent's own tagged Esc.
 
-## What has never run on real Windows
+## Windows CI coverage
 
-Everything under `src/win/`, the fixture app and `tests/e2e_windows.rs` have
-only been type-checked (`make check-windows`); there was no Windows machine
-and the `windows-latest` CI job is waiting on GitHub Actions billing. The
-first run there is the real test of: capture (monitor and per-window, the
-first-frame wait, resize handling), the WIC JPEG settings, the UIA cache
-request and pattern calls, posted background messages, SendInput, the hooks,
-the fixture's element numbering, and the MSI. The OS-neutral modules listed
-above are fully tested on macOS.
+The [CI workflow](../../.github/workflows/ci.yml) runs Clippy and the Rust
+client tests on a Windows runner, then the desktop end-to-end tests against
+the fixture app: capture, UI Automation and the hooks. The separate `msi` job
+builds the installer, then installs, checks and removes it.
+
+Try the release on your own setup and report differences, especially for
+particular apps, Windows versions and display configurations.
 
 ## Packaging
 
@@ -126,9 +133,49 @@ and `freefall-windows` both work by name in a new terminal (public #1105).
   stops it when the run ends; the brain also exits when the client's pipe to
   it closes. If the brain exits before it listens, never listens, or dies
   during the run, the error ends with the brain's own output, one `brain:`
-  line each. A brain that already listens is used as is. `--fake` never
-  starts one (it is the Start menu entry's check), and a client outside an
-  install adds how to start a brain to "cannot reach the brain".
+  line each. `--fake` never starts one (it is the Start menu entry's check),
+  and a client outside an install adds how to start a brain to "cannot reach
+  the brain".
+
+- **The brain proves it is ours.** A brain the client or the Start menu entry
+  starts gets a fresh 32-byte owner token in `FREEFALL_OWNER_TOKEN` (the
+  entry makes it with the bundled Python). Every client run sends a fresh
+  nonce and HMAC-SHA256(token, "freefall owner app\n" + nonce) in
+  `session.create` and needs HMAC-SHA256(token, "freefall owner brain\n" +
+  nonce) back in `session.created`: the Mac app's handshake. Until then the
+  client acts on nothing the brain sends (no command, element table or
+  confirmation reply), and without it the run stops with "brain not
+  verified" before any frame. The token never crosses the socket. If another
+  program (not a Freefall brain) holds the asked port, the client starts its
+  brain on the next free one, up to 10 ports on. A brain started by hand
+  (`freefall-brain.cmd`, no token) is used as it is, and the run prints
+  "brain not verified: this launch did not start the brain".
+
+- **A second launch.** A brain started with a token serves only the
+  Freefall that started it. A second Start menu launch, or
+  `freefall-windows` in a terminal, while that brain runs is refused by
+  it: the client says "another Freefall is running ... Close that Freefall
+  first (on Windows, the "Freefall brain" window on the taskbar)" and exits
+  3, and the Start menu entry prints "Freefall is already running" at once
+  instead of waiting a minute for a second brain that cannot get the port.
+  If the first launch's brain window was closed, `freefall-windows` starts
+  its own brain with a fresh token.
+
+- **Keys and hosted services.** The brain the client or the Start menu entry
+  starts keeps the keys set in the shell (that is where the planner's key
+  lives on Windows), but runs with `serve --only-named-hosted`: the safety
+  check and speech-to-text use a hosted model only when you named one
+  (`decider` / `stt` in the brain's config file, `FREEFALL_DECIDER` /
+  `FREEFALL_STT`, or `--decider` / `--stt` to `freefall-brain.cmd`).
+  Otherwise the safety check is the offline `local` checker and push to talk
+  is off, even with `OPENAI_API_KEY` set, and the brain prints a `note:`
+  saying so (public #1250). Every run then prints which hosted services the
+  brain sends the screen, text or audio to, from its `session.created`, for
+  example `hosted services the brain sends screen, text or audio to:
+  Anthropic (planner)`. A self-hosted server is named when its
+  `FREEFALL_<VENDOR>_BASE_URL` in this shell is not loopback; an
+  OpenAI-compatible server without one is named as "set in the brain's
+  config". `freefall-brain.cmd` run by hand does not add the flag.
 
 - **What a user sees.** The installer shows the license, its progress and a
   last page that says where Freefall was installed and that it is in the
@@ -143,6 +190,18 @@ and `freefall-windows` both work by name in a new terminal (public #1105).
   dry-run. `cmd.exe` runs both launchers, so no new program ships for them;
   the build writes them with CRLF line ends. Apps and features lists Freefall
   with links to the project and its issues, and removes it.
+- **Package check.** Before installing anything, the `msi` CI job and the
+  release job run `scripts/ci/check_msi.py tables` on the built MSI. It reads
+  the MSI's own database and fails unless it ships `freefall.cmd`, both
+  `freefall-brain.cmd` copies, the client, the brain's `python.exe` and
+  `LICENSE.txt`, the Start menu entry running `freefall.cmd`, the PATH entry,
+  the setup pages and the upgrade code. The v0.2.0 MSI had no launchers, no
+  Start menu entry and no setup pages (public #1440, #1462). The same script
+  runs locally with msitools: `python3 scripts/ci/check_msi.py tables <msi>`.
+- **No Visual C++ runtime needed.** The client links the C runtime in
+  (`+crt-static`): a clean Windows has no Visual C++ runtime, and the
+  v0.2.0 client needed `VCRUNTIME140.dll`. The CI runners have that runtime,
+  so the build checks the client's imports (`check_msi.py imports`) instead.
 - **Install check.** The `msi` CI job and the release job run
   `packaging/check-msi.ps1` on the runner after the build. It installs the
   MSI silently and checks the Apps and features entry (name, version,

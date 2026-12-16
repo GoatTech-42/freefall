@@ -16,7 +16,7 @@ cannot be checked from Linux (its resource build needs `llvm-rc`). Nothing has r
 | Feature | macOS (Swift) | Windows | Linux X11 | Linux Wayland | Note |
 |---|---|---|---|---|---|
 | Brain launcher: starts the bundled or venv brain on loopback, stops it on quit | I | I | **Y** | I | Real `serve` started and stopped in tests; also from a deb's resource folder |
-| Owner proof: the app's brain serves only the app; Drive honoured only from it | I | I | **Y** | I | HMAC checked against the brain's own; real brain refuses a session without proof |
+| Owner proof: the app's brain serves only the app; Drive honoured only from it | I | I | **Y** | I | The client core's handshake (0.3.0); the real brain refuses a session without proof; stand-in verifies with the brain's own HMAC |
 | Tray / menu-bar icon | I | I | P | I | Created without error; no tray host under Xvfb, so not seen |
 | Popover: ask, modes, task list, Stop, brain status | I | I | **Y** | I | Seen under Xvfb with IPC, CSP and capabilities; Vitest |
 | Dry-run and Guide through the app | I | I | **Y** | I | Real brain with the fake model; fake backends |

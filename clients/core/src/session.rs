@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use crate::backend::{AxAction, Backends};
 use crate::lines::{self, Line};
 use crate::media::{self, MediaKind};
-use crate::owner::OwnerAuth;
+use crate::owner;
 use crate::plan::{self, Mapping};
 use crate::privacy::{self, CaptureScope, FrameGuard, TargetBinding};
 use crate::protocol::*;
@@ -33,6 +33,10 @@ pub struct ClientConfig {
     /// `platform` in session.create (macos, windows, linux): the brain plans
     /// ctrl shortcuts on Windows and Linux. From the client name by default.
     pub platform: Option<String>,
+    /// The token the launcher started the brain with. Set: `start` sends
+    /// the owner proof and fails unless the brain proves the same token, so
+    /// nothing is captured for a program that only holds the port.
+    pub owner_token: Option<String>,
 }
 
 impl ClientConfig {
@@ -44,7 +48,38 @@ impl ClientConfig {
             drive_consent: false,
             confirm: ConfirmPolicy::Deny,
             platform: platform_of(client_name).map(str::to_string),
+            owner_token: None,
         }
+    }
+}
+
+/// `start` with an owner token, when the brain did not prove it holds it.
+pub const NOT_OURS: &str = "brain not verified: the program at the brain's address did not prove it is the brain \
+     this launch started, so nothing was sent. Another program may hold the port; close Freefall and start it again";
+
+/// The brain's close reason when it serves only the app that started it
+/// (in the brain's server/__init__.py).
+const OWNER_ONLY_REASON: &str = "serves only the app that started it";
+
+/// Said instead of a bare close when another Freefall's brain holds the port.
+pub const ANOTHER_FREEFALL: &str = "another Freefall is running, and its brain serves only the Freefall that started it, \
+     so this run sent nothing. Close that Freefall first (on Windows, the \"Freefall brain\" window on the taskbar), \
+     then start Freefall again";
+
+fn closed(reason: Option<String>) -> String {
+    match reason {
+        Some(r) => format!("brain closed the session: {r}"),
+        None => "brain closed the session".into(),
+    }
+}
+
+/// A session refused because another Freefall started the brain gets the
+/// plain words; any other error stays as it is.
+fn another_freefall(error: String) -> String {
+    if error.contains(OWNER_ONLY_REASON) {
+        ANOTHER_FREEFALL.into()
+    } else {
+        error
     }
 }
 
@@ -124,8 +159,6 @@ pub struct Client<T: Transport> {
     pending: Vec<(String, Instant)>,
     /// Where the bound app's password fields were at the last element table (frame pixels).
     secure: Vec<[i64; 4]>,
-    /// Proves this app started the brain (only then may the brain allow Drive).
-    owner: Option<Box<dyn OwnerAuth>>,
     /// Push-to-talk audio from the app (voice sessions).
     audio: Option<AudioSource>,
     audio_seq: u32,
@@ -164,7 +197,6 @@ impl<T: Transport> Client<T> {
             answers: None,
             pending: Vec::new(),
             secure: Vec::new(),
-            owner: None,
             audio: None,
             audio_seq: 0,
             audio_error: None,
@@ -211,7 +243,7 @@ impl<T: Transport> Client<T> {
         {
             displays[..=index].rotate_right(1);
         }
-        let create = SessionCreate {
+        let mut create = SessionCreate {
             client: self.cfg.client_name.clone(),
             displays,
             modes,
@@ -228,27 +260,49 @@ impl<T: Transport> Client<T> {
             owner_nonce: None,
             owner_proof: None,
         };
-        let mut create = create;
-        let nonce = self.owner.as_mut().map(|o| o.nonce());
-        if let (Some(o), Some(n)) = (self.owner.as_ref(), nonce.as_ref()) {
-            create.owner_proof = Some(o.app_proof(n));
-            create.owner_nonce = Some(n.clone());
+        let mut expected = None;
+        if let Some(token) = &self.cfg.owner_token {
+            let nonce = owner::random_hex()?;
+            create.owner_proof = Some(owner::proof(token, owner::Role::App, &nonce));
+            expected = Some(owner::proof(token, owner::Role::Brain, &nonce));
+            create.owner_nonce = Some(nonce);
         }
         self.send(ev::SESSION_CREATE, &create)?;
         let deadline = Instant::now() + timeout;
-        while Instant::now() < deadline {
-            if let Some(BrainEvent::SessionCreated(c)) = self.pump(deadline - Instant::now())? {
-                // A brain that cannot prove it holds the token is not the one this app
-                // started: nothing is sent to it.
-                if let (Some(o), Some(n)) = (self.owner.as_ref(), nonce.as_ref())
-                    && !c.owner_proof.as_deref().is_some_and(|p| o.brain_proof_ok(n, p))
-                {
-                    return Err("the brain did not prove it is the one this app started".into());
+        let Some(expected) = expected else {
+            while Instant::now() < deadline {
+                let event = self.pump(deadline - Instant::now()).map_err(another_freefall)?;
+                if let Some(BrainEvent::SessionCreated(c)) = event {
+                    return Ok(c);
                 }
-                return Ok(c);
             }
+            return Err("no session.created from the brain".into());
+        };
+        // Until the brain proves the token, nothing it sends is acted on:
+        // only session.created is read and every other event is dropped (no
+        // command runs, no element table or confirmation reply goes out), as
+        // in the Mac app. A brain started with a token closes a session that
+        // does not prove it; one that does not answer is no more ours.
+        while Instant::now() < deadline {
+            let text = match self.t.recv(deadline - Instant::now()) {
+                Ok(None) | Ok(Some(Incoming::Binary(_))) => continue,
+                Ok(Some(Incoming::Text(t))) => t,
+                Ok(Some(Incoming::Closed)) => {
+                    let why = closed(self.t.close_reason());
+                    return Err(another_freefall(format!("{NOT_OURS} ({why})")));
+                }
+                Err(e) => return Err(format!("{NOT_OURS} ({e})")),
+            };
+            let Ok(BrainEvent::SessionCreated(c)) = BrainEvent::parse(&text) else {
+                continue;
+            };
+            if !c.owner_proof.as_deref().is_some_and(|p| owner::matches(p, &expected)) {
+                return Err(NOT_OURS.into());
+            }
+            self.handle(&BrainEvent::SessionCreated(c.clone()))?;
+            return Ok(c);
         }
-        Err("no session.created from the brain".into())
+        Err(format!("{NOT_OURS} (no session.created from the brain)"))
     }
 
     pub fn send_text(&mut self, text: &str) -> Result<(), String> {
@@ -368,7 +422,7 @@ impl<T: Transport> Client<T> {
             // Only when nothing has arrived: a stop already sent comes first.
             None => return self.run_queue().map(|_| None),
             Some(Incoming::Binary(_)) => return Ok(None), // agent voice: not in this skeleton
-            Some(Incoming::Closed) => return Err("brain closed the session".into()),
+            Some(Incoming::Closed) => return Err(closed(self.t.close_reason())),
             Some(Incoming::Text(t)) => t,
         };
         let event = BrainEvent::parse(&text)?;
@@ -473,11 +527,6 @@ impl<T: Transport> Client<T> {
     /// Where the user's answers to confirmations (policy Ask) come from.
     pub fn set_answer_source(&mut self, source: AnswerSource) {
         self.answers = Some(source);
-    }
-
-    /// Present the owner proof in `session.create` and require the brain's.
-    pub fn set_owner(&mut self, owner: Box<dyn OwnerAuth>) {
-        self.owner = Some(owner);
     }
 
     /// Where push-to-talk audio comes from (a voice session).

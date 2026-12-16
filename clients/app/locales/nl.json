@@ -243,5 +243,7 @@
   "drive.revoke": "Besturen uitzetten",
   "drive.on": "Besturen is toegestaan.",
   "drive.off": "Besturen staat uit.",
-  "error.drive_owner": "Besturen heeft de brain nodig die Freefall zelf heeft gestart. Zet Brain automatisch starten aan in Instellingen."
+  "error.drive_owner": "Besturen heeft de brain nodig die Freefall zelf heeft gestart. Zet Brain automatisch starten aan in Instellingen.",
+  "pill.consent.title": "Freefall vraagt toestemming voordat het je scherm verstuurt",
+  "pill.accept": "Akkoord"
 }

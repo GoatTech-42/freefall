@@ -17,8 +17,6 @@ pub struct Provider {
     pub default_model: &'static str,
     /// Where to get a key, plain words (a hint, never opened by the app).
     pub key_hint: &'static str,
-    /// Who receives the screen and the request when this provider plans.
-    pub recipient: Option<&'static str>,
 }
 
 impl Provider {
@@ -36,7 +34,6 @@ pub const PROVIDERS: &[Provider] = &[
         key_account: Some("OPENROUTER_API_KEY"),
         default_model: "google/gemini-3.1-flash-lite",
         key_hint: "One key for many models: openrouter.ai/keys",
-        recipient: Some("OpenRouter and the model's company"),
     },
     Provider {
         id: "openai",
@@ -45,7 +42,6 @@ pub const PROVIDERS: &[Provider] = &[
         key_account: Some("OPENAI_API_KEY"),
         default_model: "gpt-6-luna",
         key_hint: "platform.openai.com/api-keys",
-        recipient: Some("OpenAI"),
     },
     Provider {
         id: "anthropic",
@@ -54,7 +50,6 @@ pub const PROVIDERS: &[Provider] = &[
         key_account: Some("ANTHROPIC_API_KEY"),
         default_model: "claude-haiku-5-5",
         key_hint: "console.anthropic.com/settings/keys",
-        recipient: Some("Anthropic"),
     },
     Provider {
         id: "gemini",
@@ -63,7 +58,6 @@ pub const PROVIDERS: &[Provider] = &[
         key_account: Some("GEMINI_API_KEY"),
         default_model: "gemini-3.1-flash-lite",
         key_hint: "aistudio.google.com/apikey",
-        recipient: Some("Google"),
     },
     Provider {
         id: "deepseek",
@@ -72,7 +66,6 @@ pub const PROVIDERS: &[Provider] = &[
         key_account: Some("DEEPSEEK_API_KEY"),
         default_model: "deepseek-flash",
         key_hint: "platform.deepseek.com/api_keys",
-        recipient: Some("DeepSeek"),
     },
     Provider {
         id: "local",
@@ -81,7 +74,6 @@ pub const PROVIDERS: &[Provider] = &[
         key_account: None,
         default_model: "qwen2.5vl:7b",
         key_hint: "Runs on this computer with Ollama, no key needed",
-        recipient: None,
     },
     Provider {
         id: "chatgpt",
@@ -90,7 +82,6 @@ pub const PROVIDERS: &[Provider] = &[
         key_account: None,
         default_model: "default",
         key_hint: "Uses your own Codex CLI (codex login), no API key",
-        recipient: Some("OpenAI, through your Codex CLI"),
     },
     Provider {
         id: "demo",
@@ -99,7 +90,6 @@ pub const PROVIDERS: &[Provider] = &[
         key_account: None,
         default_model: "demo",
         key_hint: "A scripted model for a first look: no key, no network",
-        recipient: None,
     },
 ];
 

@@ -166,3 +166,17 @@ describe('PillApp', () => {
     expect(w.text()).toContain('Nu')
   })
 })
+
+describe('PillApp consent', () => {
+  it('the first-frame consent of a real run uses Accept and its own title', async () => {
+    const { api, push } = fakeApi()
+    const w = mount(PillApp, { props: { api } })
+    await flushPromises()
+    push({ confirm: { confirm_id: 'consent', summary: 'Freefall sends your screen to Anthropic', countdown_s: 60 }, rev: 1 })
+    await flushPromises()
+    expect(w.text()).toContain('Freefall asks before sending your screen')
+    expect(w.get('[data-action="now"]').text()).toBe('Accept')
+    await w.get('[data-action="now"]').trigger('click')
+    expect(api.confirmAnswer).toHaveBeenCalledWith('consent', true)
+  })
+})

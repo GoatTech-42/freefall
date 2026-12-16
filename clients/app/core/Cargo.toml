@@ -14,11 +14,6 @@ serde_json.workspace = true
 # OS credential store: Keychain, Credential Manager, Secret Service (pure Rust
 # D-Bus, so no libdbus at build time). Keys never leave it except as the
 # brain's environment.
-# Owner proof of the brain this app starts (HMAC-SHA256) and its token from the OS CSPRNG.
-# Versions already in the lock through other crates; pinned exactly.
-hmac = { version = "=0.12.1", default-features = false }
-sha2 = { version = "=0.10.9", default-features = false }
-getrandom = { version = "=0.2.17", default-features = false, features = ["std"] }
 keyring = { version = "=3.6.3", default-features = false, features = ["apple-native", "windows-native", "async-secret-service", "async-io", "crypto-rust"] }
 
 # The real OS backends, by target.
@@ -34,3 +29,6 @@ freefall-windows = { path = "../../windows" }
 # (cpal needs ALSA headers, tts needs speech-dispatcher headers at build time).
 cpal = { version = "=0.18.2", default-features = false }
 tts = { version = "=0.26.3", default-features = false }
+
+[dev-dependencies]
+tungstenite.workspace = true

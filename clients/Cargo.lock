@@ -811,27 +811,26 @@ checksum = "3e44f110d1777dc6559a51e7d45083945ded4f1bf3305494350f693b6d20b9c8"
 
 [[package]]
 name = "freefall-app-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "cpal",
  "freefall-client-core",
  "freefall-linux",
  "freefall-windows",
- "getrandom 0.2.17",
- "hmac",
  "keyring",
  "serde",
  "serde_json",
- "sha2",
  "tts",
+ "tungstenite",
  "zbus 5.13.2",
 ]
 
 [[package]]
 name = "freefall-client-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "freefall-protocol",
+ "getrandom 0.4.4",
  "serde",
  "serde_json",
  "tungstenite",
@@ -839,7 +838,7 @@ dependencies = [
 
 [[package]]
 name = "freefall-gate"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "fancy-regex",
  "freefall-lines",
@@ -851,7 +850,7 @@ dependencies = [
 
 [[package]]
 name = "freefall-lines"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "freefall-pycompat",
  "serde_json",
@@ -859,7 +858,7 @@ dependencies = [
 
 [[package]]
 name = "freefall-linux"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "freefall-client-core",
  "jpeg-encoder",
@@ -872,7 +871,7 @@ dependencies = [
 
 [[package]]
 name = "freefall-protocol"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -880,14 +879,14 @@ dependencies = [
 
 [[package]]
 name = "freefall-pycompat"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "fancy-regex",
 ]
 
 [[package]]
 name = "freefall-windows"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "freefall-client-core",
  "windows 0.62.2",

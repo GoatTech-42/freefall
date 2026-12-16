@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use freefall_client_core::consent;
 use freefall_client_core::protocol::Mode;
 use freefall_client_core::runner::{self, Args, UiHooks};
 use freefall_client_core::safety::{UserEvent, UserEventKind};
@@ -22,9 +23,12 @@ use serde::Serialize;
 
 use crate::os::{AppEntry, BackendFactory};
 use crate::overlay::OverlayModel;
-use crate::owner::{OwnerToken, TokenAuth};
+use crate::owner::OwnerToken;
 
 pub const MODES: [Mode; 4] = [Mode::DryRun, Mode::Background, Mode::Guide, Mode::Drive];
+/// The id of the confirm pill's consent question (a confirmation of the brain has its own).
+pub const CONSENT_ID: &str = "consent";
+const CONSENT_WAIT: Duration = Duration::from_secs(120);
 const MAX_LINES: usize = 500;
 const MAX_TASKS: usize = 50;
 const MAX_TEXT: usize = 4000;
@@ -108,6 +112,8 @@ struct Shared {
     drive_consent: bool,
     /// The token of the brain this app started (None: someone else's brain).
     owner: Option<OwnerToken>,
+    /// Where the brain really is when the launcher moved it off a busy port.
+    brain_url: Option<String>,
 }
 
 #[derive(Clone)]
@@ -134,6 +140,7 @@ impl Bridge {
                 voice: false,
                 drive_consent: false,
                 owner: None,
+                brain_url: None,
             })),
         }
     }
@@ -162,6 +169,11 @@ impl Bridge {
     /// The owner token of the brain this app started. Sessions present its
     /// proof; Drive mode needs it (the brain honours Drive consent only from
     /// the app that started it).
+    /// The brain's current URL (the launcher moves it when another program holds the port).
+    pub fn set_brain_url(&self, url: &str) {
+        self.shared.lock().unwrap().brain_url = Some(url.to_string());
+    }
+
     pub fn set_owner(&self, token: Option<OwnerToken>) {
         self.shared.lock().unwrap().owner = token;
     }
@@ -332,6 +344,52 @@ impl Bridge {
         self.emit_overlay();
     }
 
+    /// The consent question of a real run, shown on the confirm pill. Enter (a
+    /// yes) comes back for Now, `n` for Cancel; no answer in two minutes, or a
+    /// Stop, is no answer at all (the run then sends no frame).
+    fn ask_consent(&self, question: &str) -> Option<String> {
+        let shown = question
+            .split(" No screen is sent before you accept.")
+            .next()
+            .unwrap_or(question)
+            .chars()
+            .take(400)
+            .collect::<String>();
+        {
+            let mut s = self.shared.lock().unwrap();
+            s.answers.retain(|a| a.confirm_id != CONSENT_ID);
+            s.overlay.apply(&UiEvent::Confirm {
+                confirm_id: CONSENT_ID.into(),
+                summary: shown,
+                countdown_s: CONSENT_WAIT.as_secs_f64(),
+            });
+        }
+        self.emit_overlay();
+        let end = std::time::Instant::now() + CONSENT_WAIT;
+        let answer = loop {
+            {
+                let mut s = self.shared.lock().unwrap();
+                if let Some(i) = s.answers.iter().position(|a| a.confirm_id == CONSENT_ID) {
+                    break Some(s.answers.remove(i).approved);
+                }
+                if s.stop.as_ref().is_some_and(|f| f.load(Ordering::SeqCst)) {
+                    break None;
+                }
+            }
+            if std::time::Instant::now() >= end {
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        self.shared.lock().unwrap().overlay.apply(&UiEvent::ConfirmClosed {
+            confirm_id: CONSENT_ID.into(),
+            approved: answer == Some(true),
+            reason: if answer.is_some() { "answered" } else { "timeout" },
+        });
+        self.emit_overlay();
+        answer.map(|yes| if yes { "\n".to_string() } else { "n\n".to_string() })
+    }
+
     fn name_voice_task(&self, id: u64, title: &str) {
         let named = {
             let mut s = self.shared.lock().unwrap();
@@ -361,13 +419,40 @@ impl Bridge {
     ) -> Result<(), String> {
         let mut prepared = self.factory.build(mode, private)?;
         prepared.hooks.user_events = with_stop(prepared.hooks.user_events, stop.clone());
+        // The brain this app started proves its token before anything is sent
+        // (the client core's owner handshake); any other brain is named unverified.
+        prepared.hooks.owner_token = self
+            .shared
+            .lock()
+            .unwrap()
+            .owner
+            .as_ref()
+            .map(|t| t.expose().to_string());
+        // Real runs: the client core asks who receives the screen before the first frame and
+        // keeps the answer in ~/.freefall/client-consent.json, as the command-line clients do.
+        // Here the question goes to the confirm pill and the answer comes back from it.
+        if self.factory.label() != "fake" {
+            let me = self.clone();
+            prepared.hooks.consent = Some(consent::Gate::new(
+                consent::default_path(),
+                false,
+                Box::new(move |question: &str| me.ask_consent(question)),
+            ));
+        }
         let args = Args {
-            brain: self.cfg.brain_url.clone(),
+            brain: self
+                .shared
+                .lock()
+                .unwrap()
+                .brain_url
+                .clone()
+                .unwrap_or_else(|| self.cfg.brain_url.clone()),
             text: text.map(str::to_string),
             mode,
             private: private.map(str::to_string),
             fake: false,
             seconds: self.cfg.seconds,
+            yes: false,
         };
         let name = self.factory.client_name();
         let this = self.clone();
@@ -389,13 +474,6 @@ impl Bridge {
                 std::mem::take(&mut answers.shared.lock().unwrap().answers)
             })),
             drive_consent: mode == Mode::Drive && self.shared.lock().unwrap().drive_consent,
-            owner: self
-                .shared
-                .lock()
-                .unwrap()
-                .owner
-                .clone()
-                .map(|t| Box::new(TokenAuth(t)) as Box<dyn freefall_client_core::owner::OwnerAuth>),
             audio: text.is_none().then(|| {
                 let audio = self.clone();
                 Box::new(move || std::mem::take(&mut audio.shared.lock().unwrap().audio)) as _

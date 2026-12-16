@@ -27,6 +27,8 @@ watch(
 )
 
 const expired = computed(() => confirm.value !== null && left.value <= 0)
+// The first-frame consent of a real run (who receives the screen) uses the same pill.
+const isConsent = computed(() => confirm.value?.confirm_id === 'consent')
 
 function answer(approved: boolean) {
   const c = confirm.value
@@ -44,14 +46,14 @@ onBeforeUnmount(() => {
 
 <template>
   <div v-if="confirm" class="pill" role="alertdialog" aria-labelledby="pill-title" data-testid="pill">
-    <h2 id="pill-title">{{ t('pill.title') }}</h2>
+    <h2 id="pill-title">{{ isConsent ? t('pill.consent.title') : t('pill.title') }}</h2>
     <p class="summary">{{ confirm.summary }}</p>
     <p class="muted">
       {{ expired ? t('pill.expired') : format('pill.countdown', { s: left }) }} <small>{{ t('pill.esc') }}</small>
     </p>
     <div class="buttons">
       <button type="button" data-action="cancel" @click="answer(false)">{{ t('pill.cancel') }}</button>
-      <button type="button" data-action="now" :disabled="expired" @click="answer(true)">{{ t('pill.now') }}</button>
+      <button type="button" data-action="now" :disabled="expired" @click="answer(true)">{{ isConsent ? t('pill.accept') : t('pill.now') }}</button>
     </div>
   </div>
 </template>

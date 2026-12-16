@@ -425,7 +425,6 @@ mod drive {
     use freefall_client_core::plan::PlannedEvent;
     use freefall_client_core::privacy::TargetBinding;
     use freefall_client_core::protocol::Mode;
-    use freefall_client_core::runner::RunHooks;
     use std::io::{BufRead, BufReader};
     use std::process::{Command, Stdio};
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -476,10 +475,6 @@ mod drive {
                 Box::new(freefall_client_core::fakes::FakeInput::default()),
             );
             p.backends.input = Box::new(CountInput { inner, posts });
-            p.hooks = RunHooks {
-                target: p.hooks.target,
-                user_events: p.hooks.user_events,
-            };
             Ok(p)
         }
         fn list_apps(&self) -> Result<Vec<freefall_app_core::os::AppEntry>, String> {
@@ -643,7 +638,7 @@ mod drive {
         let id = b.ask("show me a dry run", "dry-run", None).unwrap();
         let t = finished(&b, id);
         assert_eq!(t.state, TaskState::Failed, "{t:?}");
-        assert!(t.error.unwrap().contains("closed the session"));
+        assert!(t.error.unwrap().contains("serves only the Freefall that started it"));
         drop(m);
     }
 }

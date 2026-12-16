@@ -113,7 +113,21 @@ fn apply_change(handle: &AppHandle, app: &Arc<App>, before: &Settings, after: &S
 #[tauri::command]
 pub fn accept_consent(app: State<'_, Arc<App>>) -> Result<SettingsView, String> {
     let recipients = app.settings.get().recipients();
-    app.settings.update(|s| s.consent_recipients = recipients)?;
+    // The same answer the client core keeps for the command-line clients
+    // (~/.freefall/client-consent.json), so the run's own consent step, which
+    // checks the brain's live recipients, finds it. `--fake` keeps nothing.
+    if !app.fake {
+        let mut gate = freefall_client_core::consent::Gate::new(
+            freefall_client_core::consent::default_path(),
+            true,
+            Box::new(|_| None),
+        );
+        gate.check(&recipients, &mut |_| {})?;
+    }
+    app.settings.update(|s| {
+        s.consent_given = true;
+        s.consent_recipients = recipients;
+    })?;
     Ok(view(&app))
 }
 

@@ -18,8 +18,11 @@ use std::time::{Duration, Instant};
 
 use crate::keys::Secret;
 use crate::owner::{OwnerToken, TOKEN_ENV};
+use freefall_client_core::owner;
 
 pub const START_WAIT: Duration = Duration::from_secs(60);
+/// How long the probe of an address waits (connect, then the handshake and close).
+const PROBE_WAIT: Duration = Duration::from_millis(500);
 const KEEP_LINES: usize = 200;
 
 /// Dev override: a Python that has the brain installed (a venv).
@@ -226,6 +229,8 @@ pub struct BrainManager {
     last_error: Option<String>,
     /// The token of the brain this app started, None for a brain someone else runs.
     owner: Option<OwnerToken>,
+    /// Said when the asked port was held by another program and the brain moved.
+    moved: Option<String>,
 }
 
 impl BrainManager {
@@ -237,6 +242,7 @@ impl BrainManager {
             started: None,
             last_error: None,
             owner: None,
+            moved: None,
         })
     }
 
@@ -264,12 +270,28 @@ impl BrainManager {
                 self.last_error = Some(why);
             }
         }
-        if listening(self.addr) {
-            return if self.started.is_some() {
-                BrainStatus::Started
-            } else {
-                BrainStatus::Connected
-            };
+        // What holds the address (the client core's probe, as the command-line
+        // clients): a Freefall brain is used; another program is not talked to,
+        // and our brain starts on the next free port instead.
+        let place = match owner::place(self.addr, &|a| owner::listener(a, PROBE_WAIT)) {
+            Ok(p) => p,
+            Err(e) => return self.down(&e),
+        };
+        match place {
+            owner::Place::Use(_) => {
+                return if self.started.is_some() {
+                    BrainStatus::Started
+                } else {
+                    BrainStatus::Connected
+                };
+            }
+            owner::Place::Start { addr, moved } => {
+                if addr != self.addr {
+                    self.addr = addr;
+                    self.url = owner::url(addr);
+                }
+                self.moved = moved;
+            }
         }
         let Some(python) = python else {
             return self.down(
@@ -303,17 +325,29 @@ impl BrainManager {
                 self.last_error = Some(why);
             }
         }
-        if listening(self.addr) {
-            if self.started.is_some() {
-                BrainStatus::Started
-            } else {
-                BrainStatus::Connected
+        match owner::listener(self.addr, PROBE_WAIT) {
+            owner::Listener::Freefall => {
+                if self.started.is_some() {
+                    BrainStatus::Started
+                } else {
+                    BrainStatus::Connected
+                }
             }
-        } else {
-            BrainStatus::Disconnected {
+            owner::Listener::Other => BrainStatus::Disconnected {
+                detail: format!(
+                    "another program (not a Freefall brain) answers on {}; Freefall does not talk to it",
+                    self.addr
+                ),
+            },
+            owner::Listener::Nothing => BrainStatus::Disconnected {
                 detail: self.last_error.clone().unwrap_or_else(|| "nothing answers".into()),
-            }
+            },
         }
+    }
+
+    /// The note to show when the brain moved to another port.
+    pub fn moved_note(&self) -> Option<&str> {
+        self.moved.as_deref()
     }
 
     fn down(&mut self, detail: &str) -> BrainStatus {
@@ -415,9 +449,30 @@ mod tests {
         assert!(BrainManager::new("ws://example.com:8765/v1/session").is_err());
     }
 
-    #[test]
-    fn a_running_brain_is_used_and_not_stopped() {
+    /// A stand-in Freefall brain: upgrades the probe, then closes it with 1008
+    /// (`server/__init__.py`), as the client core's probe expects.
+    fn stand_in_brain() -> (TcpListener, std::thread::JoinHandle<()>) {
+        use tungstenite::protocol::frame::coding::CloseCode;
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let serve = l.try_clone().unwrap();
+        let t = std::thread::spawn(move || {
+            while let Ok((s, _)) = serve.accept() {
+                let Ok(mut ws) = tungstenite::accept(s) else { continue };
+                let frame = tungstenite::protocol::CloseFrame {
+                    code: CloseCode::Policy,
+                    reason: "expected /v1/session".into(),
+                };
+                let _ = ws.close(Some(frame));
+                let _ = ws.read();
+                break;
+            }
+        });
+        (l, t)
+    }
+
+    #[test]
+    fn a_running_freefall_brain_is_used_and_not_stopped() {
+        let (l, t) = stand_in_brain();
         let url = format!("ws://{}/v1/session", l.local_addr().unwrap());
         let mut m = BrainManager::new(&url).unwrap();
         let st = m.ensure(
@@ -427,8 +482,32 @@ mod tests {
             START_WAIT,
         );
         assert_eq!(st, BrainStatus::Connected);
+        assert!(m.owner().is_none(), "a brain we did not start proves nothing");
         m.shutdown();
         assert!(listening(l.local_addr().unwrap()), "someone else's brain stays");
+        drop(l);
+        let _ = t.join();
+    }
+
+    #[test]
+    fn another_program_on_the_port_is_not_talked_to_and_our_brain_moves() {
+        // A listener that is no brain (it never upgrades the probe).
+        let other = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = other.local_addr().unwrap();
+        let url = format!("ws://{addr}/v1/session");
+        let mut m = BrainManager::new(&url).unwrap();
+        match m.status() {
+            BrainStatus::Disconnected { detail } => assert!(detail.contains("another program"), "{detail}"),
+            other => panic!("{other:?}"),
+        }
+        // No Python to start: the place was chosen (the next port), and the reason is the missing brain.
+        match m.ensure(None, || Ok(vec![]), &[], START_WAIT) {
+            BrainStatus::Disconnected { detail } => assert!(detail.contains("FREEFALL_BRAIN_PYTHON"), "{detail}"),
+            other => panic!("{other:?}"),
+        }
+        assert_ne!(m.url(), url, "the brain's URL moved off the other program's port");
+        assert!(m.moved_note().unwrap().contains("used by another program"));
+        drop(other);
     }
 
     #[test]

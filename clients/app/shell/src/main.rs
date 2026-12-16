@@ -39,7 +39,7 @@ const POPOVER: &str = "popover";
 const OVERLAY: &str = "overlay";
 const PILL: &str = "pill";
 /// Logical size of the confirm pill window.
-const PILL_SIZE: (f64, f64) = (460.0, 150.0);
+const PILL_SIZE: (f64, f64) = (460.0, 200.0);
 /// How long a finished task's companion and drawings stay before the overlay hides.
 const LINGER: std::time::Duration = std::time::Duration::from_secs(6);
 /// A task may run this long (seconds) before the client gives up.
@@ -309,6 +309,10 @@ fn ensure_brain(app: &App, start: bool) -> BrainStatus {
     let status = brain.ensure(python.as_deref(), || keys.brain_env(), &extra, brain::START_WAIT);
     // Sessions present this brain's owner proof; Drive needs it.
     app.bridge.set_owner(brain.owner());
+    app.bridge.set_brain_url(brain.url());
+    if let Some(note) = brain.moved_note() {
+        eprintln!("brain: {note}");
+    }
     status
 }
 

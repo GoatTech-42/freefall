@@ -31,6 +31,9 @@ pub struct Settings {
     pub auto_start_brain: bool,
     pub launch_at_login: bool,
     pub update_daily: bool,
+    /// The user pressed "I understand" on the disclosure (the first yes is needed even when
+    /// everything stays on this computer, as in the client core's consent step).
+    pub consent_given: bool,
     /// Who the user accepted to send data to (the disclosure gate).
     pub consent_recipients: Vec<String>,
     /// Private mode scope remembered from the last use.
@@ -57,6 +60,7 @@ impl Default for Settings {
             auto_start_brain: true,
             launch_at_login: false,
             update_daily: false,
+            consent_given: false,
             consent_recipients: Vec::new(),
             private_app: String::new(),
             drive_consent: false,
@@ -115,20 +119,20 @@ impl Settings {
         Ok(out)
     }
 
-    /// Everyone who would receive data with these settings.
+    /// Everyone who would receive data with these settings, as the client's
+    /// consent step names them (`freefall_client_core::disclosure`): the
+    /// planner's company. The live list also names the safety check and
+    /// speech service the brain reports; the session asks again for those.
     pub fn recipients(&self) -> Vec<String> {
-        let mut out: Vec<String> = models::provider(&self.provider)
-            .and_then(|p| p.recipient)
+        let spec = models::spec(&self.provider, &self.model).unwrap_or_default();
+        freefall_client_core::disclosure::recipient(&spec, &|_| None)
             .into_iter()
-            .map(str::to_string)
-            .collect();
-        out.sort();
-        out
+            .collect()
     }
 
     /// The accepted consent covers everyone who would receive data now.
     pub fn consent_covered(&self) -> bool {
-        self.recipients().iter().all(|r| self.consent_recipients.contains(r))
+        self.consent_given && self.recipients().iter().all(|r| self.consent_recipients.contains(r))
     }
 
     /// Whether voice stays on this computer (a local speech model or Whisper on loopback).
@@ -319,11 +323,20 @@ mod tests {
         };
         assert_eq!(s.recipients(), ["OpenAI"]);
         assert!(!s.consent_covered());
+        s.consent_given = true;
         s.consent_recipients = vec!["OpenAI".into()];
         assert!(s.consent_covered());
         s.provider = "anthropic".into();
+        assert_eq!(s.recipients(), ["Anthropic"]);
         assert!(!s.consent_covered(), "a new company asks again");
         s.provider = "demo".into();
-        assert!(s.consent_covered(), "nothing leaves this computer");
+        assert!(
+            s.consent_covered(),
+            "nothing leaves this computer once the first yes is given"
+        );
+        s.consent_given = false;
+        assert!(!s.consent_covered(), "the first yes is needed even then");
+        s.provider = "openrouter".into();
+        assert_eq!(s.recipients(), ["OpenRouter (Google model)"]);
     }
 }

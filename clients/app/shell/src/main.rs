@@ -343,10 +343,10 @@ fn toggle_popover(app: &AppHandle) {
 /// busy: the process is exiting anyway, and the brain exits by itself when its
 /// stdin (held by this process) closes.
 fn stop_brain(app: &AppHandle) {
-    if let Some(state) = app.try_state::<Arc<App>>() {
-        if let Ok(mut brain) = state.brain.try_lock() {
-            brain.shutdown();
-        }
+    if let Some(state) = app.try_state::<Arc<App>>()
+        && let Ok(mut brain) = state.brain.try_lock()
+    {
+        brain.shutdown();
     }
 }
 
@@ -532,10 +532,10 @@ fn main() {
 
     app.run(|handle, event| {
         // No window is "the app": closing the popover keeps the tray item.
-        if let RunEvent::ExitRequested { api, code, .. } = &event {
-            if code.is_none() {
-                api.prevent_exit();
-            }
+        if let RunEvent::ExitRequested { api, code, .. } = &event
+            && code.is_none()
+        {
+            api.prevent_exit();
         }
         if let RunEvent::Exit = event {
             stop_brain(handle);

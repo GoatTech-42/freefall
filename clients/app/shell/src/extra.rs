@@ -13,7 +13,7 @@ use freefall_app_core::models::{self, PROVIDERS, Provider};
 use freefall_app_core::settings::Settings;
 use serde::Serialize;
 use serde_json::Value;
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 
 use crate::{App, POPOVER};
@@ -184,18 +184,12 @@ pub fn register_talk(handle: &AppHandle, app: &Arc<App>) {
         };
         return;
     };
-    let state = app.clone();
-    let result = gs.on_shortcut(sc.accelerator().as_str(), move |_h, _s, event| {
-        let app = state.clone();
-        // Never block the OS shortcut thread.
-        std::thread::spawn(move || match event.state() {
-            ShortcutState::Pressed => {
-                if let Err(e) = press(&app) {
-                    eprintln!("talk key: {}", e.code);
-                }
-            }
-            ShortcutState::Released => app.ptt.release(),
-        });
+    // The shortcut opens or closes the bar; there the user types, or clicks the
+    // mic to talk (press and release no longer drive the microphone).
+    let result = gs.on_shortcut(sc.accelerator().as_str(), move |h, _s, event| {
+        if event.state() == ShortcutState::Pressed {
+            crate::toggle_popover(h);
+        }
     });
     *app.hotkey.lock().unwrap() = match result {
         Ok(()) => HotkeySupport::Global,
@@ -417,4 +411,74 @@ pub fn onboarding(app: State<'_, Arc<App>>, action: String) -> Result<Onboarding
         let _ = app.settings.update(|s| s.onboarding_step = key.into());
     }
     Ok(onboarding_view(cur, f))
+}
+
+/// One Ollama model for the bar's model picker. `vision`: it can read a
+/// screenshot, which the planner needs.
+#[derive(Serialize)]
+pub struct OllamaModel {
+    name: String,
+    vision: bool,
+}
+
+/// A JSON call to the local Ollama server (loopback only, HTTP/1.0, no proxy).
+fn ollama_json(method: &str, path: &str, body: &str) -> Result<Value, String> {
+    use std::io::{Read, Write};
+    use std::time::Duration;
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], 11434));
+    let mut s = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(800))
+        .map_err(|_| "Ollama is not running on this computer".to_string())?;
+    s.set_read_timeout(Some(Duration::from_secs(5))).map_err(|e| e.to_string())?;
+    write!(
+        s,
+        "{method} {path} HTTP/1.0\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .map_err(|e| e.to_string())?;
+    let mut raw = Vec::new();
+    s.take(8 * 1024 * 1024).read_to_end(&mut raw).map_err(|e| e.to_string())?;
+    let text = String::from_utf8_lossy(&raw);
+    let (_, json) = text.split_once("\r\n\r\n").ok_or("no reply from Ollama")?;
+    serde_json::from_str(json).map_err(|e| e.to_string())
+}
+
+/// The models installed in Ollama, vision-capable ones first.
+#[tauri::command]
+pub async fn ollama_models() -> Result<Vec<OllamaModel>, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let tags = ollama_json("GET", "/api/tags", "")?;
+        let mut out: Vec<OllamaModel> = tags["models"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|m| m["name"].as_str().map(str::to_string))
+            .map(|name| {
+                let body = serde_json::json!({ "model": name }).to_string();
+                let vision = ollama_json("POST", "/api/show", &body)
+                    .map(|v| v["capabilities"].as_array().is_some_and(|c| c.iter().any(|x| x == "vision")))
+                    .unwrap_or(false);
+                OllamaModel { name, vision }
+            })
+            .collect();
+        out.sort_by_key(|m| !m.vision);
+        Ok(out)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// The bar sizes its window to its content (logical pixels, clamped).
+#[tauri::command]
+pub fn fit_popover(handle: AppHandle, height: f64) {
+    if let Some(w) = handle.get_webview_window(POPOVER) {
+        let _ = w.set_size(tauri::LogicalSize::new(crate::BAR_WIDTH, height.clamp(64.0, 760.0)));
+    }
+}
+
+/// Esc in the bar.
+#[tauri::command]
+pub fn hide_popover(handle: AppHandle) {
+    if let Some(w) = handle.get_webview_window(POPOVER) {
+        let _ = w.hide();
+    }
 }

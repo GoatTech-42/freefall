@@ -30,6 +30,9 @@ fn main() {
         "permissions_check",
         "chatgpt_check",
         "onboarding",
+        "ollama_models",
+        "fit_popover",
+        "hide_popover",
     ]);
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(app)).expect("tauri build");
 }

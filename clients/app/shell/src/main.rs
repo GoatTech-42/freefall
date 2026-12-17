@@ -40,6 +40,11 @@ const OVERLAY: &str = "overlay";
 const PILL: &str = "pill";
 /// Logical size of the confirm pill window.
 const PILL_SIZE: (f64, f64) = (460.0, 200.0);
+/// Logical width of the bar (the popover); its height follows the content.
+const BAR_WIDTH: f64 = 640.0;
+/// When the bar last hid because it lost focus: a tray click that caused the
+/// blur must not show it again at once.
+static BLUR_HIDDEN: Mutex<Option<std::time::Instant>> = Mutex::new(None);
 /// How long a finished task's companion and drawings stay before the overlay hides.
 const LINGER: std::time::Duration = std::time::Duration::from_secs(6);
 /// A task may run this long (seconds) before the client gives up.
@@ -319,8 +324,17 @@ fn ensure_brain(app: &App, start: bool) -> BrainStatus {
 fn show_popover(app: &AppHandle) {
     match app.get_webview_window(POPOVER) {
         Some(w) => {
+            // Top centre of the primary monitor, like a launcher bar.
+            if let Ok(Some(mon)) = w.primary_monitor() {
+                let k = mon.scale_factor();
+                let (p, size) = (mon.position(), mon.size());
+                let x = p.x + (size.width as i32 - (BAR_WIDTH * k) as i32) / 2;
+                let y = p.y + (size.height as f64 * 0.18) as i32;
+                let _ = w.set_position(tauri::PhysicalPosition::new(x, y));
+            }
             let shown = w.show();
             let _ = w.set_focus();
+            let _ = w.emit("summon", ());
             eprintln!("popover: show -> {shown:?}, visible = {:?}", w.is_visible());
         }
         None => eprintln!(
@@ -330,12 +344,20 @@ fn show_popover(app: &AppHandle) {
     }
 }
 
-fn toggle_popover(app: &AppHandle) {
+pub(crate) fn toggle_popover(app: &AppHandle) {
     match app.get_webview_window(POPOVER) {
         Some(w) if w.is_visible().unwrap_or(false) => {
             let _ = w.hide();
         }
-        _ => show_popover(app),
+        _ => {
+            let just_hidden = BLUR_HIDDEN
+                .lock()
+                .unwrap()
+                .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(400));
+            if !just_hidden {
+                show_popover(app);
+            }
+        }
     }
 }
 
@@ -389,7 +411,10 @@ fn main() {
             extra::update_check,
             extra::permissions_check,
             extra::chatgpt_check,
-            extra::onboarding
+            extra::onboarding,
+            extra::ollama_models,
+            extra::fit_popover,
+            extra::hide_popover
         ])
         .setup(move |tauri_app| {
             let handle = tauri_app.handle().clone();
@@ -498,6 +523,7 @@ fn main() {
                             .unwrap_or(true);
                         // FREEFALL_KEEP_POPOVER=1 keeps it open for screenshots and tests.
                         if onboarded && std::env::var_os("FREEFALL_KEEP_POPOVER").is_none() {
+                            *BLUR_HIDDEN.lock().unwrap() = Some(std::time::Instant::now());
                             let _ = hide.hide();
                         }
                     }

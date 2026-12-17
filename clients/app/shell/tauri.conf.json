@@ -15,14 +15,16 @@
         "create": false,
         "title": "Freefall",
         "url": "index.html",
-        "width": 520,
-        "height": 720,
+        "width": 640,
+        "height": 132,
         "resizable": false,
         "decorations": false,
         "visible": false,
         "skipTaskbar": true,
         "alwaysOnTop": true,
-        "focus": true
+        "focus": true,
+        "transparent": true,
+        "shadow": false
       },
       {
         "label": "overlay",

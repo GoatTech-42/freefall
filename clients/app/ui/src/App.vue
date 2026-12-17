@@ -1,16 +1,15 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { api as realApi, asAppError, type Api } from './api'
-import AskBox from './components/AskBox.vue'
+import icon from './assets/icon.png'
 import BrainLine from './components/BrainLine.vue'
 import HistoryView from './components/HistoryView.vue'
 import ModeSwitch from './components/ModeSwitch.vue'
+import ModelPicker from './components/ModelPicker.vue'
 import OnboardingView from './components/OnboardingView.vue'
 import ScopePicker from './components/ScopePicker.vue'
 import SettingsPage from './components/SettingsView.vue'
 import ShareView from './components/ShareView.vue'
-import TalkButton from './components/TalkButton.vue'
-import TaskList from './components/TaskList.vue'
 import { langFromLocale, setLang, t } from './i18n'
 import type { BrainStatus, HistoryEntry, ModeName, SettingsView, TaskInfo } from './types'
 
@@ -30,6 +29,59 @@ const appName = ref('')
 const view = ref<SettingsView | null>(null)
 const onboarding = ref(false)
 const unlisten: Array<() => void> = []
+const text = ref('')
+const listening = ref(false)
+const input = ref<HTMLInputElement | null>(null)
+const card = ref<HTMLElement | null>(null)
+const latest = computed(() => tasks.value[tasks.value.length - 1] ?? null)
+const tail = computed(() => latest.value?.lines.slice(-6).join('\n') ?? '')
+
+function submit() {
+  const v = text.value.trim()
+  if (!v) return
+  text.value = ''
+  void ask(v)
+}
+
+// The round button: send what was typed, else start or stop listening.
+async function mic() {
+  if (text.value.trim()) return submit()
+  error.value = null
+  if (listening.value) {
+    listening.value = false
+    await props.api.pttRelease()
+    return
+  }
+  try {
+    await props.api.pttPress()
+    listening.value = true
+  } catch (e) {
+    const err = asAppError(e)
+    fail('error.' + err.code, err.detail)
+  }
+}
+
+async function hideBar() {
+  if (listening.value) {
+    listening.value = false
+    await props.api.pttRelease()
+  }
+  await props.api.hidePopover()
+}
+
+function focusInput() {
+  void nextTick(() => input.value?.focus())
+}
+
+// The window follows the card's height.
+let observer: ResizeObserver | null = null
+function watchSize() {
+  if (!card.value || typeof ResizeObserver === 'undefined') return
+  observer = new ResizeObserver(() => {
+    if (card.value) void props.api.fitPopover(Math.ceil(card.value.getBoundingClientRect().height) + 16)
+  })
+  observer.observe(card.value)
+}
 
 function upsert(task: TaskInfo) {
   const i = tasks.value.findIndex((x) => x.id === task.id)
@@ -83,7 +135,9 @@ watch([mode, scope, appName], () => {
 })
 
 onMounted(async () => {
-  unlisten.push(await props.api.onTask(upsert), await props.api.onBrain((s) => (brain.value = s)))
+  watchSize()
+  window.addEventListener('focus', focusInput)
+  unlisten.push(await props.api.onTask(upsert), await props.api.onBrain((s) => (brain.value = s)), await props.api.onSummon(focusInput))
   // The webview's language is the OS display language (also on Windows).
   const boot = await props.api.boot(navigator.language)
   setLang(boot.lang ?? langFromLocale(navigator.language))
@@ -93,49 +147,96 @@ onMounted(async () => {
   applyView(await props.api.settingsGet())
   onboarding.value = !view.value!.settings.onboarded
 })
-onBeforeUnmount(() => unlisten.forEach((f) => f()))
+onBeforeUnmount(() => {
+  unlisten.forEach((f) => f())
+  observer?.disconnect()
+  window.removeEventListener('focus', focusInput)
+})
 </script>
 
 <template>
-  <main class="app">
-    <OnboardingView
-      v-if="onboarding && view"
-      :api="props.api"
-      :view="view"
-      @settings="applyView"
-      @finished="onboarding = false"
-    />
-    <template v-else>
-      <header>
-        <h1>{{ t('app.name') }}</h1>
-        <nav aria-label="Freefall">
-          <button v-for="p in (['home', 'history', 'settings'] as const)" :key="p" type="button" :class="{ on: page === p }" :data-nav="p" @click="page = p">
-            {{ t('nav.' + p) }}
-          </button>
-        </nav>
-      </header>
-      <template v-if="page === 'home'">
-        <AskBox @submit="ask" />
-        <p v-if="error" class="error" role="alert">
-          {{ t(error.key) }}<template v-if="error.detail"> <small>{{ error.detail }}</small></template>
-        </p>
-        <TalkButton :api="props.api" :view="view" @error="fail" />
-        <ModeSwitch v-model="mode" :modes="modes" :gated="gated" />
-        <ScopePicker v-model:scope="scope" v-model:app="appName" :api="props.api" />
-        <TaskList :tasks="tasks" @stop="(id) => props.api.stopTask(id)" />
-        <BrainLine :status="brain" @retry="retry" />
-        <p class="privacy">{{ t('privacy.note') }}</p>
-      </template>
-      <HistoryView v-else-if="page === 'history'" :api="props.api" @again="again" />
-      <SettingsPage
-        v-else-if="page === 'settings' && view"
+  <main class="app bar-ui" @keydown.esc="hideBar">
+    <div ref="card" class="card">
+      <form class="bar" @submit.prevent="submit">
+        <img class="logo" :src="icon" alt="" />
+        <input
+          ref="input"
+          v-model="text"
+          type="text"
+          maxlength="4000"
+          :placeholder="listening ? t('bar.listening') : t('bar.placeholder')"
+          :aria-label="t('ask.placeholder')"
+          :disabled="onboarding"
+        />
+        <button
+          type="button"
+          class="icon-btn"
+          data-nav="settings"
+          :class="{ on: page === 'settings' }"
+          :title="t('nav.settings')"
+          :aria-label="t('nav.settings')"
+          @click="page = page === 'settings' ? 'home' : 'settings'"
+        >
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h10M18 7h2M4 17h4M12 17h8" /><circle cx="16" cy="7" r="2" /><circle cx="10" cy="17" r="2" /></svg>
+        </button>
+        <button
+          type="button"
+          class="round"
+          data-testid="mic"
+          :class="{ listening, send: !!text.trim() }"
+          :aria-label="text.trim() ? t('ask.send') : listening ? t('bar.stop_listening') : t('bar.mic')"
+          :disabled="onboarding"
+          @click="mic"
+        >
+          <svg v-if="text.trim()" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M6 11l6-6 6 6" /></svg>
+          <svg v-else viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3" /><path d="M5 11a7 7 0 0 0 14 0M12 18v3" /></svg>
+        </button>
+      </form>
+
+      <OnboardingView
+        v-if="onboarding && view"
+        class="panel"
         :api="props.api"
         :view="view"
-        @changed="applyView"
-        @share="page = 'share'"
-        @restart-onboarding="props.api.onboarding('restart').then(() => (onboarding = true))"
+        @settings="applyView"
+        @finished="onboarding = false"
       />
-      <ShareView v-else-if="page === 'share' && view" :api="props.api" :view="view" @accepted="(v) => { applyView(v); page = 'home' }" />
-    </template>
+      <template v-else>
+        <template v-if="page === 'home'">
+          <div class="chips">
+            <ModelPicker :api="props.api" :view="view" @changed="applyView" />
+            <ModeSwitch v-model="mode" :modes="modes" :gated="gated" />
+            <button type="button" class="chip" data-nav="history" @click="page = 'history'">{{ t('nav.history') }}</button>
+          </div>
+          <ScopePicker v-model:scope="scope" v-model:app="appName" :api="props.api" />
+          <p v-if="error" class="error" role="alert">
+            {{ t(error.key) }}<template v-if="error.detail"> <small>{{ error.detail }}</small></template>
+          </p>
+          <section v-if="latest" class="task reply" :data-state="latest.state">
+            <div class="row">
+              <span class="reply-title">{{ latest.text || t('bar.voice_task') }}</span>
+              <span :class="'state-' + latest.state">{{ t('tasks.state.' + latest.state) }}</span>
+              <button v-if="latest.state === 'running'" type="button" class="chip" @click="props.api.stopTask(latest.id)">{{ t('tasks.stop') }}</button>
+            </div>
+            <p v-if="latest.error" class="error"><small>{{ latest.error }}</small></p>
+            <pre v-if="tail">{{ tail }}</pre>
+          </section>
+          <BrainLine v-if="brain.state !== 'connected' && brain.state !== 'started'" :status="brain" @retry="retry" />
+        </template>
+        <div v-else class="panel">
+          <button type="button" class="chip back" data-nav="home" @click="page = 'home'">← {{ t('bar.back') }}</button>
+          <HistoryView v-if="page === 'history'" :api="props.api" @again="again" />
+          <SettingsPage
+            v-else-if="page === 'settings' && view"
+            :api="props.api"
+            :view="view"
+            @changed="applyView"
+            @share="page = 'share'"
+            @restart-onboarding="props.api.onboarding('restart').then(() => (onboarding = true))"
+          />
+          <ShareView v-else-if="page === 'share' && view" :api="props.api" :view="view" @accepted="(v) => { applyView(v); page = 'home' }" />
+        </div>
+      </template>
+    </div>
   </main>
 </template>

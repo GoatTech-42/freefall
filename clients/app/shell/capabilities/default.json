@@ -33,6 +33,9 @@
     "allow-update-check",
     "allow-permissions-check",
     "allow-chatgpt-check",
-    "allow-onboarding"
+    "allow-onboarding",
+    "allow-ollama-models",
+    "allow-fit-popover",
+    "allow-hide-popover"
   ]
 }

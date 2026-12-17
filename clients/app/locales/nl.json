@@ -245,5 +245,19 @@
   "drive.off": "Besturen staat uit.",
   "error.drive_owner": "Besturen heeft de brain nodig die Freefall zelf heeft gestart. Zet Brain automatisch starten aan in Instellingen.",
   "pill.consent.title": "Freefall vraagt toestemming voordat het je scherm verstuurt",
-  "pill.accept": "Akkoord"
+  "pill.accept": "Akkoord",
+  "bar.placeholder": "Vraag Freefall…",
+  "bar.listening": "Luistert… klik nogmaals op de microfoon om te versturen",
+  "bar.mic": "Praten",
+  "bar.stop_listening": "Verstuur wat je zei",
+  "bar.back": "Terug",
+  "bar.voice_task": "Gesproken verzoek",
+  "model.label": "Model",
+  "model.chatgpt": "ChatGPT-abonnement",
+  "model.chatgpt.ready": "Aangemeld met Codex",
+  "model.chatgpt.signin": "Voer eerst codex login uit in een terminal",
+  "model.ollama": "Ollama, op deze computer",
+  "model.no_vision": "Kan het scherm niet zien",
+  "model.ollama_off": "Ollama draait niet",
+  "model.loading": "Modellen laden…"
 }

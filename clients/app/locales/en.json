@@ -245,5 +245,19 @@
   "drive.off": "Drive mode is off.",
   "error.drive_owner": "Drive mode needs the brain Freefall started itself. Turn on Start the brain automatically in Settings.",
   "pill.consent.title": "Freefall asks before sending your screen",
-  "pill.accept": "Accept"
+  "pill.accept": "Accept",
+  "bar.placeholder": "Ask Freefall…",
+  "bar.listening": "Listening… click the mic again to send",
+  "bar.mic": "Talk",
+  "bar.stop_listening": "Send what you said",
+  "bar.back": "Back",
+  "bar.voice_task": "Spoken request",
+  "model.label": "Model",
+  "model.chatgpt": "ChatGPT plan",
+  "model.chatgpt.ready": "Signed in with Codex",
+  "model.chatgpt.signin": "Run codex login in a terminal first",
+  "model.ollama": "Ollama, on this computer",
+  "model.no_vision": "Cannot see the screen",
+  "model.ollama_off": "Ollama is not running",
+  "model.loading": "Loading models…"
 }

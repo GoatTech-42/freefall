@@ -59,7 +59,7 @@ describe('App', () => {
     const w = mount(App, { props: { api } })
     await flushPromises()
     expect(lang.value).toBe('nl')
-    expect(w.text()).toContain('Nog geen taken.')
+    expect(w.text()).toContain('Geschiedenis')
     expect(w.get('input[type="text"]').attributes('placeholder')).toContain('Vraag Freefall')
   })
 
@@ -74,7 +74,8 @@ describe('App', () => {
     await retry.trigger('click')
     await flushPromises()
     expect(api.brainStatus).toHaveBeenCalledWith(true)
-    expect(w.text()).toContain('Brain started by Freefall')
+    // The bar shows the brain line only while something is wrong.
+    expect(w.text()).not.toContain('Brain not reachable')
   })
 
   it('never shows a stored key: only whether it is set', async () => {

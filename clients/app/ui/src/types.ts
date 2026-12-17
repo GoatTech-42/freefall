@@ -163,3 +163,8 @@ export interface OnboardingView {
   consent_covered: boolean
   permissions_ok: boolean
 }
+
+export interface OllamaModel {
+  name: string
+  vision: boolean
+}

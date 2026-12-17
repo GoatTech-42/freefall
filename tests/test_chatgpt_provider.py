@@ -31,9 +31,10 @@ from freefall.types import Frame
 STUB = Path(__file__).with_name("codex_stub.py")
 MSGS = [Message("system", "SYSTEM PROMPT"), Message("user", "Task: open a new Safari tab")]
 FRAME = Frame(b"\xff\xd8jpeg", 64, 40, 0.0)
-# Trusting a Codex rests on POSIX owners and mode bits; on Windows none is
-# trusted (test_doctor_without_posix_ownership_checks), and the stub runs by shebang.
-posix_only = pytest.mark.skipif(sys.platform == "win32", reason="no Codex is trusted on Windows yet")
+# These tests build POSIX executables (mode bits, a shebang stub). Windows trust
+# rests on ACLs instead: see the windows_only tests.
+posix_only = pytest.mark.skipif(sys.platform == "win32", reason="POSIX executables and mode bits")
+windows_only = pytest.mark.skipif(sys.platform != "win32", reason="Windows ACLs")
 
 
 @pytest.fixture(autouse=True)
@@ -118,8 +119,9 @@ def unexpected_status(_):
     pytest.fail("doctor must not probe Codex login status")
 
 
+@posix_only
 def test_doctor_without_posix_ownership_checks(tmp_path, monkeypatch):
-    """Windows has no getuid. Neither discovery nor an explicit path can establish trust."""
+    """A POSIX platform without getuid. Neither discovery nor an explicit path can establish trust."""
     exe = make_exe(tmp_path / "bin/codex")
     monkeypatch.delattr(os, "getuid", raising=False)
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
@@ -885,3 +887,71 @@ def test_open_a_new_safari_tab_reaches_a_dry_run_action_on_fixture_app(codex):
         f"\nDONE CHECK: {len(cmds)} dry-run command(s) {[c['line'] for c in cmds]}, "
         f"{len(safety)} safety check(s) allow, final state {final['state']}"
     )
+
+
+def _locked(folder: Path) -> Path:
+    """`folder` with a protected ACL: only SYSTEM and this user, inherited by children."""
+    import subprocess
+
+    from freefall._win32 import current_user_sid
+
+    folder.mkdir(parents=True, exist_ok=True)
+    me = current_user_sid()
+    subprocess.run(
+        ["icacls", str(folder), "/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F", f"*{me}:(OI)(CI)F"],
+        check=True, capture_output=True,
+    )
+    return folder
+
+
+def _grant_everyone_write(path: Path) -> None:
+    import subprocess
+
+    subprocess.run(["icacls", str(path), "/grant", "*S-1-1-0:(W)"], check=True, capture_output=True)
+
+
+def _npm_install(npm: Path) -> Path:
+    """A fake npm global folder: codex.cmd plus the native binary it runs."""
+    (npm / "codex.cmd").write_text("@echo off\r\n", encoding="utf-8")
+    exe = npm / chatgpt._NPM_CODEX_EXE[0]
+    exe.parent.mkdir(parents=True)
+    exe.write_bytes(b"MZ")
+    return exe
+
+
+@windows_only
+def test_windows_acl_check_trusts_a_locked_folder_and_not_a_world_writable_one(tmp_path):
+    from freefall._win32 import safe_owner
+
+    folder = _locked(tmp_path / "locked")
+    assert safe_owner(folder)
+    _grant_everyone_write(folder)
+    assert not safe_owner(folder)
+    assert not safe_owner(tmp_path / "missing")
+
+
+@windows_only
+def test_windows_finds_the_native_codex_behind_npms_cmd_and_never_the_cmd(tmp_path):
+    npm = _locked(tmp_path / "npm")
+    exe = _npm_install(npm)
+    found = chatgpt.find_codex(None, env={"PATH": str(npm)}, home=tmp_path / "home")
+    assert found == str(exe) and found.lower().endswith(".exe")
+    exe.unlink()  # a codex.cmd with nothing native behind it is never run
+    assert chatgpt.find_codex(None, env={"PATH": str(npm)}, home=tmp_path / "home") is None
+
+
+@windows_only
+def test_windows_rejects_codex_when_any_folder_on_the_way_is_writable_by_others(tmp_path):
+    npm = _locked(tmp_path / "npm")
+    exe = _npm_install(npm)
+    _grant_everyone_write(npm / "node_modules" / "@openai")
+    assert chatgpt.find_codex(None, env={"PATH": str(npm)}, home=tmp_path / "home") is None
+    assert exe.is_file()
+
+
+@windows_only
+def test_windows_child_env_has_system_folders_and_no_keys(monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    env = chatgpt.child_env(r"C:\Windows\System32\cmd.exe")
+    assert "OPENAI_API_KEY" not in env and "SYSTEMROOT" in env and "USERPROFILE" in env
+    assert os.path.join(env["SYSTEMROOT"], "System32").lower() in env["PATH"].lower().split(";")

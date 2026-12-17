@@ -41,6 +41,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 from collections import deque
 from glob import glob
 from pathlib import Path
@@ -181,11 +182,16 @@ def _candidate_dirs(home: Path) -> list[str]:
         str(home / ".cargo/bin"),
     ]
     dirs += sorted(glob(str(home / ".nvm/versions/node/*/bin")), reverse=True)
+    if sys.platform == "win32":
+        dirs.append(str(home / "AppData" / "Roaming" / "npm"))  # npm's global prefix
     return dirs
 
 
 def ownership_issue() -> str | None:
-    """Windows needs a native ownership check before we can trust a CLI."""
+    """None where Freefall can check who owns a CLI: POSIX owners and mode
+    bits, or Windows ACLs (`_win32.safe_owner`)."""
+    if sys.platform == "win32":
+        return None
     if not hasattr(os, "getuid"):
         return (
             "Freefall could not find a trusted Codex CLI because file ownership checks "
@@ -198,6 +204,10 @@ def _safe_owner(path: Path) -> bool:
     """Owned by root or this user, not writable by others (or by a group that is not wheel/admin)."""
     if ownership_issue():
         return False
+    if sys.platform == "win32":
+        from .._win32 import safe_owner
+
+        return safe_owner(path)
     try:
         st = path.stat()
     except OSError:
@@ -220,8 +230,34 @@ def trusted_executable(path: str | Path) -> str | None:
         return None
     if not real.is_file() or not os.access(real, os.X_OK):
         return None
+    if sys.platform == "win32" and real.suffix.lower() != ".exe":
+        return None  # never a .cmd or .bat: cmd.exe re-parses their arguments
     if all(_safe_owner(x) for x in {p.parent, real, real.parent}):
         return str(p)
+    return None
+
+
+# Where npm's `codex.cmd` keeps the native binary it runs, relative to the npm
+# folder (the platform package nested in @openai/codex, or hoisted next to it).
+_NPM_CODEX_EXE = [
+    "node_modules/@openai/codex/node_modules/@openai/codex-win32-x64/vendor/x86_64-pc-windows-msvc/bin/codex.exe",
+    "node_modules/@openai/codex-win32-x64/vendor/x86_64-pc-windows-msvc/bin/codex.exe",
+]
+
+
+def _windows_codex(folder: str) -> str | None:
+    """Windows: `codex.exe` in `folder`, or the native binary behind npm's
+    `codex.cmd` there, run directly (no cmd.exe, no node). Every folder from
+    `folder` down to the binary must pass the ownership check too."""
+    direct = trusted_executable(os.path.join(folder, "codex.exe"))
+    if direct or not os.path.isfile(os.path.join(folder, "codex.cmd")):
+        return direct
+    base = Path(folder)
+    for rel in _NPM_CODEX_EXE:
+        exe = base / rel
+        chain = [base.joinpath(*Path(rel).parts[:i]) for i in range(1, len(Path(rel).parts))]
+        if exe.is_file() and all(_safe_owner(d) for d in chain):
+            return trusted_executable(exe)
     return None
 
 
@@ -260,7 +296,10 @@ def find_codex(config: Any = None, env: dict[str, str] | None = None, home: Path
         if folder in seen or not _safe_owner(Path(folder)):
             continue
         seen.add(folder)
-        found = trusted_executable(os.path.join(folder, "codex"))
+        if sys.platform == "win32":
+            found = _windows_codex(folder)
+        else:
+            found = trusted_executable(os.path.join(folder, "codex"))
         if found:
             return found
     return None
@@ -289,6 +328,27 @@ _ENV_KEEP = {
     "all_proxy",
     "__CF_USER_TEXT_ENCODING",
 }
+# What a Windows program needs to find its profile, temp folder and system DLLs.
+_ENV_KEEP_WINDOWS = {
+    "SYSTEMROOT",
+    "WINDIR",
+    "SYSTEMDRIVE",
+    "USERPROFILE",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "USERNAME",
+    "USERDOMAIN",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "PROGRAMDATA",
+    "TEMP",
+    "TMP",
+    "PATHEXT",
+    "COMSPEC",
+    "PROCESSOR_ARCHITECTURE",
+    "NUMBER_OF_PROCESSORS",
+    "OS",
+}
 
 
 def child_env(codex: str, env: dict[str, str] | None = None, home: Path | None = None) -> dict[str, str]:
@@ -296,12 +356,21 @@ def child_env(codex: str, env: dict[str, str] | None = None, home: Path | None =
     `codex` was found, where it really lives (an npm install runs
     `#!/usr/bin/env node`), the usual install folders and the system ones."""
     env = os.environ if env is None else env
-    out = {k: v for k, v in env.items() if k in _ENV_KEEP or k.startswith("LC_")}
+    if sys.platform == "win32":  # Windows variable names ignore case
+        keep = {k.upper() for k in _ENV_KEEP | _ENV_KEEP_WINDOWS}
+        out = {k: v for k, v in env.items() if k.upper() in keep}
+    else:
+        out = {k: v for k, v in env.items() if k in _ENV_KEEP or k.startswith("LC_")}
+    if sys.platform == "win32":
+        root = env.get("SYSTEMROOT", r"C:\Windows")
+        system = [os.path.join(root, "System32"), root]
+    else:
+        system = _SYSTEM_PATH
     folders = [
         os.path.dirname(codex),
         os.path.dirname(os.path.realpath(codex)),
         *_candidate_dirs(home or Path.home()),
-        *_SYSTEM_PATH,
+        *system,
     ]
     path: list[str] = []
     for f in folders:

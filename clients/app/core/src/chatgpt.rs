@@ -128,7 +128,7 @@ pub fn status(codex: &Path, timeout: Duration) -> SignIn {
         }
     }
     if let Some(dir) = codex.parent() {
-        cmd.env("PATH", format!("{}:/usr/bin:/bin", dir.display()));
+        cmd.env("PATH", child_path(dir, std::env::var_os("PATH").as_deref()));
     }
     let Ok(mut child) = cmd.spawn() else {
         return SignIn::Unknown;
@@ -160,6 +160,21 @@ pub fn status(codex: &Path, timeout: Duration) -> SignIn {
             }
         }
     }
+}
+
+/// PATH for `codex login status`: Codex's folder first. On Windows the
+/// inherited PATH follows (`;`-separated), because npm's `codex.cmd` runs
+/// `node` found through PATH; elsewhere only the system folders.
+#[cfg(windows)]
+fn child_path(dir: &Path, inherited: Option<&std::ffi::OsStr>) -> std::ffi::OsString {
+    let rest = inherited.map(std::env::split_paths).into_iter().flatten();
+    std::env::join_paths(std::iter::once(dir.to_path_buf()).chain(rest))
+        .unwrap_or_else(|_| dir.as_os_str().to_os_string())
+}
+
+#[cfg(not(windows))]
+fn child_path(dir: &Path, _inherited: Option<&std::ffi::OsStr>) -> std::ffi::OsString {
+    format!("{}:/usr/bin:/bin", dir.display()).into()
 }
 
 /// Everything in one call.
@@ -208,6 +223,31 @@ mod tests {
         std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o757)).unwrap();
         assert_eq!(find_codex("/nonexistent-home", Some(&path)), None, "world-writable");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_npm_codex_cmd_finds_node_through_the_inherited_path() {
+        // npm's codex.cmd runs `node` from PATH; with only Codex's folder on PATH
+        // it fails and a signed-in user reads as signed out.
+        if std::process::Command::new("node").arg("--version").output().is_err() {
+            eprintln!("skip: node is not on PATH");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("ff-codex-npm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let codex = dir.join("codex.cmd");
+        std::fs::write(&codex, "@node -e \"console.log('Logged in using ChatGPT')\"\r\n").unwrap();
+        assert_eq!(status(&codex, Duration::from_secs(10)), SignIn::Chatgpt);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_windows_child_path_puts_codex_first_then_the_inherited_path() {
+        let p = child_path(Path::new(r"C:\npm"), Some(std::ffi::OsStr::new(r"C:\node;C:\Windows")));
+        assert_eq!(p, std::ffi::OsString::from(r"C:\npm;C:\node;C:\Windows"));
     }
 
     #[test]

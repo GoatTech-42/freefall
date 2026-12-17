@@ -449,6 +449,12 @@ fn main() {
                 flow: Mutex::new(None),
             });
             tauri_app.manage(state.clone());
+            // The windows are `"create": false` in tauri.conf.json and built only
+            // now: a page that loads before `manage` gets "state not managed" from
+            // its first command (`boot`), which WebView2 on Windows hits.
+            for config in tauri_app.config().app.windows.clone() {
+                tauri::WebviewWindowBuilder::from_config(&handle, &config)?.build()?;
+            }
             state.bridge.set_drive_consent(state.settings.get().drive_consent);
             extra::register_talk(&handle, &state);
 

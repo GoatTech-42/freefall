@@ -12,6 +12,7 @@
     "windows": [
       {
         "label": "popover",
+        "create": false,
         "title": "Freefall",
         "url": "index.html",
         "width": 520,
@@ -25,6 +26,7 @@
       },
       {
         "label": "overlay",
+        "create": false,
         "title": "Freefall overlay",
         "url": "overlay.html",
         "width": 1280,
@@ -43,6 +45,7 @@
       },
       {
         "label": "pill",
+        "create": false,
         "title": "Freefall confirm",
         "url": "pill.html",
         "width": 460,

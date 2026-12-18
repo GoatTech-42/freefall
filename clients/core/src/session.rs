@@ -86,7 +86,11 @@ fn another_freefall(error: String) -> String {
 /// Drains the user's input since the last call (the OS monitor).
 pub type UserMonitor = Box<dyn FnMut() -> Vec<UserEvent>>;
 
-const KEEP_FRAMES: usize = 16;
+/// Frame mappings kept for commands. A frame goes out about every second,
+/// changed or not, and a local model can plan for well over 16 s: a command
+/// for an evicted frame fails as `no_frame_mapping`. A mapping is a few
+/// numbers, so five minutes of them cost nothing.
+const KEEP_FRAMES: usize = 300;
 const KEEP_TABLES: usize = 8;
 
 const POINTER_REFUSAL_HINT: &str =

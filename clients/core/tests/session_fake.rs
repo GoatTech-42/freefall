@@ -1090,3 +1090,25 @@ fn drawings_never_cover_a_password_field() {
         .count();
     assert_eq!(drawn, 2, "only the two clear of the password field were drawn");
 }
+
+#[test]
+fn a_slow_plan_still_maps_a_frame_from_minutes_ago() {
+    let (mut c, mut brain, h) = session(Mode::DryRun, false);
+    let mut capture = |c: &mut Client<MemTransport>, brain: &mut Brain| {
+        assert!(c.capture_once().unwrap());
+        brain.expect("media");
+        brain.expect("media.frame.meta");
+    };
+    for _ in 0..200 {
+        capture(&mut c, &mut brain);
+    }
+    // A local model that planned on frame 1 for over three minutes.
+    let r = command(&mut brain, &mut c, json!([{"cmd_id": "c1", "line": "click 640 360", "frame_seq": 1, "mode": "dry-run"}]));
+    assert_eq!(r[0]["observed"]["via"], json!("dry-run"), "{r:?}");
+    for _ in 0..101 {
+        capture(&mut c, &mut brain);
+    }
+    let r = command(&mut brain, &mut c, json!([{"cmd_id": "c2", "line": "click 640 360", "frame_seq": 1, "mode": "dry-run"}]));
+    assert_eq!(r[0]["error"], json!("no_frame_mapping"), "a frame past the history is still refused");
+    assert!(h.posted.borrow().is_empty());
+}

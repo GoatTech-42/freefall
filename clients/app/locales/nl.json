@@ -271,5 +271,6 @@
   "voice.stt.default": "Standaard van het brein",
   "voice.stt.default_hint": "De eigen keuze van het brein; kan een API-sleutel nodig hebben",
   "voice.stt.on_device": "Gedownload model, draait op deze computer",
-  "voice.silent": "De microfoon is stil. Controleer of hij niet gedempt is, of kies een andere onder Stem."
+  "voice.silent": "De microfoon is stil. Controleer of hij niet gedempt is, of kies een andere onder Stem.",
+  "model.codex.default": "Standaard van Codex"
 }

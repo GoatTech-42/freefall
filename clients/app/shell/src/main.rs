@@ -48,7 +48,7 @@ static BLUR_HIDDEN: Mutex<Option<std::time::Instant>> = Mutex::new(None);
 /// How long a finished task's companion and drawings stay before the overlay hides.
 const LINGER: std::time::Duration = std::time::Duration::from_secs(6);
 /// A task may run this long (seconds) before the client gives up.
-const TASK_SECONDS: u64 = 300;
+const TASK_SECONDS: u64 = 86_400;
 
 pub(crate) struct App {
     lang: Lang,
@@ -416,6 +416,7 @@ fn main() {
             extra::fit_popover,
             extra::hide_popover,
             extra::list_mics,
+            extra::codex_models,
             extra::mic_level
         ])
         .setup(move |tauri_app| {

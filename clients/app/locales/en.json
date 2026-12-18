@@ -271,5 +271,6 @@
   "voice.stt.default": "Brain default",
   "voice.stt.default_hint": "The brain's own choice; may need an API key",
   "voice.stt.on_device": "Downloaded model, runs on this computer",
-  "voice.silent": "The microphone is silent. Check it isn't muted, or pick another one under Voice."
+  "voice.silent": "The microphone is silent. Check it isn't muted, or pick another one under Voice.",
+  "model.codex.default": "Codex default"
 }

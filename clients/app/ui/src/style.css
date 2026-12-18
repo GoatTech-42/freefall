@@ -156,3 +156,5 @@ body:has(.bar-ui) { background: transparent; }
 .agent-cursor .ripple.double { animation: agent-ripple 420ms cubic-bezier(0.22, 1, 0.36, 1) 2 forwards; }
 @keyframes agent-ripple { from { transform: scale(0.2); opacity: 1; } to { transform: scale(1.4); opacity: 0; } }
 @media (prefers-reduced-motion: reduce) { .agent-cursor .ripple { animation-duration: 1ms; } }
+.bar-ui .model-menu li.sub button { padding-left: 24px; }
+.bar-ui .model-menu li.sub.muted { padding-left: 24px; }

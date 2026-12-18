@@ -206,4 +206,18 @@ describe('App', () => {
     expect(w.find('[data-testid="silent"]').exists()).toBe(false)
     vi.useRealTimers()
   })
+
+  it('lists the ChatGPT plan models and saves the one picked', async () => {
+    const { api } = fakeApi({ chatgptCheck: vi.fn(async () => 'chatgpt') } as Partial<Api>)
+    const w = mount(App, { props: { api } })
+    await flushPromises()
+    await w.get('[data-testid="model-chip"]').trigger('click')
+    await flushPromises()
+    expect(api.codexModels).toHaveBeenCalled()
+    expect(w.text()).toContain('Codex default')
+    await w.get('[data-codex-model="gpt-6.2-astra"]').trigger('click')
+    await flushPromises()
+    expect(api.settingsSet).toHaveBeenCalledWith({ provider: 'chatgpt', model: 'gpt-6.2-astra' })
+    expect(w.get('[data-testid="model-chip"]').text()).toContain('ChatGPT plan · gpt-6.2-astra')
+  })
 })

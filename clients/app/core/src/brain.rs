@@ -63,6 +63,10 @@ pub fn find_python(exe: &Path, resource_dir: Option<&Path>, get: &dyn Fn(&str) -
 
 /// The brain command on `addr`, with `env` as its provider keys and `extra`
 /// validated arguments (provider, speech model; see `Settings::brain_args`).
+/// Turn and time budget for the app's brain: in practice no limit.
+const UNLIMITED_TURNS: &str = "1000000";
+const TASK_SECONDS_ENV: &str = "86400";
+
 pub fn command(
     python: &Path,
     addr: SocketAddr,
@@ -77,7 +81,12 @@ pub fn command(
         .arg("--port")
         .arg(addr.port().to_string())
         .args(extra)
-        .env("FREEFALL_EXIT_WITH_APP", "1");
+        .env("FREEFALL_EXIT_WITH_APP", "1")
+        // A task from the app runs until it is done, or the user takes over,
+        // presses Stop or Esc twice; the repeat detector still ends a run that
+        // goes nowhere. No turn count and a day for the planning run.
+        .env("FREEFALL_MAX_TURNS", UNLIMITED_TURNS)
+        .env("FREEFALL_MAX_SECONDS", TASK_SECONDS_ENV);
     // The brain this app starts serves this app only, and the proof of this
     // token is what lets it honour the user's Drive consent. Environment only.
     match owner {
@@ -427,6 +436,8 @@ mod tests {
         let envs: Vec<_> = cmd.get_envs().collect();
         assert!(envs.contains(&("OPENAI_API_KEY".as_ref(), Some("<KEY>".as_ref()))));
         assert!(envs.contains(&("FREEFALL_EXIT_WITH_APP".as_ref(), Some("1".as_ref()))));
+        assert!(envs.contains(&("FREEFALL_MAX_TURNS".as_ref(), Some("1000000".as_ref()))), "no turn limit");
+        assert!(envs.contains(&("FREEFALL_MAX_SECONDS".as_ref(), Some("86400".as_ref()))));
         assert!(
             envs.contains(&("FREEFALL_OWNER_TOKEN".as_ref(), None)),
             "no token unless this app owns the brain"

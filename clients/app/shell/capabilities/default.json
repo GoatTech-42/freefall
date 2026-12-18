@@ -38,6 +38,7 @@
     "allow-fit-popover",
     "allow-hide-popover",
     "allow-list-mics",
-    "allow-mic-level"
+    "allow-mic-level",
+    "allow-codex-models"
   ]
 }

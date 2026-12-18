@@ -478,6 +478,15 @@ pub fn fit_popover(handle: AppHandle, height: f64) {
     }
 }
 
+/// The ChatGPT plan's models, asked of the brain (which runs the user's Codex CLI).
+#[tauri::command]
+pub async fn codex_models(app: State<'_, Arc<App>>) -> Result<Value, String> {
+    let cli = cli(&app)?;
+    tauri::async_runtime::spawn_blocking(move || cli.codex_models())
+        .await
+        .map_err(|e| e.to_string())?
+}
+
 /// The microphones the user can choose from (Windows; empty elsewhere).
 #[tauri::command]
 pub async fn list_mics() -> Result<Vec<String>, String> {

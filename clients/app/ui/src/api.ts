@@ -3,7 +3,7 @@
 import { invoke } from '@tauri-apps/api/core'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import type {
-  AppEntry, AppError, Boot, BrainStatus, ChatgptSignIn, HistoryEntry, NotesAnswer, OnboardingView, OverlayModel,
+  AppEntry, AppError, Boot, CodexModel, BrainStatus, ChatgptSignIn, HistoryEntry, NotesAnswer, OnboardingView, OverlayModel,
   OllamaModel, PermissionRow, SettingsView, SpeechProgress, SpeechStatus, TaskInfo,
 } from './types'
 
@@ -46,6 +46,7 @@ export const api = {
   onBrain: (f: (s: BrainStatus) => void): Promise<UnlistenFn> =>
     listen<BrainStatus>('brain-status', (e) => f(e.payload)),
   ollamaModels: () => invoke<OllamaModel[]>('ollama_models'),
+  codexModels: () => invoke<CodexModel[]>('codex_models'),
   fitPopover: (height: number) => invoke<void>('fit_popover', { height }),
   hidePopover: () => invoke<void>('hide_popover'),
   listMics: () => invoke<string[]>('list_mics'),

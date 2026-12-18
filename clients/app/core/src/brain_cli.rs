@@ -212,6 +212,18 @@ impl BrainCli {
         serde_json::from_str(out.trim()).map_err(|_| "The brain did not answer. Try again in a moment.".to_string())
     }
 
+    /// `models --provider chatgpt --json`: the models the user's ChatGPT plan offers,
+    /// through their Codex CLI (id, name, vision, default).
+    pub fn codex_models(&self) -> Result<serde_json::Value, String> {
+        let (code, out) = self.run(&["models", "--provider", "chatgpt", "--json"], Duration::from_secs(60))?;
+        let fail = || "Codex did not list its models. Check that it is signed in (codex login).".to_string();
+        if code != 0 {
+            return Err(out.lines().find_map(|l| l.strip_prefix("error: ")).map(str::to_string).unwrap_or_else(fail));
+        }
+        let v: serde_json::Value = serde_json::from_str(out.trim()).map_err(|_| fail())?;
+        Ok(v["models"].clone())
+    }
+
     /// `update check --json`: one JSON object, status "up-to-date", "available" or "error".
     pub fn update_check(&self) -> Result<serde_json::Value, String> {
         let (_, out) = self.run(&["update", "check", "--json"], Duration::from_secs(40))?;

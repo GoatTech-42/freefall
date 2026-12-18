@@ -955,3 +955,20 @@ def test_windows_child_env_has_system_folders_and_no_keys(monkeypatch):
     env = chatgpt.child_env(r"C:\Windows\System32\cmd.exe")
     assert "OPENAI_API_KEY" not in env and "SYSTEMROOT" in env and "USERPROFILE" in env
     assert os.path.join(env["SYSTEMROOT"], "System32").lower() in env["PATH"].lower().split(";")
+
+
+def test_model_choices_keep_visible_models_with_image_input_and_the_default():
+    listing = {
+        "data": [
+            {"id": "a", "model": "gpt-a", "displayName": "GPT-A", "inputModalities": ["text", "image"], "isDefault": True},
+            {"id": "b", "model": "gpt-b", "displayName": "GPT-B", "inputModalities": ["text"], "hidden": False},
+            {"id": "h", "model": "gpt-hidden", "displayName": "Hidden", "inputModalities": ["image"], "hidden": True},
+            {"displayName": "no id"},
+            "junk",
+        ]
+    }
+    assert chatgpt.model_choices(listing) == [
+        {"id": "gpt-a", "name": "GPT-A", "vision": True, "default": True},
+        {"id": "gpt-b", "name": "GPT-B", "vision": False, "default": False},
+    ]
+    assert chatgpt.model_choices({"data": "nope"}) == [] and chatgpt.model_choices(None) == []

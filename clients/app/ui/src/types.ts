@@ -174,6 +174,14 @@ export interface OnboardingView {
   permissions_ok: boolean
 }
 
+/** A model the ChatGPT plan offers, from the brain's `models --provider chatgpt`. */
+export interface CodexModel {
+  id: string
+  name: string
+  vision: boolean
+  default: boolean
+}
+
 export interface OllamaModel {
   name: string
   vision: boolean

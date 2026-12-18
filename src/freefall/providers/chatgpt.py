@@ -765,6 +765,41 @@ async def shared_client(
         return client
 
 
+def model_choices(listing: Any) -> list[dict]:
+    """`model/list` from the app-server -> what a model picker shows: id, name,
+    whether it reads images (the planner needs a screenshot) and the default.
+    Hidden models are left out."""
+    data = listing.get("data") if isinstance(listing, dict) else None
+    out = []
+    for m in data if isinstance(data, list) else []:
+        if not isinstance(m, dict) or m.get("hidden"):
+            continue
+        mid = m.get("model") or m.get("id")
+        if not isinstance(mid, str) or not mid:
+            continue
+        modalities = m.get("inputModalities")
+        out.append(
+            {
+                "id": mid,
+                "name": str(m.get("displayName") or mid),
+                "vision": isinstance(modalities, list) and "image" in modalities,
+                "default": bool(m.get("isDefault")),
+            }
+        )
+    return out
+
+
+async def list_models(config: Any) -> list[dict]:
+    """The models this ChatGPT sign-in can plan with, asked of the same
+    locked-down app-server the provider uses (no thread, no turn)."""
+    provider = create("", config)
+    try:
+        client = await provider._client()
+        return model_choices(await client.request("model/list", {}, timeout=30))
+    finally:
+        await close_all()
+
+
 async def close_all() -> None:
     """Stop every app-server this process started (tests, shutdown)."""
     for key, client in list(_CLIENTS.items()):

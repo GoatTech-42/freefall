@@ -42,6 +42,7 @@ export function mockApi(over: Record<string, unknown> = {}) {
     fitPopover: vi.fn(async () => {}),
     hidePopover: vi.fn(async () => {}),
     listMics: vi.fn(async () => ['Microphone Array', 'Headset Mic']),
+    codexModels: vi.fn(async () => [{ id: 'gpt-6.3-astra', name: 'GPT-6.3-Astra', vision: true, default: true }, { id: 'gpt-6.2-astra', name: 'GPT-6.2-Astra', vision: true, default: false }]),
     micLevel: vi.fn(async () => 0.4),
     onSummon: vi.fn(async () => () => {}),
     setContext: vi.fn(async () => {}),

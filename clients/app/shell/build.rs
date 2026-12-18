@@ -34,6 +34,7 @@ fn main() {
         "fit_popover",
         "hide_popover",
         "list_mics",
+        "codex_models",
         "mic_level",
     ]);
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(app)).expect("tauri build");

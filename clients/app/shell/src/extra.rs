@@ -70,6 +70,9 @@ pub fn settings_set(handle: AppHandle, app: State<'_, Arc<App>>, patch: Value) -
     let Value::Object(patch) = patch else {
         return Err("a settings change is an object".into());
     };
+    if app.ptt.live() {
+        return Err("End live voice before changing settings.".into());
+    }
     let before = app.settings.get();
     let mut current = serde_json::to_value(&before).map_err(|e| e.to_string())?;
     let obj = current.as_object_mut().ok_or("settings are an object")?;
@@ -87,6 +90,9 @@ pub fn settings_set(handle: AppHandle, app: State<'_, Arc<App>>, patch: Value) -
 
 /// Side effects of a settings change.
 fn apply_change(handle: &AppHandle, app: &Arc<App>, before: &Settings, after: &Settings) {
+    if before.provider != after.provider || before.model != after.model {
+        app.bridge.forget_context();
+    }
     if before.talk_shortcut != after.talk_shortcut {
         register_talk(handle, app);
     }
@@ -137,7 +143,11 @@ pub fn accept_consent(app: State<'_, Arc<App>>) -> Result<SettingsView, String> 
 /// The popover's current mode and app, for the talk key.
 #[tauri::command]
 pub fn set_context(app: State<'_, Arc<App>>, mode: String, app_name: Option<String>) {
-    *app.context.lock().unwrap() = (mode, app_name.filter(|a| !a.trim().is_empty()));
+    let mut context = app.context.lock().unwrap();
+    if *context != (mode.clone(), app_name.clone()) && app.ptt.live() {
+        app.ptt.cancel();
+    }
+    *context = (mode, app_name);
 }
 
 fn check_ready(app: &App) -> Result<(String, Option<String>), AppError> {
@@ -154,20 +164,19 @@ fn check_ready(app: &App) -> Result<(String, Option<String>), AppError> {
 
 /// Start talking (the popover's Talk button; the hotkey does the same).
 #[tauri::command]
-pub fn ptt_press(app: State<'_, Arc<App>>) -> Result<(), AppError> {
-    press(&app)
+pub fn ptt_press(app: State<'_, Arc<App>>, previous: Option<u64>, live: Option<bool>) -> Result<(), AppError> {
+    let (mode, private) = check_ready(&app)?;
+    app.voice.stop();
+    app.ptt
+        .begin(&mode, private.as_deref(), previous, live.unwrap_or(false))
 }
 
 #[tauri::command]
-pub fn ptt_release(app: State<'_, Arc<App>>) {
+pub fn ptt_release(handle: AppHandle, app: State<'_, Arc<App>>) {
+    if app.bridge.tasks().last().is_some_and(|t| t.mode == "drive") {
+        crate::hide(&handle, POPOVER);
+    }
     app.ptt.release();
-}
-
-pub fn press(app: &App) -> Result<(), AppError> {
-    let (mode, private) = check_ready(app)?;
-    // The talk key also ends anything being spoken.
-    app.voice.stop();
-    app.ptt.press(&mode, private.as_deref())
 }
 
 /// (Re)register the talk shortcut for this session. Wayland has no global
@@ -276,7 +285,7 @@ pub async fn speech_remove(app: State<'_, Arc<App>>, model: String) -> Result<()
 // ---- History, app notes, update check, permissions, onboarding ----
 
 use freefall_app_core::brain_cli::{NotesAction, NotesAnswer};
-use freefall_app_core::chatgpt::{self, SignIn};
+use freefall_app_core::chatgpt::SignIn;
 use freefall_app_core::history::Entry;
 use freefall_app_core::onboarding::{Facts, Flow, Step};
 use freefall_app_core::permissions::{self, Row};
@@ -327,15 +336,11 @@ pub fn permissions_check() -> Vec<Row> {
 }
 
 #[tauri::command]
-pub async fn chatgpt_check() -> Result<SignIn, String> {
-    tauri::async_runtime::spawn_blocking(|| {
-        let home = std::env::var("HOME")
-            .or_else(|_| std::env::var("USERPROFILE"))
-            .unwrap_or_default();
-        chatgpt::check(&home, std::env::var("PATH").ok().as_deref())
-    })
-    .await
-    .map_err(|e| e.to_string())
+pub async fn chatgpt_check(app: State<'_, Arc<App>>) -> Result<SignIn, String> {
+    let brain = cli(&app)?;
+    tauri::async_runtime::spawn_blocking(move || brain.chatgpt_check())
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[derive(Serialize)]
@@ -431,7 +436,8 @@ fn ollama_json(method: &str, path: &str, body: &str) -> Result<Value, String> {
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], 11434));
     let mut s = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(800))
         .map_err(|_| "Ollama is not running on this computer".to_string())?;
-    s.set_read_timeout(Some(Duration::from_secs(5))).map_err(|e| e.to_string())?;
+    s.set_read_timeout(Some(Duration::from_secs(5)))
+        .map_err(|e| e.to_string())?;
     write!(
         s,
         "{method} {path} HTTP/1.0\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
@@ -439,7 +445,9 @@ fn ollama_json(method: &str, path: &str, body: &str) -> Result<Value, String> {
     )
     .map_err(|e| e.to_string())?;
     let mut raw = Vec::new();
-    s.take(8 * 1024 * 1024).read_to_end(&mut raw).map_err(|e| e.to_string())?;
+    s.take(8 * 1024 * 1024)
+        .read_to_end(&mut raw)
+        .map_err(|e| e.to_string())?;
     let text = String::from_utf8_lossy(&raw);
     let (_, json) = text.split_once("\r\n\r\n").ok_or("no reply from Ollama")?;
     serde_json::from_str(json).map_err(|e| e.to_string())
@@ -458,7 +466,11 @@ pub async fn ollama_models() -> Result<Vec<OllamaModel>, String> {
             .map(|name| {
                 let body = serde_json::json!({ "model": name }).to_string();
                 let vision = ollama_json("POST", "/api/show", &body)
-                    .map(|v| v["capabilities"].as_array().is_some_and(|c| c.iter().any(|x| x == "vision")))
+                    .map(|v| {
+                        v["capabilities"]
+                            .as_array()
+                            .is_some_and(|c| c.iter().any(|x| x == "vision"))
+                    })
                     .unwrap_or(false);
                 OllamaModel { name, vision }
             })
@@ -497,13 +509,14 @@ pub async fn list_mics() -> Result<Vec<String>, String> {
 
 /// How loud the open microphone is (0..1), for the bar's waveform.
 #[tauri::command]
-pub fn mic_level(app: State<'_, Arc<App>>) -> f32 {
-    app.ptt.level()
+pub fn mic_level(app: State<'_, Arc<App>>) -> Option<f32> {
+    app.ptt.recording().then(|| app.ptt.level())
 }
 
 /// Esc in the bar.
 #[tauri::command]
-pub fn hide_popover(handle: AppHandle) {
+pub fn hide_popover(handle: AppHandle, app: State<'_, Arc<App>>) {
+    app.ptt.cancel();
     if let Some(w) = handle.get_webview_window(POPOVER) {
         let _ = w.hide();
     }

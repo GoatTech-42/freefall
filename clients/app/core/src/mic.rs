@@ -1,7 +1,7 @@
 //! The microphone behind one trait: a fake for tests, a command source on
 //! Linux (`pw-record`, else `arecord`, already 24 kHz mono PCM16) and cpal
-//! (WASAPI) on Windows. It is opened only while the talk key is held and
-//! closed on release; nothing here keeps a stream open.
+//! (WASAPI) on Windows. The voice controller owns the recording lifetime
+//! for both single requests and timed live conversations.
 
 use std::io::Read;
 use std::process::{Child, Command, Stdio};
@@ -119,6 +119,13 @@ impl Microphone for ToneMic {
                 rx.recv_timeout(std::time::Duration::from_millis(40)),
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout)
             ) {
+                // Simulate a short request followed by a pause. The demo
+                // exercises automatic end-of-speech detection as well.
+                if n % 72_000 >= 24_000 {
+                    sink(&[0; 960]);
+                    n += 960;
+                    continue;
+                }
                 let block: Vec<i16> = (0..960)
                     .map(|i| (((n + i) as f64 * 2.0 * std::f64::consts::PI * 300.0 / 24_000.0).sin() * 12_000.0) as i16)
                     .collect();

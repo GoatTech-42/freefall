@@ -462,14 +462,14 @@ class MemoryTransport(chatgpt.Transport):
         await self.from_codex.put(None)
 
 
-async def fake_codex(t: MemoryTransport, on_turn):
+async def fake_codex(t: MemoryTransport, on_turn, account_type="chatgpt"):
     while True:
         msg = await t.to_codex.get()
         m, rid = msg.get("method"), msg.get("id")
         if m == "initialize":
             await t.from_codex.put({"id": rid, "result": {}})
         elif m == "account/read":
-            await t.from_codex.put({"id": rid, "result": {"account": {"type": "chatgpt", "planType": "plus"}}})
+            await t.from_codex.put({"id": rid, "result": {"account": {"type": account_type, "planType": "plus"}}})
         elif m == "mcpServerStatus/list":
             await t.from_codex.put({"id": rid, "result": {"data": [], "nextCursor": None}})
         elif m == "thread/start":
@@ -479,6 +479,37 @@ async def fake_codex(t: MemoryTransport, on_turn):
             await on_turn(t)
         elif m == "turn/interrupt":
             await t.from_codex.put({"id": rid, "result": {}})
+
+
+def test_plan_rejects_api_key_before_sending_any_task():
+    async def go():
+        t = MemoryTransport()
+        peer = asyncio.create_task(fake_codex(t, None, "apiKey"))
+        try:
+            provider = chatgpt.ChatGPTProvider("", argv=["codex", "app-server"], transport_factory=lambda *_: t)
+            with pytest.raises(ProviderError, match="ChatGPT sign-in"):
+                await provider.warm()
+            assert not any(m.get("method") in ("thread/start", "turn/start") for m in t.sent)
+            assert not chatgpt._CLIENTS
+        finally:
+            peer.cancel()
+            await chatgpt.close_all()
+
+    asyncio.run(go())
+
+
+@pytest.mark.parametrize("path, expected", [(None, "missing"), ("trusted.exe", "chatgpt")])
+def test_model_picker_uses_brain_discovery(monkeypatch, capsys, tmp_path, path, expected):
+    from freefall.cli import main
+
+    seen = []
+    monkeypatch.setattr(chatgpt, "find_codex", lambda cfg: path)
+    monkeypatch.setattr(chatgpt, "login_status", lambda exe: seen.append(exe) or "chatgpt")
+    config = tmp_path / "empty.toml"
+    config.write_text("")
+    assert main(["models", "--config", str(config), "--provider", "chatgpt", "--login-status", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out) == expected
+    assert seen == ([path] if path else [])
 
 
 def run_memory(on_turn, consume):

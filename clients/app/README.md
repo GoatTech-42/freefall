@@ -14,8 +14,20 @@ clients/app/
 ## What it does
 
 - Tray / menu-bar item (Open, Quit; left click toggles the popover).
-- Popover: ask field, mode switch (dry-run, background, guide; drive is shown but locked), task list with
-  Stop, brain status line with "check again", a keys panel, a privacy note.
+- The launcher accepts text and voice. Drive stays locked until you enable it in Settings.
+  Choose **One app** and pick a running app to limit sharing. Both text and voice wait for a selection.
+- During a task, type or speak a correction directly. Freefall stops the previous worker and
+  waits for input to be released before starting the replacement. **Stop and redirect** lets
+  you pause before composing the correction. After completion, choose **Follow up** to continue.
+  Up to three previous exchanges (300 characters each for the request and reply) travel as
+  untrusted memory within the same mode and app scope. **New task** drops the context.
+- **Live voice** opens the microphone for up to 60 seconds. Pause for about 600 ms to submit.
+  Speak again to redirect or follow up. Use this in a quiet room because other voices can
+  trigger requests. Replies stay on screen while the microphone is open. Tap the mic or
+  dismiss the bar to discard unfinished speech. Use Stop to cancel a submitted task.
+  Drive hides the bar while it works and supports one utterance at a time.
+- Move the mouse or press a key to interrupt Drive, including while the planner is thinking.
+  Double Escape stops a session in every mode. Closing the launcher during recording cancels the utterance.
 - Brain launcher: when nothing answers on the brain URL (default `ws://127.0.0.1:8765/v1/session`,
   override with `FREEFALL_BRAIN_URL`, loopback only), it starts the brain Python and stops it on quit.
   Python is found in the Windows MSI layout (`brain\python\python.exe`), the AppImage layout
@@ -84,15 +96,14 @@ headless binaries set none of it and behave as before.
   on Windows (unverified). Background mode requires an app.
 - Drawings are kept off password fields in Private mode (the tree is read only there); a full-screen run cannot
   know where they are.
-- Not done: companion that follows the pointer, draw layer per display (primary monitor only), HiDPI scaling
-  of drawings beyond the core's points, `draw.event`.
+- The Windows overlay uses the captured monitor's physical bounds for the cursor and Guide drawings.
+  A task uses one monitor at a time. Live changes to the monitor layout may require a new task.
 
 ## Phase 3: voice
 
-- Push to talk: the popover's Talk button (hold) and a global shortcut (default Ctrl+Space; Ctrl+Shift+Space
-  when several keyboard layouts are set, read from `setxkbmap` on Linux). The shortcut is registered from Rust
-  with `tauri-plugin-global-shortcut` (press and release); no webview can register or listen to shortcuts.
-  Recorder in Settings; the backend validates it (one key, at least one modifier, no system combinations).
+- Press Ctrl+Space to toggle the launcher. With multiple keyboard layouts the default can be
+  Ctrl+Shift+Space. Click the microphone to record and click again to submit. Change the shortcut in Settings.
+  Rust registers it with `tauri-plugin-global-shortcut`. Webviews cannot register global shortcuts.
 - Wayland: no global shortcut. The UI says so and the Talk button is the way to talk. The GlobalShortcuts
   portal is not used yet.
 - Microphone behind a `Microphone` trait: a fake, a synthetic tone (`--fake`), `pw-record`/`arecord` on
@@ -117,7 +128,7 @@ headless binaries set none of it and behave as before.
   data (the backend refuses requests and the talk key until then, and the UI opens "What is sent"). The page
   left on is saved and resumes. A permissions page that is all in order is passed over.
 - Agent page: provider cards, key paste into the credential store (never shown again), "Use my ChatGPT plan"
-  (runs `codex login status` from trusted folders only and keeps one category), the Demo model (dry run or
+  (the brain checks its trusted Codex binary and returns only a sign-in category), the Demo model (dry run or
   Guide only), and a practice dry run on the Practice page.
 - Permissions per OS: Linux checks the display, the portal (Wayland), AT-SPI, a tray host and a recorder;
   Windows has nothing to grant except the microphone and says the elevated-window Esc limit.

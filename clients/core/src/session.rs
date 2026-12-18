@@ -147,6 +147,8 @@ pub struct Client<T: Transport> {
     /// Results not sent yet.
     finished: Vec<CommandResult>,
     stopped: bool,
+    // A Drive request is in flight even between command batches.
+    driving: bool,
     /// The OS user-input monitor (low-level hooks on Windows), polled between
     /// brain messages and before every command, so takeover and Esc twice
     /// fire while a batch runs.
@@ -194,6 +196,7 @@ impl<T: Transport> Client<T> {
             wake: None,
             finished: Vec::new(),
             stopped: false,
+            driving: false,
             monitor: None,
             log: Vec::new(),
             said: Vec::new(),
@@ -312,7 +315,12 @@ impl<T: Transport> Client<T> {
         Err(format!("{NOT_OURS} (no session.created from the brain)"))
     }
 
+    pub(crate) fn send_memory(&mut self, context: &str) -> Result<(), String> {
+        self.send("memory.set", &json!({ "text": context }))
+    }
+
     pub fn send_text(&mut self, text: &str) -> Result<(), String> {
+        self.driving = self.cfg.mode == Mode::Drive;
         self.send(ev::INPUT_TEXT_APPEND, &json!({ "text": text }))
     }
 
@@ -372,6 +380,11 @@ impl<T: Transport> Client<T> {
             }
             self.last_sent = Some((digest, now));
         }
+        // Capture can block. A stop during the grab must still prevent disclosure.
+        self.poll_user()?;
+        if self.stopped {
+            return Ok(false);
+        }
         self.seq += 1;
         let seq = self.seq;
         let size = [frame.width, frame.height];
@@ -408,6 +421,12 @@ impl<T: Transport> Client<T> {
 
     fn send_table(&mut self, target: TargetBinding, seq: u32, region: [f64; 4], size: [u32; 2]) -> Result<(), String> {
         let tree = self.b.ax.tree(target, region, size)?;
+        // A Windows UI Automation provider may have blocked during the read.
+        // Honor takeover before disclosing any newly read controls.
+        self.poll_user()?;
+        if self.stopped {
+            return Ok(());
+        }
         self.secure = privacy::secure_rects(&tree, target);
         let (elements, truncated) = privacy::element_table(&tree, target, size);
         if self.last_table.as_ref() == Some(&(elements.clone(), size))
@@ -472,6 +491,7 @@ impl<T: Transport> Client<T> {
                 if matches!(l.label.as_str(), "Paused" | "Listening") {
                     // The task ended. As on macOS, what is left never runs and
                     // nothing stays held; the brain forgets its holds here too.
+                    self.driving = false;
                     self.queue.clear();
                     self.wake = None;
                     self.release_input();
@@ -584,6 +604,7 @@ impl<T: Transport> Client<T> {
         if self.stopped {
             return Ok(());
         }
+        self.driving = self.cfg.mode == Mode::Drive;
         self.audio_error = None;
         self.send(ev::INPUT_AUDIO_END, &json!({}))
     }
@@ -664,8 +685,6 @@ impl<T: Transport> Client<T> {
         Ok(())
     }
 
-    /// A drawing line in display-local points. The frame the line refers to
-    /// gives the scale; `clear` needs none.
     /// The display points a pointer line acts on (the drag's start, then its
     /// end), mapped like drawings. None for other lines or without a frame.
     fn pointer_targets(&self, c: &WireCommand, line: &Line) -> Vec<(f64, f64, &'static str)> {
@@ -677,7 +696,9 @@ impl<T: Transport> Client<T> {
             Line::Drag { x1, y1, x2, y2 } => vec![(*x1, *y1, "move"), (*x2, *y2, "drag")],
             _ => return Vec::new(),
         };
-        let Some(seq) = c.frame_seq.or(c.seq) else { return Vec::new() };
+        let Some(seq) = c.frame_seq.or(c.seq) else {
+            return Vec::new();
+        };
         let Some(m) = self.frames.iter().find(|(s, _)| *s == seq).map(|(_, m)| *m) else {
             return Vec::new();
         };
@@ -688,10 +709,16 @@ impl<T: Transport> Client<T> {
             .map_or([0.0, 0.0], |b| [b[0], b[1]]);
         points
             .into_iter()
-            .filter_map(|(x, y, action)| m.to_global(x, y).ok().map(|(gx, gy)| (gx - origin[0], gy - origin[1], action)))
+            .filter_map(|(x, y, action)| {
+                m.to_global(x, y)
+                    .ok()
+                    .map(|(gx, gy)| (gx - origin[0], gy - origin[1], action))
+            })
             .collect()
     }
 
+    /// A drawing line in display-local points. The frame the line refers to
+    /// gives the scale; `clear` needs none.
     fn draw_op(&self, c: &WireCommand, d: &lines::Draw) -> Result<DrawOp, String> {
         use lines::Draw;
         if matches!(d, Draw::Clear) {
@@ -846,7 +873,11 @@ impl<T: Transport> Client<T> {
         let target = self.binding();
         safety::check_mode(self.cfg.mode, c.mode, self.cfg.drive_consent, target.is_some())?;
         for (x, y, action) in self.pointer_targets(c, &line) {
-            self.notify(UiEvent::Pointer { x, y, action: action.into() });
+            self.notify(UiEvent::Pointer {
+                x,
+                y,
+                action: action.into(),
+            });
         }
         if line.is_element() {
             return self.run_element(c, &line);
@@ -1037,17 +1068,27 @@ impl<T: Transport> Client<T> {
     /// Feed one user input event from the OS monitor. Esc twice stops the
     /// session for good; other user input NACKs what is in flight.
     ///
-    /// Takeover follows the macOS client: it applies while commands are in
+    /// Takeover applies during Drive planning, while commands are in
     /// flight or the agent holds a key or button, and not in background or
     /// guide mode (the user keeps working elsewhere there). Esc twice applies
     /// in every mode. Both let go of whatever the agent holds.
     pub fn on_user_event(&mut self, e: UserEvent) -> Result<Decision, String> {
         let interrupts = !matches!(self.cfg.mode, Mode::Background | Mode::Guide);
-        let busy = interrupts && (!self.queue.is_empty() || !self.b.input.held().is_empty());
+        // The confirmation pill needs the user's own clicks and key presses.
+        let busy = (self.driving && self.pending.is_empty())
+            || (interrupts && (!self.queue.is_empty() || !self.b.input.held().is_empty()));
         let d = self.arbiter.observe(e, busy);
         let scope = match d {
             Decision::Ignore => return Ok(d),
-            Decision::Interrupt => NackScope::UserInput,
+            Decision::Interrupt => {
+                // Don't execute a late batch while waiting for the brain to see the NACK.
+                if self.driving {
+                    self.stopped = true;
+                    self.deny_pending()?;
+                    self.notify(UiEvent::Stopped);
+                }
+                NackScope::UserInput
+            }
             Decision::KillAll => {
                 self.stopped = true;
                 self.deny_pending()?;

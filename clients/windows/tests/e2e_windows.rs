@@ -126,6 +126,43 @@ fn fixture() -> Fixture {
     }
 }
 
+/// Run alone so the other tests that look up the fixture by name cannot
+/// accidentally select one of these instances. No screen capture or hooks.
+#[test]
+#[ignore = "opens two Win32 test windows on a desktop"]
+fn background_actions_switch_between_bound_processes() {
+    win::init().unwrap();
+    let first = fixture();
+    let second = fixture();
+    let mut ax = win::ax::WinAx::new(true).unwrap();
+    for (fx, text) in [(&first, "one"), (&second, "two"), (&first, " again")] {
+        let target = TargetBinding {
+            pid: fx.pid,
+            start_time: win::probe::start_time(fx.pid).unwrap(),
+        };
+        let region = win::probe::windows()
+            .into_iter()
+            .find(|(_, w)| w.owner == target)
+            .unwrap()
+            .1
+            .rect;
+        let size = [region[2] as u32, region[3] as u32];
+        let tree = ax.tree(target, region, size).unwrap();
+        let (table, _) = privacy::element_table(&tree, target, size);
+        let mut fields = table.iter().filter(|e| e.role == "field");
+        let field = fields.next().expect("Name");
+        assert!(fields.next().is_none(), "password field must stay hidden");
+        let button = table.iter().find(|e| e.title.as_deref() == Some("Press me")).unwrap();
+        ax.act(target, field, &AxAction::Insert(text.into())).unwrap();
+        ax.act(target, button, &AxAction::Press).unwrap();
+        let expected = if text == " again" { "one again" } else { text };
+        assert_eq!(
+            fx.out.recv_timeout(Duration::from_secs(5)).unwrap(),
+            format!("pressed name={expected}")
+        );
+    }
+}
+
 /// Records every tree the real backend returns.
 struct RecordingAx {
     inner: Box<dyn Accessibility>,

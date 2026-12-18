@@ -55,10 +55,15 @@ impl Drop for Server {
 }
 
 fn fake_brain(python: &str) -> Server {
+    test_server(python, &[])
+}
+
+fn test_server(python: &str, extra: &[&str]) -> Server {
     let data = root().join(".scratch/app-fake-brain");
     std::fs::create_dir_all(&data).unwrap();
     let mut child = Command::new(python)
         .arg(root().join("clients/scripts/fake_brain.py"))
+        .args(extra)
         .arg("--data-dir")
         .arg(&data)
         .current_dir(root())
@@ -170,6 +175,10 @@ fn guide_mode_also_runs() {
     let b = bridge(&brain.url, 20);
     let id = b.ask("show me a dry run", "guide", None).unwrap();
     assert_eq!(finished(&b, id).state, TaskState::Done);
+    let next = b.follow_up("show that again", "guide", None, id).unwrap();
+    let task = finished(&b, next);
+    assert_eq!(task.state, TaskState::Done, "{task:?}");
+    assert!(!task.lines.iter().any(|line| line.contains("brain error")));
 }
 
 #[test]
@@ -377,6 +386,113 @@ fn push_to_talk_reaches_the_real_brain_and_starts_the_spoken_task() {
         "the spoken request is named after it is heard: {t:?}"
     );
     assert!(t.lines.iter().any(|l| l.starts_with("say:")), "{:?}", t.lines);
+}
+
+#[test]
+fn live_voice_starts_two_tasks_on_pauses_and_stops_when_dismissed() {
+    use freefall_app_core::mic::FakeMic;
+    use freefall_app_core::voice::Ptt;
+    let Some(py) = python() else { return };
+    let brain = fake_brain(&py);
+    let b = bridge(&brain.url, 30);
+    let mic = FakeMic::default();
+    let ptt = Ptt::new(b.clone(), Box::new(mic.clone()));
+    ptt.begin("dry-run", Some("FixtureApp"), None, true).unwrap();
+    for turn in 1..=2 {
+        for chunk in loud(0.8).chunks_exact(960) {
+            mic.feed(chunk);
+        }
+        mic.feed(&[0; 960 * 16]);
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while b.tasks().len() < turn {
+            assert!(Instant::now() < deadline, "{:?}", b.tasks());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let t = finished(&b, b.tasks()[turn - 1].id);
+        assert_eq!(t.state, TaskState::Done, "{t:?}");
+        assert_eq!(t.app.as_deref(), Some("FixtureApp"));
+        assert!(mic.running_now());
+    }
+    ptt.cancel();
+    assert!(!mic.running_now());
+    assert_eq!((mic.opened(), mic.closed()), (1, 1));
+    assert_eq!(b.tasks().len(), 2);
+}
+
+#[test]
+#[ignore = "needs a local Whisper server listening on 127.0.0.1:8178"]
+fn live_voice_transcribes_a_request_and_spoken_stop_with_local_whisper() {
+    use freefall_app_core::mic::FakeMic;
+    use freefall_app_core::voice::Ptt;
+    let py = python().expect("FREEFALL_PYTHON");
+    let brain = test_server(&py, &["--local-whisper"]);
+    let b = bridge(&brain.url, 30);
+    let mic = FakeMic::default();
+    let ptt = Ptt::new(b.clone(), Box::new(mic.clone()));
+    ptt.begin("dry-run", None, None, true).unwrap();
+    for (index, name) in ["en_open_type", "en_stop"].iter().enumerate() {
+        let waveform = Command::new(&py)
+            .args(["-I", "-c", "import sys; from pathlib import Path; from freefall.audio import read_wav; from freefall.audio.sources import resample; sys.stdout.buffer.write(resample(*read_wav(Path(sys.argv[1])),24000))"])
+            .arg(root().join(format!("tests/fixtures/voice/{name}.wav")))
+            .output().unwrap();
+        assert!(
+            waveform.status.success(),
+            "{}",
+            String::from_utf8_lossy(&waveform.stderr)
+        );
+        let samples: Vec<i16> = waveform
+            .stdout
+            .chunks_exact(2)
+            .map(|x| i16::from_le_bytes([x[0], x[1]]))
+            .collect();
+        for chunk in samples.chunks(960) {
+            mic.feed(chunk);
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        let start = Instant::now();
+        for _ in 0..17 {
+            mic.feed(&[0; 960]);
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        while b.tasks().len() <= index {
+            assert!(start.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let result = finished(&b, b.tasks()[index].id);
+        eprintln!(
+            "{name} after last sample: {:?}, {:?}, {}",
+            start.elapsed(),
+            result.state,
+            result.text
+        );
+        if index == 0 {
+            assert_eq!(result.state, TaskState::Done, "{result:?}");
+            assert!(result.text.to_lowercase().contains("hello"));
+        } else {
+            assert_eq!(result.state, TaskState::Stopped, "{result:?}");
+        }
+    }
+    ptt.cancel();
+}
+
+#[test]
+fn redirect_waits_for_the_old_session_and_rejects_a_stale_parent() {
+    let Some(py) = python() else { return };
+    let brain = silent_brain(&py);
+    let b = bridge(&brain.url, 30);
+    let id = b.ask("first", "guide", None).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while b.tasks()[0].lines.is_empty() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(b.follow_up("wrong scope", "guide", Some("Editor"), id).is_err());
+    assert_eq!(b.tasks()[0].state, TaskState::Running);
+    let next = b.follow_up("actually use blue", "guide", None, id).unwrap();
+    assert_eq!(b.tasks()[0].state, TaskState::Stopped);
+    assert!(b.follow_up("wrong id", "guide", None, id).is_err());
+    assert!(b.stop(next));
+    assert_eq!(finished(&b, next).state, TaskState::Stopped);
 }
 
 #[test]

@@ -46,6 +46,10 @@ pub enum DrawOp {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum UiEvent {
+    /// Physical bounds of the captured monitor on Windows.
+    Display {
+        bounds: [f64; 4],
+    },
     /// `computer.label.updated`: Listening, Thinking, Working, Paused.
     Label {
         label: String,

@@ -69,6 +69,7 @@ export interface OverlayModel {
   confirm: ConfirmView | null
   error: string | null
   pointer: PointerView | null
+  display?: [number, number, number, number] | null
   rev: number
 }
 

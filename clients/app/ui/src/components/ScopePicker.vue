@@ -18,6 +18,7 @@ async function refresh() {
     if (props.app && !apps.value.some((a) => a.name === props.app)) emit('update:app', '')
   } catch (e) {
     apps.value = []
+    emit('update:app', '')
     problem.value = asAppError(e).detail ?? t('error.no_apps')
   }
 }

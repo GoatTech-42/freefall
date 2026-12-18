@@ -212,16 +212,27 @@ impl BrainCli {
         serde_json::from_str(out.trim()).map_err(|_| "The brain did not answer. Try again in a moment.".to_string())
     }
 
+    pub fn chatgpt_check(&self) -> Result<crate::chatgpt::SignIn, String> {
+        let (code, out) = self.run(
+            &["models", "--provider", "chatgpt", "--login-status", "--json"],
+            Duration::from_secs(20),
+        )?;
+        if code != 0 {
+            return Ok(crate::chatgpt::SignIn::Unknown);
+        }
+        Ok(serde_json::from_str(out.trim()).unwrap_or(crate::chatgpt::SignIn::Unknown))
+    }
+
     /// `models --provider chatgpt --json`: the models the user's ChatGPT plan offers,
     /// through their Codex CLI (id, name, vision, default).
     pub fn codex_models(&self) -> Result<serde_json::Value, String> {
         let (code, out) = self.run(&["models", "--provider", "chatgpt", "--json"], Duration::from_secs(60))?;
         let fail = || "Codex did not list its models. Check that it is signed in (codex login).".to_string();
         if code != 0 {
-            return Err(out.lines().find_map(|l| l.strip_prefix("error: ")).map(str::to_string).unwrap_or_else(fail));
+            return Err(fail());
         }
         let v: serde_json::Value = serde_json::from_str(out.trim()).map_err(|_| fail())?;
-        Ok(v["models"].clone())
+        v.get("models").filter(|m| m.is_array()).cloned().ok_or_else(fail)
     }
 
     /// `update check --json`: one JSON object, status "up-to-date", "available" or "error".

@@ -61,12 +61,12 @@ pub fn find_python(exe: &Path, resource_dir: Option<&Path>, get: &dyn Fn(&str) -
         .or_else(|| bundled_python(exe))
 }
 
-/// The brain command on `addr`, with `env` as its provider keys and `extra`
-/// validated arguments (provider, speech model; see `Settings::brain_args`).
 /// Turn and time budget for the app's brain: in practice no limit.
 const UNLIMITED_TURNS: &str = "1000000";
 const TASK_SECONDS_ENV: &str = "86400";
 
+/// The brain command on `addr`, with `env` as its provider keys and `extra`
+/// validated arguments (provider, speech model; see `Settings::brain_args`).
 pub fn command(
     python: &Path,
     addr: SocketAddr,
@@ -140,7 +140,14 @@ impl StartedBrain {
                     brain.printed()
                 ));
             }
-            if listening(addr) {
+            // On Windows the TCP listener exists before the brain has finished
+            // opening its control endpoint. Wait for the sessionless handshake.
+            let ready = if cfg!(windows) {
+                owner::listener(addr, PROBE_WAIT) == owner::Listener::Freefall
+            } else {
+                listening(addr)
+            };
+            if ready {
                 return Ok(brain);
             }
             if start.elapsed() >= wait {
@@ -438,9 +445,15 @@ mod tests {
         let envs: Vec<_> = cmd.get_envs().collect();
         assert!(envs.contains(&("OPENAI_API_KEY".as_ref(), Some("<KEY>".as_ref()))));
         assert!(envs.contains(&("FREEFALL_EXIT_WITH_APP".as_ref(), Some("1".as_ref()))));
-        assert!(envs.contains(&("FREEFALL_MAX_TURNS".as_ref(), Some("1000000".as_ref()))), "no turn limit");
+        assert!(
+            envs.contains(&("FREEFALL_MAX_TURNS".as_ref(), Some("1000000".as_ref()))),
+            "no turn limit"
+        );
         assert!(envs.contains(&("FREEFALL_MAX_SECONDS".as_ref(), Some("86400".as_ref()))));
-        assert!(envs.contains(&("FREEFALL_EARLY_DONE".as_ref(), Some("0".as_ref()))), "no early done");
+        assert!(
+            envs.contains(&("FREEFALL_EARLY_DONE".as_ref(), Some("0".as_ref()))),
+            "no early done"
+        );
         assert!(
             envs.contains(&("FREEFALL_OWNER_TOKEN".as_ref(), None)),
             "no token unless this app owns the brain"

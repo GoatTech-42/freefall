@@ -8,10 +8,13 @@ export function useOverlayModel(api: Api = realApi) {
   const model = ref<OverlayModel>({ ...emptyOverlay })
   let stop: (() => void) | undefined
   onMounted(async () => {
-    stop = await api.onOverlay((m) => (model.value = m))
+    const update = (m: OverlayModel) => {
+      if (m.rev >= model.value.rev) model.value = m
+    }
+    stop = await api.onOverlay(update)
     const boot = await api.boot(navigator.language)
     setLang(boot.lang ?? langFromLocale(navigator.language))
-    model.value = await api.overlayModel()
+    update(await api.overlayModel())
   })
   onBeforeUnmount(() => stop?.())
   return model

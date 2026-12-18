@@ -80,6 +80,7 @@ describe('OverlayApp', () => {
     await flushPromises()
     push({
       state: 'working',
+      display: [-2560, 0, 2560, 1440],
       drawings: [
         { id: 1, shape: 'circle', x: 100, y: 200, r: 30, label: 'here' },
         { id: 2, shape: 'arrow', x1: 10, y1: 10, x2: 110, y2: 60, label: null },
@@ -89,6 +90,7 @@ describe('OverlayApp', () => {
     })
     await flushPromises()
     const svg = w.get('svg')
+    expect(svg.attributes('viewBox')).toBe('0 0 2560 1440')
     expect(svg.find('circle[r="30"]').attributes('cx')).toBe('100')
     expect(svg.find('rect').attributes('width')).toBe('200')
     expect(svg.find('line').attributes('x2')).toBe('110')

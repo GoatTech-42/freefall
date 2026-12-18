@@ -77,11 +77,21 @@ struct Sink {
 
 impl EventSink for Sink {
     fn task_changed(&self, task: &TaskInfo) {
+        if task.state != freefall_app_core::bridge::TaskState::Running
+            && let Some(app) = self.app.try_state::<Arc<App>>()
+            && (task.state != freefall_app_core::bridge::TaskState::Done || !app.ptt.live())
+        {
+            app.ptt.abort_task(task.id);
+        }
         self.history.record(task);
         let _ = self.app.emit_to(POPOVER, "task-changed", task);
     }
 
     fn said(&self, text: &str) {
+        // Don't let a spoken reply become the next voice command.
+        if self.app.try_state::<Arc<App>>().is_some_and(|app| app.ptt.live()) {
+            return;
+        }
         let s = self.settings.get();
         if let Err(e) = self.voice.said(s.voice_on, s.voice_rate, text) {
             eprintln!("spoken reply: {e}");
@@ -123,13 +133,16 @@ fn hide(app: &AppHandle, label: &str) {
 }
 
 /// Show the overlay while there is something to show (click-through, over the
-/// primary monitor) and the confirm pill while a confirmation is open.
+/// captured monitor) and the confirm pill while a confirmation is open.
 fn apply_overlay_windows(app: &AppHandle, m: &OverlayModel) {
     if let Some(w) = app.get_webview_window(OVERLAY) {
         if m.state == CompanionState::Idle && m.drawings.is_empty() {
             let _ = w.hide();
         } else {
-            if let Ok(Some(mon)) = w.primary_monitor() {
+            if let Some([x, y, width, height]) = m.display {
+                let _ = w.set_position(tauri::PhysicalPosition::new(x as i32, y as i32));
+                let _ = w.set_size(tauri::PhysicalSize::new(width as u32, height as u32));
+            } else if let Ok(Some(mon)) = w.primary_monitor() {
                 let _ = w.set_position(*mon.position());
                 let _ = w.set_size(*mon.size());
             }
@@ -200,7 +213,14 @@ fn boot(app: State<'_, Arc<App>>, locale: Option<String>) -> Boot {
 }
 
 #[tauri::command]
-fn ask(app: State<'_, Arc<App>>, text: String, mode: String, app_name: Option<String>) -> Result<u64, AppError> {
+fn ask(
+    handle: AppHandle,
+    app: State<'_, Arc<App>>,
+    text: String,
+    mode: String,
+    app_name: Option<String>,
+    previous: Option<u64>,
+) -> Result<u64, AppError> {
     let s = app.settings.get();
     // Nothing is sent before the disclosure covers everyone who would receive data.
     if !s.consent_covered() {
@@ -209,10 +229,26 @@ fn ask(app: State<'_, Arc<App>>, text: String, mode: String, app_name: Option<St
             detail: None,
         });
     }
+    if app.ptt.recording() {
+        return Err(AppError {
+            code: "busy",
+            detail: None,
+        });
+    }
     // The Demo model never acts; this also keeps the talk key and the box alike.
     let mode = freefall_app_core::models::effective_mode(&s.provider, &mode).to_string();
     app.voice.stop();
-    app.bridge.ask(&text, &mode, app_name.as_deref())
+    if mode == "drive" {
+        hide(&handle, POPOVER);
+    }
+    let result = match previous {
+        Some(id) => app.bridge.follow_up(&text, &mode, app_name.as_deref(), id),
+        None => app.bridge.ask(&text, &mode, app_name.as_deref()),
+    };
+    if result.is_err() && mode == "drive" {
+        show_popover(&handle);
+    }
+    result
 }
 
 /// Running apps for Private mode. Blocking OS calls: off the main thread.
@@ -240,9 +276,12 @@ fn overlay_model(app: State<'_, Arc<App>>) -> OverlayModel {
 
 #[tauri::command]
 fn stop_task(app: State<'_, Arc<App>>, id: u64) -> bool {
-    app.voice.stop();
-    app.ptt.abort();
-    app.bridge.stop(id)
+    let stopped = app.bridge.stop(id);
+    if stopped {
+        app.voice.stop();
+        app.ptt.abort_task(id);
+    }
+    stopped
 }
 
 #[tauri::command]
@@ -347,6 +386,9 @@ fn show_popover(app: &AppHandle) {
 pub(crate) fn toggle_popover(app: &AppHandle) {
     match app.get_webview_window(POPOVER) {
         Some(w) if w.is_visible().unwrap_or(false) => {
+            if let Some(state) = app.try_state::<Arc<App>>() {
+                state.ptt.cancel();
+            }
             let _ = w.hide();
         }
         _ => {
@@ -534,6 +576,9 @@ fn main() {
                     }
                     WindowEvent::CloseRequested { api, .. } => {
                         api.prevent_close();
+                        if let Some(state) = blur_handle.try_state::<Arc<App>>() {
+                            state.ptt.cancel();
+                        }
                         let _ = hide.hide();
                     }
                     _ => {}

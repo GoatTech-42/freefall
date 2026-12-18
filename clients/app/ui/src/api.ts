@@ -9,8 +9,8 @@ import type {
 
 export const api = {
   boot: (locale: string) => invoke<Boot>('boot', { locale }),
-  ask: (text: string, mode: string, appName?: string | null) =>
-    invoke<number>('ask', { text, mode, appName: appName ?? null }),
+  ask: (text: string, mode: string, appName?: string | null, previous?: number) =>
+    invoke<number>('ask', { text, mode, appName: appName ?? null, previous }),
   listApps: () => invoke<AppEntry[]>('list_apps'),
   confirmAnswer: (confirmId: string, approved: boolean) => invoke<void>('confirm_answer', { confirmId, approved }),
   overlayModel: () => invoke<OverlayModel>('overlay_model'),
@@ -25,7 +25,7 @@ export const api = {
   settingsSet: (patch: Record<string, unknown>) => invoke<SettingsView>('settings_set', { patch }),
   acceptConsent: () => invoke<SettingsView>('accept_consent'),
   setContext: (mode: string, appName: string | null) => invoke<void>('set_context', { mode, appName }),
-  pttPress: () => invoke<void>('ptt_press'),
+  pttPress: (previous?: number, live = false) => invoke<void>('ptt_press', { previous, live }),
   pttRelease: () => invoke<void>('ptt_release'),
   speechStatus: () => invoke<SpeechStatus>('speech_status'),
   speechInstall: (model: string) => invoke<void>('speech_install', { model }),
@@ -50,7 +50,7 @@ export const api = {
   fitPopover: (height: number) => invoke<void>('fit_popover', { height }),
   hidePopover: () => invoke<void>('hide_popover'),
   listMics: () => invoke<string[]>('list_mics'),
-  micLevel: () => invoke<number>('mic_level'),
+  micLevel: () => invoke<number | null>('mic_level'),
   onSummon: (f: () => void): Promise<UnlistenFn> => listen('summon', () => f()),
 }
 

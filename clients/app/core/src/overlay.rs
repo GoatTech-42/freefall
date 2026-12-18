@@ -40,6 +40,7 @@ pub struct OverlayModel {
     pub confirm: Option<ConfirmView>,
     pub error: Option<String>,
     pub pointer: Option<PointerView>,
+    pub display: Option<[f64; 4]>,
     /// Counts every change, so the UI can tell a new `Done` from the last one.
     pub rev: u64,
     next_id: u64,
@@ -54,6 +55,7 @@ impl Default for OverlayModel {
             confirm: None,
             error: None,
             pointer: None,
+            display: None,
             rev: 0,
             next_id: 1,
         }
@@ -76,6 +78,7 @@ impl OverlayModel {
         self.state = state;
         self.confirm = None;
         if state != CompanionState::Done {
+            self.pointer = None;
             self.drawings.clear();
         }
         if error.is_some() {
@@ -88,6 +91,7 @@ impl OverlayModel {
         self.rev += 1;
         let next = self.state.next(e);
         match e {
+            UiEvent::Display { bounds } => self.display = Some(*bounds),
             UiEvent::Draw { op: DrawOp::Clear } => self.drawings.clear(),
             UiEvent::Draw { op } => {
                 if self.drawings.len() >= MAX_DRAWINGS {
@@ -248,7 +252,11 @@ mod tests {
     #[test]
     fn the_pointer_follows_each_action_and_goes_on_stop() {
         let mut m = OverlayModel::default();
-        let act = |x: f64, action: &str| UiEvent::Pointer { x, y: 20.0, action: action.into() };
+        let act = |x: f64, action: &str| UiEvent::Pointer {
+            x,
+            y: 20.0,
+            action: action.into(),
+        };
         m.apply(&act(10.0, "click"));
         m.apply(&act(10.0, "click"));
         let p = m.pointer.clone().unwrap();

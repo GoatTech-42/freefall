@@ -761,6 +761,9 @@ async def shared_client(
             # one to see it (public #1533).
             await client.close()
             raise ProviderError(f"the Codex CLI is not signed in. {SIGN_IN_HINT}")
+        if not isinstance(client.account, dict) or client.account.get("type") != "chatgpt":
+            await client.close()
+            raise ProviderError(f"the ChatGPT plan requires a ChatGPT sign-in. {SIGN_IN_HINT}")
         _CLIENTS[key] = client
         return client
 

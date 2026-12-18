@@ -1404,6 +1404,16 @@ def cmd_models(args) -> int:
     from . import catalog
 
     cfg = _config_from_args(args)
+    if getattr(args, "login_status", False):
+        if args.catalog_vendor != "chatgpt":
+            print("--login-status requires --provider chatgpt", file=sys.stderr)
+            return 2
+        from .providers import chatgpt
+
+        codex = chatgpt.find_codex(cfg)
+        status = chatgpt.login_status(codex) if codex else "missing"
+        print(json.dumps(status) if args.json else status)
+        return 0
     if args.catalog_vendor == "chatgpt":
         return _chatgpt_models(cfg, args)
     try:
@@ -1533,6 +1543,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     m.add_argument("--config", help="TOML config path")
     m.add_argument("--provider", dest="catalog_vendor", required=True, choices=["openrouter", "vercel", "chatgpt"])
+    m.add_argument("--login-status", action="store_true", help="check ChatGPT plan sign-in without listing models")
     m.add_argument("--vision", action="store_true", help="only models that take images")
     m.add_argument("--tools", action="store_true", help="only models that call tools")
     m.add_argument("--json", action="store_true", help="machine-readable output (for the app's model picker)")

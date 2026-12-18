@@ -10,7 +10,7 @@
 //! Settings); without it the bridge refuses it, as the headless clients do.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use freefall_client_core::consent;
@@ -99,6 +99,9 @@ pub struct BridgeConfig {
 
 struct Shared {
     tasks: Vec<TaskInfo>,
+    // Only explicit continuations inherit this in-memory thread.
+    thread: Vec<String>,
+    context_start: u64,
     stop: Option<Arc<AtomicBool>>,
     next_id: u64,
     overlay: OverlayModel,
@@ -122,6 +125,7 @@ pub struct Bridge {
     factory: Arc<dyn BackendFactory>,
     sink: Arc<dyn EventSink>,
     shared: Arc<Mutex<Shared>>,
+    idle: Arc<Condvar>,
 }
 
 impl Bridge {
@@ -130,8 +134,11 @@ impl Bridge {
             cfg,
             factory,
             sink,
+            idle: Arc::new(Condvar::new()),
             shared: Arc::new(Mutex::new(Shared {
                 tasks: Vec::new(),
+                thread: Vec::new(),
+                context_start: 1,
                 stop: None,
                 next_id: 1,
                 overlay: OverlayModel::default(),
@@ -178,6 +185,13 @@ impl Bridge {
         self.shared.lock().unwrap().owner = token;
     }
 
+    /// Don't carry earlier exchanges to a newly selected model or provider.
+    pub fn forget_context(&self) {
+        let mut s = self.shared.lock().unwrap();
+        s.context_start = s.next_id;
+        s.thread.clear();
+    }
+
     pub fn overlay(&self) -> OverlayModel {
         self.shared.lock().unwrap().overlay.clone()
     }
@@ -203,15 +217,20 @@ impl Bridge {
         if text.is_empty() {
             return Err(AppError::new("empty"));
         }
-        self.start(Some(text), mode, private)
+        self.start(Some(text), mode, private, None)
+    }
+
+    pub fn follow_up(&self, text: &str, mode: &str, private: Option<&str>, previous: u64) -> Result<u64, AppError> {
+        if text.trim().is_empty() {
+            return Err(AppError::new("empty"));
+        }
+        self.start(Some(text), mode, private, Some(previous))
     }
 
     /// The talk key went down: start a voice task. The session connects now;
     /// audio follows through [`Bridge::voice_chunk`] and [`Bridge::voice_end`].
     pub fn voice_begin(&self, mode: &str, private: Option<&str>) -> Result<u64, AppError> {
-        let id = self.start(None, mode, private)?;
-        self.shared.lock().unwrap().voice = true;
-        Ok(id)
+        self.start(None, mode, private, None)
     }
 
     /// 24 kHz mono PCM16 little endian from the microphone. Dropped unless a voice task runs.
@@ -231,8 +250,17 @@ impl Bridge {
         }
     }
 
-    fn start(&self, text: Option<&str>, mode: &str, private: Option<&str>) -> Result<u64, AppError> {
-        let private = private.map(str::trim).filter(|p| !p.is_empty());
+    pub(crate) fn start(
+        &self,
+        text: Option<&str>,
+        mode: &str,
+        private: Option<&str>,
+        previous: Option<u64>,
+    ) -> Result<u64, AppError> {
+        let private = private.map(str::trim);
+        if private == Some("") || (mode == "background" && private.is_none()) {
+            return Err(AppError::new("pick_app"));
+        }
         if private.is_some_and(|p| p.chars().count() > 100 || p.chars().any(char::is_control)) {
             return Err(AppError::with("generic", "bad app name"));
         }
@@ -241,20 +269,65 @@ impl Bridge {
             return Err(AppError::with("generic", "request too long"));
         }
         let mode = Mode::parse(mode).ok_or_else(|| AppError::with("generic", "unknown mode"))?;
-        if mode == Mode::Drive {
-            let s = self.shared.lock().unwrap();
-            if !s.drive_consent {
+        let (id, stop, context) = {
+            let mut s = self.shared.lock().unwrap();
+            if mode == Mode::Drive && !s.drive_consent {
                 return Err(AppError::new("drive_gated"));
             }
-            if s.owner.is_none() {
+            if mode == Mode::Drive && s.owner.is_none() {
                 return Err(AppError::new("drive_owner"));
             }
-        }
-        let (id, stop) = {
-            let mut s = self.shared.lock().unwrap();
-            if s.stop.is_some() {
-                return Err(AppError::new("busy"));
-            }
+            let context = if let Some(previous) = previous {
+                let matches = |t: &TaskInfo| {
+                    t.id == previous && t.mode == mode.as_str() && t.app.as_deref() == private && !t.text.is_empty()
+                };
+                if previous < s.context_start || !s.tasks.last().is_some_and(matches) {
+                    return Err(AppError::new("follow_up"));
+                }
+                if let Some(flag) = &s.stop {
+                    // A correction can arrive while the old worker still owns keys,
+                    // the pointer, or a confirmation. Only its own successor can wait.
+                    flag.store(true, Ordering::SeqCst);
+                    (s, _) = self
+                        .idle
+                        .wait_timeout_while(s, Duration::from_secs(3), |s| {
+                            s.stop.is_some() && s.tasks.last().is_some_and(matches)
+                        })
+                        .unwrap();
+                    if s.stop.is_some() {
+                        return Err(AppError::new("busy"));
+                    }
+                }
+                // The wait released the lock. Permission can change mid-handoff.
+                if previous < s.context_start {
+                    return Err(AppError::new("follow_up"));
+                }
+                if mode == Mode::Drive && !s.drive_consent {
+                    return Err(AppError::new("drive_gated"));
+                }
+                if mode == Mode::Drive && s.owner.is_none() {
+                    return Err(AppError::new("drive_owner"));
+                }
+                let task = s
+                    .tasks
+                    .last()
+                    .filter(|t| matches(t))
+                    .ok_or_else(|| AppError::new("follow_up"))?;
+                let request: String = task.text.chars().take(300).collect();
+                let reply: String = s.overlay.say.as_deref().unwrap_or("").chars().take(300).collect();
+                let turn = format!("Request ({:?}): {request}\nAssistant reply: {reply}", task.state);
+                s.thread.push(turn);
+                if s.thread.len() > 3 {
+                    s.thread.remove(0);
+                }
+                Some(s.thread.join("\n"))
+            } else {
+                if s.stop.is_some() {
+                    return Err(AppError::new("busy"));
+                }
+                s.thread.clear();
+                None
+            };
             let id = s.next_id;
             s.next_id += 1;
             let stop = Arc::new(AtomicBool::new(false));
@@ -274,15 +347,15 @@ impl Bridge {
             s.overlay.begin_task();
             s.answers.clear();
             s.audio.clear();
-            s.voice = false;
-            (id, stop)
+            s.voice = text.is_none();
+            (id, stop, context)
         };
         self.emit(id);
         self.emit_overlay();
         let this = self.clone();
         let text = text.map(str::to_string);
         let private = private.map(str::to_string);
-        std::thread::spawn(move || this.run(id, text, mode, private, stop));
+        std::thread::spawn(move || this.run(id, text, mode, private, stop, context));
         Ok(id)
     }
 
@@ -316,21 +389,36 @@ impl Bridge {
         }
     }
 
-    fn run(&self, id: u64, text: Option<String>, mode: Mode, private: Option<String>, stop: Arc<AtomicBool>) {
-        let result = self.run_session(id, text.as_deref(), mode, private.as_deref(), &stop);
-        let stopped = stop.load(Ordering::SeqCst);
-        self.update(id, |t| match (&result, stopped) {
-            (_, true) => t.state = TaskState::Stopped,
-            (Ok(()), _) => t.state = TaskState::Done,
-            (Err(e), _) if e == "task stopped" => t.state = TaskState::Stopped,
-            (Err(e), _) => {
-                t.state = TaskState::Failed;
-                t.error = Some(e.clone());
-            }
-        });
+    fn run(
+        &self,
+        id: u64,
+        text: Option<String>,
+        mode: Mode,
+        private: Option<String>,
+        stop: Arc<AtomicBool>,
+        context: Option<String>,
+    ) {
+        let result = self.run_session(id, text.as_deref(), mode, private.as_deref(), &stop, context);
         {
             let mut s = self.shared.lock().unwrap();
+            let stopped = stop.load(Ordering::SeqCst);
+            // The brain marks failed tasks stopped after explaining why.
+            let result = match (result, &s.overlay.error) {
+                (Err(reason), Some(detail)) if reason == "task stopped" => Err(detail.clone()),
+                (result, _) => result,
+            };
+            let t = s.tasks.iter_mut().find(|t| t.id == id).expect("running task");
+            match (&result, stopped) {
+                (_, true) => t.state = TaskState::Stopped,
+                (Ok(()), _) => t.state = TaskState::Done,
+                (Err(e), _) if e == "task stopped" => t.state = TaskState::Stopped,
+                (Err(e), _) => {
+                    t.state = TaskState::Failed;
+                    t.error = Some(e.clone());
+                }
+            }
             s.stop = None;
+            self.idle.notify_all();
             s.voice = false;
             s.audio.clear();
             let (state, error) = match (&result, stopped) {
@@ -341,6 +429,7 @@ impl Bridge {
             };
             s.overlay.end_task(state, error);
         }
+        self.emit(id);
         self.emit_overlay();
     }
 
@@ -416,6 +505,7 @@ impl Bridge {
         mode: Mode,
         private: Option<&str>,
         stop: &Arc<AtomicBool>,
+        context: Option<String>,
     ) -> Result<(), String> {
         let mut prepared = self.factory.build(mode, private)?;
         prepared.hooks.user_events = with_stop(prepared.hooks.user_events, stop.clone());
@@ -457,12 +547,17 @@ impl Bridge {
         let name = self.factory.client_name();
         let this = self.clone();
         let observer = self.clone();
+        let stopped = stop.clone();
         let answers = self.clone();
         let ui = UiHooks {
+            follow_up: context,
             observer: Some(Box::new(move |e: UiEvent| {
                 match &e {
                     UiEvent::Say { text } => observer.sink.said(text),
-                    UiEvent::Stopped => observer.sink.speech_stop(),
+                    UiEvent::Stopped => {
+                        stopped.store(true, Ordering::SeqCst);
+                        observer.sink.speech_stop();
+                    }
                     // A spoken request has no text until the brain has heard it.
                     UiEvent::Task { title, .. } => observer.name_voice_task(id, title),
                     _ => {}
@@ -572,6 +667,9 @@ mod tests {
     fn bad_input_is_refused_before_any_session() {
         let (b, _) = bridge("ws://127.0.0.1:1/v1/session");
         assert_eq!(b.ask("   ", "dry-run", None).unwrap_err().code, "empty");
+        assert_eq!(b.ask("x", "guide", Some(" ")).unwrap_err().code, "pick_app");
+        assert_eq!(b.voice_begin("background", None).unwrap_err().code, "pick_app");
+        assert_eq!(b.voice_begin("dry-run", Some("")).unwrap_err().code, "pick_app");
         assert_eq!(b.ask("x", "warp", None).unwrap_err().code, "generic");
         assert_eq!(
             b.ask(&"x".repeat(MAX_TEXT + 1), "dry-run", None).unwrap_err().code,
@@ -591,6 +689,27 @@ mod tests {
         assert!(rec.0.lock().unwrap().len() >= 2, "started and finished events");
         // The slot is free again.
         assert!(b.ask("again", "guide", None).is_ok());
+    }
+
+    #[test]
+    fn follow_up_is_bound_to_the_latest_task_and_scope() {
+        let (b, _) = bridge("ws://10.0.0.2:8765/v1/session");
+        let id = b.ask("hello", "guide", Some("Editor")).unwrap();
+        wait_not_running(&b, id);
+        for (mode, app, parent) in [
+            ("guide", None, id),
+            ("dry-run", Some("Editor"), id),
+            ("guide", Some("Editor"), id + 1),
+        ] {
+            assert_eq!(b.follow_up("more", mode, app, parent).unwrap_err().code, "follow_up");
+        }
+        let next = b.follow_up("more", "guide", Some("Editor"), id).unwrap();
+        wait_not_running(&b, next);
+        b.forget_context();
+        assert_eq!(
+            b.follow_up("again", "guide", Some("Editor"), next).unwrap_err().code,
+            "follow_up"
+        );
     }
 
     #[test]

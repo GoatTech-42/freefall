@@ -12,6 +12,13 @@ const props = withDefaults(defineProps<{ api?: Api }>(), { api: () => realApi })
 const model = useOverlayModel(props.api)
 const visible = computed(() => model.value.state !== 'idle')
 
+// On Windows both capture and input use physical pixels. Let SVG map
+// those coordinates to the actual WebView size at any display scaling.
+const viewBox = computed(() => {
+  const display = model.value.display
+  return display ? `0 0 ${display[2]} ${display[3]}` : undefined
+})
+
 /** An arrow head: two short strokes back from the tip. */
 function head(d: Extract<Drawing, { shape: 'arrow' }>): string {
   const a = Math.atan2(d.y2 - d.y1, d.x2 - d.x1)
@@ -23,7 +30,7 @@ function head(d: Extract<Drawing, { shape: 'arrow' }>): string {
 
 <template>
   <div class="overlay" data-testid="overlay">
-    <svg class="draw" width="100%" height="100%" aria-hidden="true">
+    <svg class="draw" :viewBox="viewBox" preserveAspectRatio="none" width="100%" height="100%" aria-hidden="true">
       <template v-for="d in model.drawings" :key="d.id">
         <circle v-if="d.shape === 'circle'" class="ink" :cx="d.x" :cy="d.y" :r="d.r" />
         <rect v-else-if="d.shape === 'highlight'" class="ink hl" :x="d.x" :y="d.y" :width="d.w" :height="d.h" rx="4" />

@@ -32,6 +32,18 @@ const onboarding = ref(false)
 const unlisten: Array<() => void> = []
 const text = ref('')
 const listening = ref(false)
+const live = ref(false)
+const submitting = ref(false)
+const previous = ref<number | undefined>()
+const targetApp = computed(() => scope.value === 'app' ? appName.value.trim() : null)
+const beforeModelChange = ref<number>()
+const canContinue = computed(() => latest.value?.text && latest.value.id !== beforeModelChange.value &&
+  latest.value.mode === mode.value &&
+  (latest.value.app ?? null) === targetApp.value && !listening.value)
+const correction = computed(() => previous.value ?? (
+  canContinue.value && latest.value?.state === 'running' ? latest.value.id : undefined
+))
+let recordingEpoch = 0
 const input = ref<HTMLInputElement | null>(null)
 const card = ref<HTMLElement | null>(null)
 const latest = computed(() => tasks.value[tasks.value.length - 1] ?? null)
@@ -66,8 +78,18 @@ function startLevels() {
   target = env = phase = last = 0
   heardAny = false
   startedAt = Date.now()
+  const epoch = recordingEpoch
   poll = setInterval(async () => {
-    target = await props.api.micLevel()
+    const level = await props.api.micLevel().catch(() => undefined)
+    if (level === undefined) return
+    if (epoch !== recordingEpoch) return
+    if (level === null) {
+      live.value = false
+      listening.value = false
+      stopLevels()
+      return
+    }
+    target = level
     if (target > 0.08) heardAny = true
     // Only a microphone that has heard nothing since the press is called silent:
     // a pause, or the end of what was said, is not.
@@ -76,6 +98,7 @@ function startLevels() {
   frame = raf(draw)
 }
 function stopLevels() {
+  recordingEpoch++
   if (poll) clearInterval(poll)
   poll = null
   if (frame) cancelRaf(frame)
@@ -85,36 +108,75 @@ function stopLevels() {
 
 function submit() {
   const v = text.value.trim()
-  if (!v) return
-  text.value = ''
+  if (!v || submitting.value || listening.value) return
   void ask(v)
 }
 
+function validScope(m: ModeName) {
+  if (targetApp.value === '' || (m === 'background' && !targetApp.value)) {
+    fail(m === 'background' ? 'error.pick_app' : 'error.private_app', null)
+    return false
+  }
+  return true
+}
+
+async function followUp() {
+  const task = latest.value
+  if (!task || !canContinue.value) return
+  previous.value = task.id
+  if (task.state === 'running') await props.api.stopTask(task.id)
+  focusInput()
+}
+
 // The round button: send what was typed, else start or stop listening.
-async function mic() {
+async function mic(continuous = false) {
+  if (submitting.value) return
   if (text.value.trim()) return submit()
+  page.value = 'home'
   error.value = null
   if (listening.value) {
-    listening.value = false
-    stopLevels()
-    await props.api.pttRelease()
+    submitting.value = true
+    try {
+      await props.api.pttRelease()
+      live.value = false
+      listening.value = false
+      stopLevels()
+    } finally {
+      submitting.value = false
+    }
     return
   }
+  if (!validScope(mode.value)) return
+  submitting.value = true
   try {
-    await props.api.pttPress()
+    const epoch = recordingEpoch
+    const parent = correction.value
+    await props.api.setContext(mode.value, targetApp.value)
+    if (epoch !== recordingEpoch) return
+    if (continuous) await props.api.pttPress(parent, true)
+    else await props.api.pttPress(parent)
+    if (epoch !== recordingEpoch) {
+      await props.api.hidePopover()
+      return
+    }
+    live.value = continuous
+    previous.value = undefined
     listening.value = true
     startLevels()
   } catch (e) {
     const err = asAppError(e)
     fail('error.' + err.code, err.detail)
+  } finally {
+    submitting.value = false
   }
 }
 
 async function hideBar() {
+  recordingEpoch++
   if (listening.value) {
+    live.value = false
     listening.value = false
     stopLevels()
-    await props.api.pttRelease()
   }
   await props.api.hidePopover()
 }
@@ -136,9 +198,12 @@ function watchSize() {
 function upsert(task: TaskInfo) {
   const i = tasks.value.findIndex((x) => x.id === task.id)
   if (i >= 0) tasks.value[i] = task
-  else tasks.value.push(task)
+  else {
+    tasks.value.push(task)
+    tasks.value.sort((a, b) => a.id - b.id)
+  }
   // The backend let go of the microphone (60 s cap, or the task ended): so does the bar.
-  if (listening.value && task.state !== 'running') {
+  if (listening.value && !live.value && latest.value?.id === task.id && task.state !== 'running') {
     listening.value = false
     stopLevels()
   }
@@ -150,24 +215,34 @@ function fail(key: string, detail: string | null) {
   if (key === 'error.consent') page.value = 'share'
 }
 
-async function ask(text: string, modeOverride?: string) {
+async function ask(request: string, modeOverride?: string) {
+  if (submitting.value) return
   error.value = null
+  page.value = 'home'
   const m = (modeOverride ?? mode.value) as ModeName
-  // Background mode acts inside one app: the app must be chosen first.
-  if (m === 'background' && !(scope.value === 'app' && appName.value)) {
-    error.value = { key: 'error.pick_app', detail: null }
-    return
-  }
+  if (!validScope(m)) return
+  submitting.value = true
   try {
-    await props.api.ask(text, m, scope.value === 'app' && appName.value ? appName.value : null)
+    const parent = modeOverride ? undefined : correction.value
+    if (parent !== undefined) await props.api.ask(request, m, targetApp.value, parent)
+    else await props.api.ask(request, m, targetApp.value)
+    previous.value = undefined
+    if (!modeOverride && text.value.trim() === request) text.value = ''
   } catch (e) {
     const err = asAppError(e)
     fail('error.' + err.code, err.detail)
+  } finally {
+    submitting.value = false
   }
 }
 
 function again(e: HistoryEntry) {
   page.value = 'home'
+  previous.value = undefined
+  if (e.app) {
+    scope.value = 'app'
+    appName.value = e.app
+  }
   void ask(e.text, e.mode)
 }
 
@@ -177,6 +252,10 @@ async function retry() {
 }
 
 function applyView(v: SettingsView) {
+  if (view.value && (view.value.settings.provider !== v.settings.provider || view.value.settings.model !== v.settings.model)) {
+    beforeModelChange.value = latest.value?.id
+    previous.value = undefined
+  }
   view.value = v
   // Drive is listed always, but only usable while the user allows it.
   gated.value = v.settings.drive_consent ? [] : ['drive']
@@ -186,7 +265,8 @@ function applyView(v: SettingsView) {
 
 // The talk key uses the popover's current mode and app.
 watch([mode, scope, appName], () => {
-  void props.api.setContext(mode.value, scope.value === 'app' && appName.value ? appName.value : null)
+  previous.value = undefined
+  void props.api.setContext(mode.value, targetApp.value)
 })
 
 onMounted(async () => {
@@ -200,7 +280,13 @@ onMounted(async () => {
   brain.value = boot.brain
   tasks.value = await props.api.listTasks()
   applyView(await props.api.settingsGet())
-  onboarding.value = !view.value!.settings.onboarded
+  const settings = view.value!.settings
+  mode.value = settings.default_mode as ModeName
+  if (settings.private_app || mode.value === 'background') {
+    scope.value = 'app'
+    appName.value = settings.private_app
+  }
+  onboarding.value = !settings.onboarded
 })
 onBeforeUnmount(() => {
   unlisten.forEach((f) => f())
@@ -232,6 +318,7 @@ onBeforeUnmount(() => {
           type="button"
           class="icon-btn"
           data-nav="settings"
+          :disabled="listening || submitting"
           :class="{ on: page === 'settings' }"
           :title="t('nav.settings')"
           :aria-label="t('nav.settings')"
@@ -245,8 +332,8 @@ onBeforeUnmount(() => {
           data-testid="mic"
           :class="{ listening, send: !!text.trim() }"
           :aria-label="text.trim() ? t('ask.send') : listening ? t('bar.stop_listening') : t('bar.mic')"
-          :disabled="onboarding"
-          @click="mic"
+          :disabled="onboarding || submitting"
+          @click="mic()"
         >
           <svg v-if="text.trim()" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M6 11l6-6 6 6" /></svg>
           <svg v-else viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3" /><path d="M5 11a7 7 0 0 0 14 0M12 18v3" /></svg>
@@ -264,13 +351,16 @@ onBeforeUnmount(() => {
       />
       <template v-else>
         <template v-if="page === 'home'">
-          <div class="chips">
+          <p v-if="live" role="status" data-testid="live-status">{{ t('bar.live_status') }}</p>
+          <div v-if="!listening" class="chips">
             <ModelPicker :api="props.api" :view="view" @changed="applyView" />
             <VoicePicker :api="props.api" :view="view" @changed="applyView" />
             <ModeSwitch v-model="mode" :modes="modes" :gated="gated" />
+            <button v-if="mode !== 'drive' && !text.trim()" type="button" class="chip" data-testid="live-voice"
+              :title="t('bar.live_status')" :disabled="submitting" @click="mic(true)">{{ t('bar.live') }}</button>
             <button type="button" class="chip" data-nav="history" @click="page = 'history'">{{ t('nav.history') }}</button>
           </div>
-          <ScopePicker v-model:scope="scope" v-model:app="appName" :api="props.api" />
+          <ScopePicker v-if="!listening" v-model:scope="scope" v-model:app="appName" :api="props.api" />
           <p v-if="error" class="error" role="alert">
             {{ t(error.key) }}<template v-if="error.detail"> <small>{{ error.detail }}</small></template>
           </p>
@@ -278,8 +368,16 @@ onBeforeUnmount(() => {
             <div class="row">
               <span class="reply-title">{{ latest.text || t('bar.voice_task') }}</span>
               <span :class="'state-' + latest.state">{{ t('tasks.state.' + latest.state) }}</span>
-              <button v-if="latest.state === 'running'" type="button" class="chip" @click="props.api.stopTask(latest.id)">{{ t('tasks.stop') }}</button>
+              <button v-if="canContinue && previous === undefined" type="button" class="chip" data-testid="follow-up" @click="followUp">
+                {{ t(latest.state === 'running' ? 'bar.redirect' : 'bar.follow_up') }}
+              </button>
+              <button v-if="latest.state === 'running'" type="button" class="chip" data-testid="stop-task" @click="props.api.stopTask(latest.id)">{{ t('tasks.stop') }}</button>
             </div>
+            <p v-if="correction !== undefined && previous === undefined" role="status">{{ t('bar.steer') }}</p>
+            <p v-if="previous !== undefined" role="status">
+              {{ t('bar.context') }}
+              <button type="button" class="chip" @click="previous = undefined">{{ t('bar.new_task') }}</button>
+            </p>
             <p v-if="latest.error" class="error"><small>{{ latest.error }}</small></p>
             <pre v-if="tail">{{ tail }}</pre>
           </section>

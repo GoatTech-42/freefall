@@ -14,6 +14,8 @@ const open = ref(false)
 const chatgpt = ref<ChatgptSignIn | null>(null)
 const ollama = ref<OllamaModel[] | null>(null)
 const ollamaError = ref<string | null>(null)
+const codexError = ref(false)
+let loadId = 0
 const codex = ref<CodexModel[] | null>(null)
 
 const label = computed(() => {
@@ -27,16 +29,21 @@ const label = computed(() => {
 async function toggle() {
   open.value = !open.value
   emit('open', open.value)
+  const id = ++loadId
   if (!open.value) return
+  chatgpt.value = null
+  ollama.value = null
+  codexError.value = false
   ollamaError.value = null
   codex.value = null
   const [c, o] = await Promise.allSettled([props.api.chatgptCheck(), props.api.ollamaModels()])
+  if (id !== loadId) return
   chatgpt.value = c.status === 'fulfilled' ? c.value : 'unknown'
   // Codex's own list needs the sign-in; it takes a few seconds, so it fills in after.
   if (chatgpt.value === 'chatgpt') {
     props.api.codexModels().then(
-      (list) => (codex.value = list),
-      () => (codex.value = []),
+      (list) => { if (id === loadId) codex.value = list },
+      () => { if (id === loadId) codexError.value = true },
     )
   }
   if (o.status === 'fulfilled') ollama.value = o.value
@@ -76,7 +83,8 @@ const current = (provider: string, model: string) =>
         </button>
       </li>
       <template v-if="chatgpt === 'chatgpt'">
-        <li v-if="codex === null" class="muted sub">{{ t('model.loading') }}</li>
+        <li v-if="codexError" class="error sub" role="alert">{{ t('model.codex.error') }}</li>
+        <li v-else-if="codex === null" class="muted sub">{{ t('model.loading') }}</li>
         <li v-for="m in codex ?? []" :key="m.id" class="sub">
           <button
             type="button"

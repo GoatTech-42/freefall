@@ -54,17 +54,26 @@ export interface ConfirmView {
   countdown_s: number
 }
 
+/** Where the agent last acted (display points); `seq` grows with every action. */
+export interface PointerView {
+  x: number
+  y: number
+  action: 'move' | 'click' | 'double' | 'drag' | 'scroll'
+  seq: number
+}
+
 export interface OverlayModel {
   state: CompanionState
   say: string | null
   drawings: Drawing[]
   confirm: ConfirmView | null
   error: string | null
+  pointer: PointerView | null
   rev: number
 }
 
 export const emptyOverlay: OverlayModel = {
-  state: 'idle', say: null, drawings: [], confirm: null, error: null, rev: 0,
+  state: 'idle', say: null, drawings: [], confirm: null, error: null, pointer: null, rev: 0,
 }
 
 export interface Provider {
@@ -88,6 +97,7 @@ export interface Settings {
   voice_rate: number
   stt: string
   stt_language: string
+  mic_device: string
   auto_start_brain: boolean
   launch_at_login: boolean
   update_daily: boolean

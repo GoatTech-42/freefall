@@ -3,6 +3,7 @@
 //! what it was sent. The microphone is open only in between, and never
 //! longer than [`MAX_HOLD`].
 
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -19,6 +20,8 @@ pub struct Ptt {
     chunker: Arc<Mutex<Chunker>>,
     /// The voice task being recorded, if the key is down.
     held: Arc<Mutex<Option<u64>>>,
+    /// The latest chunk's level (0..1, `audio::level`) as f32 bits; 0 when closed.
+    level: Arc<AtomicU32>,
 }
 
 impl Ptt {
@@ -28,7 +31,18 @@ impl Ptt {
             mic: Arc::new(Mutex::new(mic)),
             chunker: Arc::new(Mutex::new(Chunker::new(40))),
             held: Arc::new(Mutex::new(None)),
+            level: Arc::new(AtomicU32::new(0)),
         }
+    }
+
+    /// How loud the microphone is right now (0..1), for the bar's waveform.
+    pub fn level(&self) -> f32 {
+        f32::from_bits(self.level.load(Ordering::Relaxed))
+    }
+
+    /// The input device for the next press ("" = the system default).
+    pub fn set_device(&self, name: &str) {
+        self.mic.lock().unwrap().set_device(name);
     }
 
     pub fn recording(&self) -> bool {
@@ -43,8 +57,9 @@ impl Ptt {
         }
         let id = self.bridge.voice_begin(mode, private)?;
         *self.chunker.lock().unwrap() = Chunker::new(40);
-        let (bridge, chunker) = (self.bridge.clone(), self.chunker.clone());
+        let (bridge, chunker, level) = (self.bridge.clone(), self.chunker.clone(), self.level.clone());
         let started = self.mic.lock().unwrap().start(Box::new(move |samples| {
+            level.store((crate::audio::level(samples) as f32).to_bits(), Ordering::Relaxed);
             for c in chunker.lock().unwrap().push(samples) {
                 bridge.voice_chunk(c);
             }
@@ -76,6 +91,7 @@ impl Ptt {
             return;
         }
         self.mic.lock().unwrap().stop();
+        self.level.store(0, Ordering::Relaxed);
         if let Some(tail) = self.chunker.lock().unwrap().flush() {
             self.bridge.voice_chunk(tail);
         }
@@ -87,6 +103,7 @@ impl Ptt {
         let mut held = self.held.lock().unwrap();
         if held.take().is_some() {
             self.mic.lock().unwrap().stop();
+            self.level.store(0, Ordering::Relaxed);
             self.chunker.lock().unwrap().flush();
         }
     }
@@ -97,6 +114,7 @@ impl Ptt {
             mic: self.mic.clone(),
             chunker: self.chunker.clone(),
             held: self.held.clone(),
+            level: self.level.clone(),
         }
     }
 }
@@ -135,6 +153,20 @@ mod tests {
         assert_eq!((mic.opened(), mic.closed()), (1, 1));
         p.release(); // a second release does nothing
         assert_eq!(mic.closed(), 1);
+    }
+
+    #[test]
+    fn the_level_follows_the_microphone_and_drops_to_zero_on_release() {
+        let mic = FakeMic::default();
+        let p = ptt(mic.clone());
+        assert_eq!(p.level(), 0.0);
+        p.press("dry-run", None).unwrap();
+        mic.feed(&[12_000; 960]);
+        assert!(p.level() > 0.5, "{}", p.level());
+        mic.feed(&[0; 960]);
+        assert_eq!(p.level(), 0.0, "silence reads as silence");
+        p.release();
+        assert_eq!(p.level(), 0.0);
     }
 
     #[test]

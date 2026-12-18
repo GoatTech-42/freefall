@@ -5,7 +5,7 @@ import type { Settings, SettingsView } from '../src/types'
 export const settings = (over: Partial<Settings> = {}): Settings => ({
   language: '', onboarded: true, onboarding_step: 'agent', provider: 'demo', model: '', default_mode: 'dry-run',
   talk_shortcut: 'ctrl+space', voice_on: false, voice_rate: 0.5, stt: '', stt_language: '', auto_start_brain: true,
-  launch_at_login: false, update_daily: false, consent_given: true, consent_recipients: [], private_app: '', drive_consent: false, ...over,
+  launch_at_login: false, update_daily: false, consent_given: true, consent_recipients: [], private_app: '', drive_consent: false, mic_device: '', ...over,
 })
 
 export const providers = [
@@ -41,6 +41,8 @@ export function mockApi(over: Record<string, unknown> = {}) {
     ollamaModels: vi.fn(async () => [{ name: 'qwen3.5:4b', vision: true }, { name: 'deepseek-r1:8b', vision: false }]),
     fitPopover: vi.fn(async () => {}),
     hidePopover: vi.fn(async () => {}),
+    listMics: vi.fn(async () => ['Microphone Array', 'Headset Mic']),
+    micLevel: vi.fn(async () => 0.4),
     onSummon: vi.fn(async () => () => {}),
     setContext: vi.fn(async () => {}),
     pttPress: vi.fn(async () => {}),

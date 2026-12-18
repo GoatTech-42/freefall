@@ -10,6 +10,7 @@ import OnboardingView from './components/OnboardingView.vue'
 import ScopePicker from './components/ScopePicker.vue'
 import SettingsPage from './components/SettingsView.vue'
 import ShareView from './components/ShareView.vue'
+import VoicePicker from './components/VoicePicker.vue'
 import { langFromLocale, setLang, t } from './i18n'
 import type { BrainStatus, HistoryEntry, ModeName, SettingsView, TaskInfo } from './types'
 
@@ -35,6 +36,52 @@ const input = ref<HTMLInputElement | null>(null)
 const card = ref<HTMLElement | null>(null)
 const latest = computed(() => tasks.value[tasks.value.length - 1] ?? null)
 const tail = computed(() => latest.value?.lines.slice(-6).join('\n') ?? '')
+// The waveform while the microphone is open. The level is sampled every 50 ms;
+// every frame eases towards it (fast up, slower down) and a wave travels
+// across the bars, so the motion is continuous and follows how loud it is.
+const BARS = 28
+const scales = ref<number[]>(Array(BARS).fill(0.12))
+const silent = ref(false)
+let poll: ReturnType<typeof setInterval> | null = null
+let frame = 0
+let target = 0
+let env = 0
+let phase = 0
+let last = 0
+let startedAt = 0
+let heardAny = false
+const raf = (cb: FrameRequestCallback) =>
+  typeof requestAnimationFrame === 'function' ? requestAnimationFrame(cb) : (setTimeout(() => cb(performance.now()), 16) as unknown as number)
+const cancelRaf = (id: number) => (typeof cancelAnimationFrame === 'function' ? cancelAnimationFrame(id) : clearTimeout(id))
+function draw(now: number) {
+  const dt = Math.min(0.1, last ? (now - last) / 1000 : 0.016)
+  last = now
+  env += (target - env) * (1 - Math.exp(-dt * (target > env ? 18 : 6)))
+  phase += dt * (3 + env * 6)
+  scales.value = scales.value.map((_, i) => 0.12 + env * 0.88 * (0.5 + 0.5 * Math.sin(phase + i * 0.5)) ** 2 * (0.6 + 0.4 * Math.sin(i * 1.7 + 1)))
+  frame = raf(draw)
+}
+function startLevels() {
+  stopLevels()
+  target = env = phase = last = 0
+  heardAny = false
+  startedAt = Date.now()
+  poll = setInterval(async () => {
+    target = await props.api.micLevel()
+    if (target > 0.08) heardAny = true
+    // Only a microphone that has heard nothing since the press is called silent:
+    // a pause, or the end of what was said, is not.
+    silent.value = !heardAny && Date.now() - startedAt > 1500
+  }, 50)
+  frame = raf(draw)
+}
+function stopLevels() {
+  if (poll) clearInterval(poll)
+  poll = null
+  if (frame) cancelRaf(frame)
+  frame = 0
+  silent.value = false
+}
 
 function submit() {
   const v = text.value.trim()
@@ -49,12 +96,14 @@ async function mic() {
   error.value = null
   if (listening.value) {
     listening.value = false
+    stopLevels()
     await props.api.pttRelease()
     return
   }
   try {
     await props.api.pttPress()
     listening.value = true
+    startLevels()
   } catch (e) {
     const err = asAppError(e)
     fail('error.' + err.code, err.detail)
@@ -64,6 +113,7 @@ async function mic() {
 async function hideBar() {
   if (listening.value) {
     listening.value = false
+    stopLevels()
     await props.api.pttRelease()
   }
   await props.api.hidePopover()
@@ -87,6 +137,11 @@ function upsert(task: TaskInfo) {
   const i = tasks.value.findIndex((x) => x.id === task.id)
   if (i >= 0) tasks.value[i] = task
   else tasks.value.push(task)
+  // The backend let go of the microphone (60 s cap, or the task ended): so does the bar.
+  if (listening.value && task.state !== 'running') {
+    listening.value = false
+    stopLevels()
+  }
 }
 
 function fail(key: string, detail: string | null) {
@@ -150,6 +205,7 @@ onMounted(async () => {
 onBeforeUnmount(() => {
   unlisten.forEach((f) => f())
   observer?.disconnect()
+  stopLevels()
   window.removeEventListener('focus', focusInput)
 })
 </script>
@@ -159,7 +215,11 @@ onBeforeUnmount(() => {
     <div ref="card" class="card">
       <form class="bar" @submit.prevent="submit">
         <img class="logo" :src="icon" alt="" />
+        <div v-if="listening" class="wave" data-testid="wave" aria-hidden="true">
+          <span v-for="(k, i) in scales" :key="i" :style="{ transform: 'scaleY(' + k + ')' }" />
+        </div>
         <input
+          v-show="!listening"
           ref="input"
           v-model="text"
           type="text"
@@ -192,6 +252,7 @@ onBeforeUnmount(() => {
           <svg v-else viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3" /><path d="M5 11a7 7 0 0 0 14 0M12 18v3" /></svg>
         </button>
       </form>
+      <p v-if="listening && silent" class="error" role="status" data-testid="silent">{{ t('voice.silent') }}</p>
 
       <OnboardingView
         v-if="onboarding && view"
@@ -205,6 +266,7 @@ onBeforeUnmount(() => {
         <template v-if="page === 'home'">
           <div class="chips">
             <ModelPicker :api="props.api" :view="view" @changed="applyView" />
+            <VoicePicker :api="props.api" :view="view" @changed="applyView" />
             <ModeSwitch v-model="mode" :modes="modes" :gated="gated" />
             <button type="button" class="chip" data-nav="history" @click="page = 'history'">{{ t('nav.history') }}</button>
           </div>

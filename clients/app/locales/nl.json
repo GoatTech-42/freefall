@@ -259,5 +259,17 @@
   "model.ollama": "Ollama, op deze computer",
   "model.no_vision": "Kan het scherm niet zien",
   "model.ollama_off": "Ollama draait niet",
-  "model.loading": "Modellen laden…"
+  "model.loading": "Modellen laden…",
+  "voice.label": "Stem",
+  "voice.mic.title": "Microfoon",
+  "voice.mic.default": "Systeemstandaard",
+  "voice.mic.default_hint": "De microfoon waarmee Windows opneemt",
+  "voice.mic.none": "Geen andere microfoons gevonden",
+  "voice.stt.title": "Spraak naar tekst",
+  "voice.stt.whisper_local": "Whisper (deze pc)",
+  "voice.stt.whisper_local_hint": "Lokale Whisper-server op 127.0.0.1; je stem blijft op deze computer",
+  "voice.stt.default": "Standaard van het brein",
+  "voice.stt.default_hint": "De eigen keuze van het brein; kan een API-sleutel nodig hebben",
+  "voice.stt.on_device": "Gedownload model, draait op deze computer",
+  "voice.silent": "De microfoon is stil. Controleer of hij niet gedempt is, of kies een andere onder Stem."
 }

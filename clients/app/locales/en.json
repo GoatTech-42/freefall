@@ -259,5 +259,17 @@
   "model.ollama": "Ollama, on this computer",
   "model.no_vision": "Cannot see the screen",
   "model.ollama_off": "Ollama is not running",
-  "model.loading": "Loading models…"
+  "model.loading": "Loading models…",
+  "voice.label": "Voice",
+  "voice.mic.title": "Microphone",
+  "voice.mic.default": "System default",
+  "voice.mic.default_hint": "The microphone Windows records from",
+  "voice.mic.none": "No other microphones found",
+  "voice.stt.title": "Speech to text",
+  "voice.stt.whisper_local": "Whisper (this PC)",
+  "voice.stt.whisper_local_hint": "Local Whisper server on 127.0.0.1; your voice stays on this computer",
+  "voice.stt.default": "Brain default",
+  "voice.stt.default_hint": "The brain's own choice; may need an API key",
+  "voice.stt.on_device": "Downloaded model, runs on this computer",
+  "voice.silent": "The microphone is silent. Check it isn't muted, or pick another one under Voice."
 }

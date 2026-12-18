@@ -414,7 +414,9 @@ fn main() {
             extra::onboarding,
             extra::ollama_models,
             extra::fit_popover,
-            extra::hide_popover
+            extra::hide_popover,
+            extra::list_mics,
+            extra::mic_level
         ])
         .setup(move |tauri_app| {
             let handle = tauri_app.handle().clone();
@@ -473,6 +475,7 @@ fn main() {
                 cancel_install: Mutex::new(None),
                 flow: Mutex::new(None),
             });
+            state.ptt.set_device(&state.settings.get().mic_device);
             tauri_app.manage(state.clone());
             // The windows are `"create": false` in tauri.conf.json and built only
             // now: a page that loads before `manage` gets "state not managed" from
@@ -516,13 +519,14 @@ fn main() {
                 let blur_handle = handle.clone();
                 w.on_window_event(move |e| match e {
                     WindowEvent::Focused(false) => {
-                        // The first-run guide stays open while it is being used.
-                        let onboarded = blur_handle
+                        // The first-run guide stays open while it is being used, and the
+                        // bar stays while the microphone records (its stop button is there).
+                        let (onboarded, recording) = blur_handle
                             .try_state::<Arc<App>>()
-                            .map(|a| a.settings.get().onboarded)
-                            .unwrap_or(true);
+                            .map(|a| (a.settings.get().onboarded, a.ptt.recording()))
+                            .unwrap_or((true, false));
                         // FREEFALL_KEEP_POPOVER=1 keeps it open for screenshots and tests.
-                        if onboarded && std::env::var_os("FREEFALL_KEEP_POPOVER").is_none() {
+                        if onboarded && !recording && std::env::var_os("FREEFALL_KEEP_POPOVER").is_none() {
                             *BLUR_HIDDEN.lock().unwrap() = Some(std::time::Instant::now());
                             let _ = hide.hide();
                         }

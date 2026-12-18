@@ -3,6 +3,7 @@ import { computed } from 'vue'
 import { api as realApi, type Api } from '../api'
 import { t } from '../i18n'
 import type { Drawing } from '../types'
+import AgentCursor from './AgentCursor.vue'
 import { useOverlayModel } from './useModel'
 
 // The click-through companion: seven states, the model's drawings, the agent's
@@ -42,6 +43,7 @@ function head(d: Extract<Drawing, { shape: 'arrow' }>): string {
         >{{ d.label }}</text>
       </template>
     </svg>
+    <AgentCursor :pointer="model.pointer" />
     <div v-if="visible" class="companion" :class="'st-' + model.state" role="status" data-testid="companion">
       <span class="orb" aria-hidden="true"></span>
       <span class="state">{{ t('overlay.state.' + model.state) }}</span>

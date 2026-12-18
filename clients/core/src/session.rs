@@ -631,6 +631,32 @@ impl<T: Transport> Client<T> {
 
     /// A drawing line in display-local points. The frame the line refers to
     /// gives the scale; `clear` needs none.
+    /// The display points a pointer line acts on (the drag's start, then its
+    /// end), mapped like drawings. None for other lines or without a frame.
+    fn pointer_targets(&self, c: &WireCommand, line: &Line) -> Vec<(f64, f64, &'static str)> {
+        let points: Vec<(i64, i64, &'static str)> = match line {
+            Line::Move { x, y } => vec![(*x, *y, "move")],
+            Line::Click { x, y, .. } => vec![(*x, *y, "click")],
+            Line::Double { x, y, .. } => vec![(*x, *y, "double")],
+            Line::Scroll { x, y, .. } => vec![(*x, *y, "scroll")],
+            Line::Drag { x1, y1, x2, y2 } => vec![(*x1, *y1, "move"), (*x2, *y2, "drag")],
+            _ => return Vec::new(),
+        };
+        let Some(seq) = c.frame_seq.or(c.seq) else { return Vec::new() };
+        let Some(m) = self.frames.iter().find(|(s, _)| *s == seq).map(|(_, m)| *m) else {
+            return Vec::new();
+        };
+        let origin = self
+            .b
+            .capture
+            .display_bounds(self.cfg.scope.display())
+            .map_or([0.0, 0.0], |b| [b[0], b[1]]);
+        points
+            .into_iter()
+            .filter_map(|(x, y, action)| m.to_global(x, y).ok().map(|(gx, gy)| (gx - origin[0], gy - origin[1], action)))
+            .collect()
+    }
+
     fn draw_op(&self, c: &WireCommand, d: &lines::Draw) -> Result<DrawOp, String> {
         use lines::Draw;
         if matches!(d, Draw::Clear) {
@@ -784,6 +810,9 @@ impl<T: Transport> Client<T> {
         }
         let target = self.binding();
         safety::check_mode(self.cfg.mode, c.mode, self.cfg.drive_consent, target.is_some())?;
+        for (x, y, action) in self.pointer_targets(c, &line) {
+            self.notify(UiEvent::Pointer { x, y, action: action.into() });
+        }
         if line.is_element() {
             return self.run_element(c, &line);
         }

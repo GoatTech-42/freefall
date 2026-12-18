@@ -33,6 +33,8 @@ fn main() {
         "ollama_models",
         "fit_popover",
         "hide_popover",
+        "list_mics",
+        "mic_level",
     ]);
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(app)).expect("tauri build");
 }

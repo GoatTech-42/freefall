@@ -365,3 +365,37 @@ fn an_audio_error_from_the_brain_is_kept_for_the_voice_session() {
     c.pump(T).unwrap();
     assert_eq!(c.audio_error.as_deref(), Some("No audio: hold the talk keys"));
 }
+
+#[test]
+fn clicks_and_drags_tell_the_ui_where_the_pointer_goes_even_in_dry_run() {
+    let (mut c, mut brain, events, _) = session(Mode::DryRun, false);
+    with_frame(&mut c, &mut brain);
+    let r = run(
+        &mut brain,
+        &mut c,
+        json!([
+            {"cmd_id": "c1", "line": "click 100 200", "frame_seq": 1, "mode": "dry-run"},
+            {"cmd_id": "c2", "line": "drag 10 10 110 60", "frame_seq": 1, "mode": "dry-run"},
+            {"cmd_id": "c3", "line": "type \"hi\"", "frame_seq": 1, "mode": "dry-run"},
+        ]),
+    );
+    assert!(r.iter().all(|x| x["ok"] == json!(true)), "{r:?}");
+    let points: Vec<(f64, f64, String)> = events
+        .borrow()
+        .iter()
+        .filter_map(|e| match e {
+            UiEvent::Pointer { x, y, action } => Some((*x, *y, action.clone())),
+            _ => None,
+        })
+        .collect();
+    // The fake display is 1280x800 points at (0,0), the frame 1280x800 pixels:
+    // the same mapping drawings get. Typing has no point.
+    assert_eq!(
+        points,
+        vec![
+            (100.5, 200.5, "click".to_string()),
+            (10.5, 10.5, "move".to_string()),
+            (110.5, 60.5, "drag".to_string()),
+        ]
+    );
+}

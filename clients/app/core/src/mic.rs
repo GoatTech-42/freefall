@@ -19,6 +19,22 @@ pub trait Microphone: Send {
     fn running(&self) -> bool;
     /// A short label for the UI ("pw-record", "cpal", "fake").
     fn label(&self) -> &'static str;
+    /// Use this input device from the next start ("" = the system default).
+    /// Microphones that cannot choose ignore it.
+    fn set_device(&mut self, _name: &str) {}
+}
+
+/// The input devices the user can choose from, by name. Empty where the
+/// microphone cannot choose (Linux uses the recorder program's default).
+pub fn input_devices() -> Vec<String> {
+    #[cfg(windows)]
+    {
+        use cpal::traits::{DeviceTrait, HostTrait};
+        if let Ok(devices) = cpal::default_host().input_devices() {
+            return devices.filter_map(|d| d.description().ok().map(|x| x.name().to_string())).collect();
+        }
+    }
+    Vec::new()
 }
 
 /// A microphone that plays what a test feeds it.
@@ -260,6 +276,7 @@ mod cpal_mic {
     pub struct CpalMic {
         stop: Option<Sender<()>>,
         thread: Option<JoinHandle<()>>,
+        device: String,
     }
 
     impl CpalMic {
@@ -267,6 +284,7 @@ mod cpal_mic {
             CpalMic {
                 stop: None,
                 thread: None,
+                device: String::new(),
             }
         }
     }
@@ -276,13 +294,19 @@ mod cpal_mic {
             if self.thread.is_some() {
                 return Ok(());
             }
+            let wanted = self.device.clone();
             let (stop_tx, stop_rx) = channel::<()>();
             let (ready_tx, ready_rx) = channel::<Result<(), String>>();
             // The stream lives on its own thread: it is not Send on every host.
             self.thread = Some(std::thread::spawn(move || {
                 let built = (|| -> Result<cpal::Stream, String> {
                     let host = cpal::default_host();
-                    let dev = host.default_input_device().ok_or("no microphone found")?;
+                    // The chosen device by name, else (unplugged, or none chosen) the default.
+                    let named = (!wanted.is_empty())
+                        .then(|| host.input_devices().ok())
+                        .flatten()
+                        .and_then(|mut all| all.find(|d| d.description().is_ok_and(|x| x.name() == wanted)));
+                    let dev = named.or_else(|| host.default_input_device()).ok_or("no microphone found")?;
                     let cfg = dev.default_input_config().map_err(|e| e.to_string())?;
                     let mut rs = Resampler::new(cfg.sample_rate(), cfg.channels());
                     let mut sink = sink;
@@ -342,6 +366,10 @@ mod cpal_mic {
 
         fn label(&self) -> &'static str {
             "cpal"
+        }
+
+        fn set_device(&mut self, name: &str) {
+            self.device = name.to_string();
         }
     }
 }

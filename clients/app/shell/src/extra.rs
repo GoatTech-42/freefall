@@ -93,6 +93,9 @@ fn apply_change(handle: &AppHandle, app: &Arc<App>, before: &Settings, after: &S
     if !after.voice_on {
         app.voice.stop();
     }
+    if before.mic_device != after.mic_device {
+        app.ptt.set_device(&after.mic_device);
+    }
     if before.drive_consent != after.drive_consent {
         // Revoking stops a Drive task at once.
         app.bridge.set_drive_consent(after.drive_consent);
@@ -473,6 +476,20 @@ pub fn fit_popover(handle: AppHandle, height: f64) {
     if let Some(w) = handle.get_webview_window(POPOVER) {
         let _ = w.set_size(tauri::LogicalSize::new(crate::BAR_WIDTH, height.clamp(64.0, 760.0)));
     }
+}
+
+/// The microphones the user can choose from (Windows; empty elsewhere).
+#[tauri::command]
+pub async fn list_mics() -> Result<Vec<String>, String> {
+    tauri::async_runtime::spawn_blocking(freefall_app_core::mic::input_devices)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// How loud the open microphone is (0..1), for the bar's waveform.
+#[tauri::command]
+pub fn mic_level(app: State<'_, Arc<App>>) -> f32 {
+    app.ptt.level()
 }
 
 /// Esc in the bar.

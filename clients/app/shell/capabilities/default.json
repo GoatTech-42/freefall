@@ -36,6 +36,8 @@
     "allow-onboarding",
     "allow-ollama-models",
     "allow-fit-popover",
-    "allow-hide-popover"
+    "allow-hide-popover",
+    "allow-list-mics",
+    "allow-mic-level"
   ]
 }

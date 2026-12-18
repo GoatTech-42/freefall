@@ -48,6 +48,8 @@ export const api = {
   ollamaModels: () => invoke<OllamaModel[]>('ollama_models'),
   fitPopover: (height: number) => invoke<void>('fit_popover', { height }),
   hidePopover: () => invoke<void>('hide_popover'),
+  listMics: () => invoke<string[]>('list_mics'),
+  micLevel: () => invoke<number>('mic_level'),
   onSummon: (f: () => void): Promise<UnlistenFn> => listen('summon', () => f()),
 }
 

@@ -21,6 +21,16 @@ pub struct ConfirmView {
     pub countdown_s: f64,
 }
 
+/// Where the agent last acted, for the overlay's cursor. `seq` grows with
+/// every action, so a second click on the same spot still shows.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct PointerView {
+    pub x: f64,
+    pub y: f64,
+    pub action: String,
+    pub seq: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct OverlayModel {
     pub state: CompanionState,
@@ -29,6 +39,7 @@ pub struct OverlayModel {
     pub drawings: Vec<Drawing>,
     pub confirm: Option<ConfirmView>,
     pub error: Option<String>,
+    pub pointer: Option<PointerView>,
     /// Counts every change, so the UI can tell a new `Done` from the last one.
     pub rev: u64,
     next_id: u64,
@@ -42,6 +53,7 @@ impl Default for OverlayModel {
             drawings: Vec::new(),
             confirm: None,
             error: None,
+            pointer: None,
             rev: 0,
             next_id: 1,
         }
@@ -108,6 +120,16 @@ impl OverlayModel {
             UiEvent::Stopped => {
                 self.drawings.clear();
                 self.confirm = None;
+                self.pointer = None;
+            }
+            UiEvent::Pointer { x, y, action } => {
+                let seq = self.pointer.as_ref().map_or(0, |p| p.seq) + 1;
+                self.pointer = Some(PointerView {
+                    x: *x,
+                    y: *y,
+                    action: action.clone(),
+                    seq,
+                });
             }
             UiEvent::Label { .. } | UiEvent::Task { .. } => {}
         }
@@ -221,5 +243,20 @@ mod tests {
         assert_eq!(j["state"], "idle");
         assert_eq!(j["drawings"][0]["shape"], "circle");
         assert_eq!(j["drawings"][0]["id"], 1);
+    }
+
+    #[test]
+    fn the_pointer_follows_each_action_and_goes_on_stop() {
+        let mut m = OverlayModel::default();
+        let act = |x: f64, action: &str| UiEvent::Pointer { x, y: 20.0, action: action.into() };
+        m.apply(&act(10.0, "click"));
+        m.apply(&act(10.0, "click"));
+        let p = m.pointer.clone().unwrap();
+        assert_eq!((p.x, p.y, p.action.as_str(), p.seq), (10.0, 20.0, "click", 2));
+        m.apply(&UiEvent::Stopped);
+        assert!(m.pointer.is_none());
+        m.apply(&act(5.0, "move"));
+        m.begin_task();
+        assert!(m.pointer.is_none(), "a new task starts without the old pointer");
     }
 }

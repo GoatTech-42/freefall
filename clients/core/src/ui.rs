@@ -81,6 +81,14 @@ pub enum UiEvent {
     },
     /// Esc twice (or the OS stop): everything ends, drawings go.
     Stopped,
+    /// Where the agent is about to act, in display points like `DrawOp`:
+    /// `move`, `click`, `double`, `drag` or `scroll`. Sent in every mode just
+    /// before the input; it never posts input itself (the UI draws a cursor).
+    Pointer {
+        x: f64,
+        y: f64,
+        action: String,
+    },
 }
 
 pub type UiObserver = Box<dyn FnMut(UiEvent)>;

@@ -38,6 +38,8 @@ pub struct Settings {
     pub consent_recipients: Vec<String>,
     /// Private mode scope remembered from the last use.
     pub private_app: String,
+    /// Input device by name; "" = the system default (Windows only).
+    pub mic_device: String,
     /// "Allow Drive mode": Drive uses the real pointer and keyboard. Off by
     /// default; only the user's explicit action in Settings turns it on.
     pub drive_consent: bool,
@@ -63,6 +65,7 @@ impl Default for Settings {
             consent_given: false,
             consent_recipients: Vec::new(),
             private_app: String::new(),
+            mic_device: String::new(),
             drive_consent: false,
         }
     }
@@ -91,6 +94,9 @@ impl Settings {
         }
         if !models::STT_LANGUAGES.contains(&self.stt_language.as_str()) {
             return Err("unknown speech language".into());
+        }
+        if self.mic_device.chars().count() > 200 || self.mic_device.chars().any(char::is_control) {
+            return Err("bad microphone name".into());
         }
         if self.private_app.chars().count() > 100 || self.private_app.chars().any(char::is_control) {
             return Err("bad app name".into());
@@ -266,6 +272,7 @@ mod tests {
             |s| s.language = "fr".into(),
             |s| s.stt = "whisper:../../x".into(),
             |s| s.stt_language = "--x".into(),
+            |s| s.mic_device = "mic\nname".into(),
             |s| s.talk_shortcut = "banana".into(),
             |s| s.default_mode = "drive".into(),
         ] {

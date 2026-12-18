@@ -208,8 +208,12 @@ and `freefall-windows` both work by name in a new terminal (public #1105).
   publisher, uninstall command), the Start menu entry and its target, the
   installed files, that the installed brain imports, and, with the PATH a
   new terminal gets, that `freefall-brain.cmd` and `freefall-windows` are
-  found by name and the brain starts by name. Then it uninstalls
-  and checks that the entry, the Start menu entry and the folder are gone.
+  found by name and the brain launcher returns help. The installed client
+  checks the installed brain over loopback with `--fake`, a fresh temporary
+  profile and no task or screen capture. That checks binary readiness, not
+  activation from the Start menu. The script attempts uninstall even if a
+  check fails and verifies that the entry, Start menu link, folder and PATH
+  entry are gone.
 
 - **Signed Python.** Windows Smart App Control, which runs only signed or
   reputable code, blocked the unsigned `_asyncio.pyd` and `_overlapped.pyd` of

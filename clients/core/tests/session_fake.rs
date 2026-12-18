@@ -1105,10 +1105,28 @@ fn a_slow_plan_still_maps_a_frame_from_minutes_ago() {
     // A local model that planned on frame 1 for over three minutes.
     let r = command(&mut brain, &mut c, json!([{"cmd_id": "c1", "line": "click 640 360", "frame_seq": 1, "mode": "dry-run"}]));
     assert_eq!(r[0]["observed"]["via"], json!("dry-run"), "{r:?}");
-    for _ in 0..101 {
+    for _ in 0..1001 {
         capture(&mut c, &mut brain);
     }
     let r = command(&mut brain, &mut c, json!([{"cmd_id": "c2", "line": "click 640 360", "frame_seq": 1, "mode": "dry-run"}]));
     assert_eq!(r[0]["error"], json!("no_frame_mapping"), "a frame past the history is still refused");
     assert!(h.posted.borrow().is_empty());
+}
+
+#[test]
+fn the_stream_sends_a_frame_only_when_it_changed_or_the_heartbeat_is_due() {
+    let (mut c, mut brain, _h) = session(Mode::DryRun, false);
+    assert!(c.capture_changed(Duration::from_secs(3600)).unwrap(), "the first look always sends");
+    assert_eq!(brain.expect("media")["seq"], json!(1));
+    brain.expect("media.frame.meta");
+    // The fake screen does not change: nothing goes out before the heartbeat.
+    assert!(!c.capture_changed(Duration::from_secs(3600)).unwrap());
+    assert!(brain.idle(), "an unchanged look sends nothing");
+    // The heartbeat is due: the same picture goes out again.
+    assert!(c.capture_changed(Duration::ZERO).unwrap());
+    assert_eq!(brain.expect("media")["seq"], json!(2));
+    brain.expect("media.frame.meta");
+    // capture_once is unchanged: every call sends.
+    assert!(c.capture_once().unwrap());
+    assert_eq!(brain.expect("media")["seq"], json!(3));
 }

@@ -416,8 +416,10 @@ fn wait_for_task<T: Transport>(
         if now >= budget {
             break;
         }
-        if now.saturating_sub(last_frame) >= Duration::from_secs(1) {
-            c.capture_once()?;
+        // Look four times a second and send what changed (a heartbeat each
+        // second): the brain always holds the newest picture, as from the Mac app.
+        if now.saturating_sub(last_frame) >= Duration::from_millis(250) {
+            c.capture_changed(Duration::from_secs(1))?;
             last_frame = elapsed();
         }
     }

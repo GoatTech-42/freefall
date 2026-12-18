@@ -86,11 +86,11 @@ fn another_freefall(error: String) -> String {
 /// Drains the user's input since the last call (the OS monitor).
 pub type UserMonitor = Box<dyn FnMut() -> Vec<UserEvent>>;
 
-/// Frame mappings kept for commands. A frame goes out about every second,
-/// changed or not, and a local model can plan for well over 16 s: a command
-/// for an evicted frame fails as `no_frame_mapping`. A mapping is a few
-/// numbers, so five minutes of them cost nothing.
-const KEEP_FRAMES: usize = 300;
+/// Frame mappings kept for commands. Frames go out as the screen changes, up
+/// to about four a second, and a local model can plan for well over a minute:
+/// a command for an evicted frame fails as `no_frame_mapping`. A mapping is a
+/// few numbers, so five minutes of them at that rate cost nothing.
+const KEEP_FRAMES: usize = 1200;
 const KEEP_TABLES: usize = 8;
 
 const POINTER_REFUSAL_HINT: &str =
@@ -133,6 +133,8 @@ pub struct Client<T: Transport> {
     pub session: Option<String>,
     seq: u32,
     frames: VecDeque<(u32, Mapping)>,
+    /// The last frame sent (image, size and region digest) and when, for `capture_changed`.
+    last_sent: Option<(u64, f64)>,
     guard: FrameGuard,
     tables: VecDeque<(String, Vec<AxElement>)>,
     last_table: Option<(Vec<AxElement>, [u32; 2])>,
@@ -182,6 +184,7 @@ impl<T: Transport> Client<T> {
             session: None,
             seq: 0,
             frames: VecDeque::new(),
+            last_sent: None,
             guard,
             tables: VecDeque::new(),
             last_table: None,
@@ -316,6 +319,18 @@ impl<T: Transport> Client<T> {
     /// Capture and send one frame if the scope allows it, then the target's
     /// element table (Private mode). Returns whether a frame was sent.
     pub fn capture_once(&mut self) -> Result<bool, String> {
+        self.capture(None)
+    }
+
+    /// Like `capture_once`, but send the frame only when it changed (image,
+    /// size or capture region) or `heartbeat` has passed since the last one:
+    /// the stream the macOS app sends, so the brain always holds the newest
+    /// picture without a frame for every unchanged look.
+    pub fn capture_changed(&mut self, heartbeat: Duration) -> Result<bool, String> {
+        self.capture(Some(heartbeat))
+    }
+
+    fn capture(&mut self, gate: Option<Duration>) -> Result<bool, String> {
         if self.stopped || self.guard.tripped().is_some() {
             return Ok(false);
         }
@@ -340,6 +355,22 @@ impl<T: Transport> Client<T> {
             self.log
                 .push(format!("capture stopped: {}", self.guard.tripped().unwrap_or("guard")));
             return Ok(false);
+        }
+        if let Some(heartbeat) = gate {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            frame.jpeg.hash(&mut h);
+            (frame.width, frame.height).hash(&mut h);
+            plan.region.map(f64::to_bits).hash(&mut h);
+            let digest = h.finish();
+            let now = self.now();
+            if let Some((last, at)) = self.last_sent
+                && last == digest
+                && now - at < heartbeat.as_secs_f64()
+            {
+                return Ok(false);
+            }
+            self.last_sent = Some((digest, now));
         }
         self.seq += 1;
         let seq = self.seq;

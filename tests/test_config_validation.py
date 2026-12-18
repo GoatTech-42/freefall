@@ -90,3 +90,11 @@ def test_valid_values_still_load(tmp_path):
         False,
         ["com.apple.Safari"],
     )
+
+
+def test_early_done_is_on_by_default_and_off_with_freefall_early_done_0(monkeypatch):
+    from freefall.config import Config, load_config
+
+    assert Config().early_done is True
+    monkeypatch.setenv("FREEFALL_EARLY_DONE", "0")
+    assert load_config().early_done is False

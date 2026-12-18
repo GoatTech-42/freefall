@@ -205,6 +205,11 @@ class Config:
     # file, FREEFALL_MAX_TURNS or --max-turns, is used in every mode.
     max_turns: int = 0
     max_seconds: float = 120.0
+    # After a turn that acted, a decision model may end the task as done before
+    # the planner says so (BrainConfig.early_done_threshold). Off: only the
+    # planner's own done ends it (FREEFALL_EARLY_DONE=0; the Windows and Linux
+    # app sets it, where tasks run until done or the user takes over).
+    early_done: bool = True
     max_tokens: int = 600
     frames_per_turn: int = 1
     app_response_timeout_s: float = 1.5

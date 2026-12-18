@@ -86,7 +86,9 @@ pub fn command(
         // presses Stop or Esc twice; the repeat detector still ends a run that
         // goes nowhere. No turn count and a day for the planning run.
         .env("FREEFALL_MAX_TURNS", UNLIMITED_TURNS)
-        .env("FREEFALL_MAX_SECONDS", TASK_SECONDS_ENV);
+        .env("FREEFALL_MAX_SECONDS", TASK_SECONDS_ENV)
+        // Only the planner's own done ends a task, not a decision model's guess.
+        .env("FREEFALL_EARLY_DONE", "0");
     // The brain this app starts serves this app only, and the proof of this
     // token is what lets it honour the user's Drive consent. Environment only.
     match owner {
@@ -438,6 +440,7 @@ mod tests {
         assert!(envs.contains(&("FREEFALL_EXIT_WITH_APP".as_ref(), Some("1".as_ref()))));
         assert!(envs.contains(&("FREEFALL_MAX_TURNS".as_ref(), Some("1000000".as_ref()))), "no turn limit");
         assert!(envs.contains(&("FREEFALL_MAX_SECONDS".as_ref(), Some("86400".as_ref()))));
+        assert!(envs.contains(&("FREEFALL_EARLY_DONE".as_ref(), Some("0".as_ref()))), "no early done");
         assert!(
             envs.contains(&("FREEFALL_OWNER_TOKEN".as_ref(), None)),
             "no token unless this app owns the brain"

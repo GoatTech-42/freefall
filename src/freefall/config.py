@@ -210,6 +210,10 @@ class Config:
     # planner's own done ends it (FREEFALL_EARLY_DONE=0; the Windows and Linux
     # app sets it, where tasks run until done or the user takes over).
     early_done: bool = True
+    # A done before the task did anything but talk is refused once (a small
+    # model repeated the request back and wrote done). Off by default: a task
+    # that was already complete then costs one more turn. FREEFALL_IDLE_DONE_CHECK=1.
+    idle_done_check: bool = False
     max_tokens: int = 600
     frames_per_turn: int = 1
     app_response_timeout_s: float = 1.5

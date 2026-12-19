@@ -165,6 +165,10 @@ def sends_keys(cmd: Command) -> bool:
     return cmd.verb == "hold" and cmd.args.get("key") != "mouse"
 
 
+# Lines that only talk or keep notes: they are not doing the task.
+TALK_ONLY = frozenset({"say", "done", "note", "task", "answer"})
+
+
 @dataclass
 class BrainConfig:
     max_turns: int = 6
@@ -179,6 +183,9 @@ class BrainConfig:
     # whole task while the next planner turn starts; at or above this the task
     # ends verified and that turn's commands never run. None disables it.
     early_done_threshold: float | None = 0.8
+    # Refuse, once per task, a done before the task planned anything but talk
+    # (config `idle_done_check`; the Windows and Linux app turns it on).
+    refuse_idle_done: bool = False
     replan_check: bool | None = None  # default: on in live mode only
     replan_min_area: float = 0.02  # changes smaller than this share of the frame never trigger needs_replan
     show_events: bool = True
@@ -483,6 +490,10 @@ class Brain:
         self._last_dispatch_client_t: float | None = None  # the client's own clock (ack `at`)
         self._last_posted_client_t: float | None = None  # same, for _last_mutating_cmd only
         self._last_mutating_cmd: Command | None = None
+        # Whether this task planned anything but talk (refused or skipped lines
+        # count), and whether a done before any was refused.
+        self._run_tried = False
+        self._idle_done_refused = False
         self._changes_at_mutation: int | None = None  # the ring's change count before that command
         self._seq_at_mutation: int | None = None  # the ring's newest frame seq before that command
         self._watchers: list[asyncio.Task] = []  # app-response clocks, outlive their turn
@@ -1322,6 +1333,8 @@ class Brain:
                 assessment.cancel()
             return
         self._turn_verbs.add(cmd.verb)
+        if cmd.verb not in TALK_ONLY:
+            self._run_tried = True
         if self.refuses(cmd):
             self._refuse(cmd, timing, assessment)
             return
@@ -1996,6 +2009,32 @@ class Brain:
         # The dispatcher may have stopped after the provider's last chunk.
         return n_cmds, stopped or self.killswitch.stopped
 
+    def _idle_nudge(self, turn: int, asked: bool = False) -> bool:
+        """With refuse_idle_done, once per task: a done, or a turn that only
+        spoke, before the task planned anything but talk gets another turn to
+        do the task. A small model can repeat the request back instead of
+        acting, and the offline verifier accepts anything. True when it did."""
+        if not (
+            self.cfg.refuse_idle_done
+            and not self.cfg.dry_run
+            and not self.cfg.guide
+            and not self._run_tried
+            and not self._idle_done_refused
+            and turn < self.cfg.max_turns
+        ):
+            return False
+        self._idle_done_refused = True
+        self.print(f"{'question' if asked else 'done'} refused: nothing was done on screen in this task yet")
+        self._log("idle_check", ok=False, asked=asked, reason="no action in this task yet")
+        self.feedback.append(
+            f"You {'only spoke' if asked else 'wrote done'}, but nothing has been done on screen in this task yet. "
+            "Do the task now with commands (click, type, press, drag, ...); write done only when its result shows "
+            "on screen. Use say to ask only if you truly need the user. If it was already complete before you "
+            "started, reply with done alone."
+        )
+        self._done_summary = None
+        return True
+
     def _asked(self) -> bool:
         """This turn said something and did nothing else: no action, no wait,
         no pointing or inspecting, no done."""
@@ -2320,6 +2359,8 @@ class Brain:
 
     async def _run(self, task: str) -> RunResult:
         self.task = task
+        self._run_tried = False
+        self._idle_done_refused = False
         start = self.clock.now()
         if self.tasks.active() is None:
             if self.note_task_id is None:
@@ -2470,6 +2511,8 @@ class Brain:
                 result.status = "done"
                 result.summary = self._done_summary or " ".join(self.said[-2:]) or "answered"
                 break
+            if self._done_summary is None and self._asked() and self._idle_nudge(turn, asked=True):
+                continue
             if self._done_summary is None and self._asked():
                 # The model needs the user (the prompt says: use say). Another
                 # turn would only ask again on the same screen; the user
@@ -2530,6 +2573,8 @@ class Brain:
                         f"(the latest screenshot does not show the claimed effect; {why})"
                     )
                     break
+                if self._idle_nudge(turn):
+                    continue
                 result.status, result.summary = "done", summary
                 break
             # Let the screen react before the next observation.

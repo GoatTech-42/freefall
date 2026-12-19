@@ -228,6 +228,10 @@ async function ask(request: string, modeOverride?: string) {
     else await props.api.ask(request, m, targetApp.value)
     previous.value = undefined
     if (!modeOverride && text.value.trim() === request) text.value = ''
+    // Drive uses the real mouse and keyboard on the user's app: get out of its
+    // way so that app is in front again. Ctrl+Space brings the bar back; the
+    // overlay shows progress meanwhile.
+    if (m === 'drive') await props.api.hidePopover()
   } catch (e) {
     const err = asAppError(e)
     fail('error.' + err.code, err.detail)

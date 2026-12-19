@@ -81,6 +81,14 @@ def crop_png(frame, a):
 READS_ITS_FRAME = frozenset({"inspect"})
 
 
+# A moved or covered target, not compression noise or a small flicker: the
+# box around the target is stale when more than this share of its pixels
+# changed by more than this much (grey levels, 0-255). An exact comparison
+# refused nearly every click in a game, whose screen never holds still.
+STALE_PIXEL_DELTA = 32
+STALE_CHANGED_SHARE = 0.2
+
+
 def stale(cmd, frame, latest, now):
     if cmd.verb in ELEMENT_REF_VERBS:
         return False  # the client re-reads the element itself before acting
@@ -103,9 +111,13 @@ def stale(cmd, frame, latest, now):
 
     def pixels(f):
         with Image.open(BytesIO(f.jpeg)) as im:
-            return im.crop(box).tobytes()
+            return im.convert("L").crop(box).tobytes()
 
-    return pixels(frame) != pixels(latest)
+    before, after = pixels(frame), pixels(latest)
+    if len(before) != len(after) or not before:
+        return before != after
+    changed = sum(1 for p, q in zip(before, after) if abs(p - q) > STALE_PIXEL_DELTA)
+    return changed > STALE_CHANGED_SHARE * len(before)
 
 
 def _reported_name(name: str) -> str:

@@ -268,6 +268,29 @@ def test_wire_gate_still_asks_in_live_modes_with_risk_check_off(mode):
         s.tasks.close()
 
 
+def test_jpeg_noise_and_a_small_flicker_are_not_a_moved_target():
+    from PIL import ImageDraw
+
+    from freefall.types import Frame
+
+    def jpg(draw=None, quality=75):
+        im = Image.new("RGB", (64, 64), "white")
+        if draw:
+            draw(ImageDraw.Draw(im))
+        buf = BytesIO()
+        im.save(buf, "JPEG", quality=quality)
+        return buf.getvalue()
+
+    cmd = parse_line("click 30 30")
+    old = Frame(jpg(), 64, 64, 1.0, seq=1)
+    noisy = Frame(jpg(quality=55), 64, 64, 3.0, seq=2)  # the same picture, encoded again
+    blink = Frame(jpg(lambda d: d.rectangle((29, 29, 30, 30), fill="black")), 64, 64, 3.0, seq=3)
+    covered = Frame(jpg(lambda d: d.rectangle((20, 20, 40, 40), fill="black")), 64, 64, 3.0, seq=4)
+    assert not stale(cmd, old, noisy, 3.0)
+    assert not stale(cmd, old, blink, 3.0), "a 4-pixel flicker near the target"
+    assert stale(cmd, old, covered, 3.0), "something now covers the target"
+
+
 def test_region_freshness():
     s = Session(Config())
     s.media(frame())

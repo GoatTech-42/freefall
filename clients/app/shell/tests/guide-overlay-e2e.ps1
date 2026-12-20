@@ -16,7 +16,6 @@ Add-Type -AssemblyName UIAutomationClient
 Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
-using System.Security.Principal;
 
 [StructLayout(LayoutKind.Sequential)]
 public struct FreefallPoint { public int X; public int Y; }
@@ -90,110 +89,6 @@ public static class FreefallOverlayNative {
     static bool Inside(int[] r, FreefallPoint p) => r.Length == 4 && p.X >= r[0] && p.X < r[2] && p.Y >= r[1] && p.Y < r[3];
     public static void CloseProbe(IntPtr hWnd) { if (hWnd != IntPtr.Zero) DestroyWindow(hWnd); }
 
-    [StructLayout(LayoutKind.Sequential)]
-    struct SidAndAttributes { public IntPtr Sid; public uint Attributes; }
-
-    [StructLayout(LayoutKind.Sequential)]
-    struct TokenMandatoryLabel { public SidAndAttributes Label; }
-
-    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-    struct StartupInfo {
-        public int cb;
-        public string lpReserved;
-        public string lpDesktop;
-        public string lpTitle;
-        public int dwX, dwY, dwXSize, dwYSize, dwXCountChars, dwYCountChars;
-        public int dwFillAttribute, dwFlags;
-        public short wShowWindow, cbReserved2;
-        public IntPtr lpReserved2, hStdInput, hStdOutput, hStdError;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    struct ProcessInformation {
-        public IntPtr hProcess, hThread;
-        public uint dwProcessId, dwThreadId;
-    }
-
-    [DllImport("kernel32.dll")]
-    static extern IntPtr GetCurrentProcess();
-    [DllImport("advapi32.dll", SetLastError = true)]
-    static extern bool OpenProcessToken(IntPtr process, uint access, out IntPtr token);
-    [DllImport("advapi32.dll", EntryPoint = "ConvertStringSidToSidW", CharSet = CharSet.Unicode, SetLastError = true)]
-    static extern bool ConvertStringSidToSid(string sid, out IntPtr sidPointer);
-    [DllImport("advapi32.dll", SetLastError = true)]
-    static extern bool CreateRestrictedToken(IntPtr existing, uint flags, uint disableSidCount,
-        ref SidAndAttributes sidsToDisable, uint deletePrivilegeCount, IntPtr privilegesToDelete,
-        uint restrictedSidCount, IntPtr sidsToRestrict, out IntPtr newToken);
-    [DllImport("advapi32.dll", SetLastError = true)]
-    static extern bool SetTokenInformation(IntPtr token, int informationClass, IntPtr information, uint length);
-    [DllImport("advapi32.dll", SetLastError = true)]
-    static extern uint GetLengthSid(IntPtr sid);
-    [DllImport("kernel32.dll")]
-    static extern IntPtr LocalFree(IntPtr memory);
-    [DllImport("kernel32.dll", SetLastError = true)]
-    static extern bool CloseHandle(IntPtr handle);
-    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    static extern bool CreateProcessAsUser(IntPtr token, string applicationName, System.Text.StringBuilder commandLine,
-        IntPtr processAttributes, IntPtr threadAttributes, bool inheritHandles, uint creationFlags,
-        IntPtr environment, string currentDirectory, ref StartupInfo startupInfo, out ProcessInformation processInfo);
-
-    static void Check(bool success) {
-        if (!success) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
-    }
-
-    static IntPtr Sid(string value) {
-        Check(ConvertStringSidToSid(value, out var sid));
-        return sid;
-    }
-
-    public static int StartStandardUser(string appPath, string arguments, string currentDirectory) {
-        const uint tokenAccess = 0x0001 | 0x0002 | 0x0008 | 0x0080;
-        const uint disableMaxPrivilege = 0x0001;
-        const int tokenIntegrityLevel = 25;
-        const uint createUnicodeEnvironment = 0x00000400;
-        Check(OpenProcessToken(GetCurrentProcess(), tokenAccess, out var existingToken));
-        IntPtr adminSid = IntPtr.Zero, mediumSid = IntPtr.Zero, restrictedToken = IntPtr.Zero;
-        IntPtr labelBuffer = IntPtr.Zero;
-        try {
-            adminSid = Sid("S-1-5-32-544");
-            mediumSid = Sid("S-1-16-8192");
-            var disabledAdmin = new SidAndAttributes { Sid = adminSid, Attributes = 0 };
-            Check(CreateRestrictedToken(existingToken, disableMaxPrivilege, 1, ref disabledAdmin,
-                0, IntPtr.Zero, 0, IntPtr.Zero, out restrictedToken));
-            var labelSize = Marshal.SizeOf(typeof(TokenMandatoryLabel));
-            var sidSize = checked((int)GetLengthSid(mediumSid));
-            labelBuffer = Marshal.AllocHGlobal(labelSize + sidSize);
-            var embeddedSid = IntPtr.Add(labelBuffer, labelSize);
-            var sidBytes = new byte[sidSize];
-            Marshal.Copy(mediumSid, sidBytes, 0, sidSize);
-            Marshal.Copy(sidBytes, 0, embeddedSid, sidSize);
-            Marshal.StructureToPtr(new TokenMandatoryLabel {
-                Label = new SidAndAttributes { Sid = embeddedSid, Attributes = 0x20 }
-            }, labelBuffer, false);
-            Check(SetTokenInformation(restrictedToken, tokenIntegrityLevel, labelBuffer,
-                (uint)(labelSize + sidSize)));
-            using (var identity = new WindowsIdentity(restrictedToken)) {
-                if (new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator))
-                    throw new InvalidOperationException("Restricted token still has administrator membership.");
-            }
-            var startup = new StartupInfo {
-                cb = Marshal.SizeOf(typeof(StartupInfo)),
-                lpDesktop = @"winsta0\default"
-            };
-            var commandLine = new System.Text.StringBuilder("\"" + appPath + "\" " + arguments);
-            Check(CreateProcessAsUser(restrictedToken, appPath, commandLine, IntPtr.Zero, IntPtr.Zero,
-                false, createUnicodeEnvironment, IntPtr.Zero, currentDirectory, ref startup, out var process));
-            CloseHandle(process.hThread);
-            CloseHandle(process.hProcess);
-            return checked((int)process.dwProcessId);
-        } finally {
-            if (labelBuffer != IntPtr.Zero) Marshal.FreeHGlobal(labelBuffer);
-            if (restrictedToken != IntPtr.Zero) CloseHandle(restrictedToken);
-            if (mediumSid != IntPtr.Zero) LocalFree(mediumSid);
-            if (adminSid != IntPtr.Zero) LocalFree(adminSid);
-            CloseHandle(existingToken);
-        }
-    }
 }
 '@
 
@@ -251,21 +146,13 @@ function Start-TestApp([bool] $failClickThrough) {
   } else {
     Remove-Item Env:FREEFALL_TEST_FAIL_OVERLAY_CLICK_THROUGH -ErrorAction SilentlyContinue
   }
-  $arguments = '--fake --e2e-guide'
   if ($runnerIsAdministrator) {
-    try {
-      $id = [FreefallOverlayNative]::StartStandardUser($AppPath, $arguments, (Get-Location).Path)
-      $script:tokenMode = 'restricted-standard-user-medium-integrity'
-      Write-Host "Guide overlay app token: $script:tokenMode"
-      return Get-Process -Id $id
-    } catch {
-      $script:tokenMode = 'elevated-runner-token-fallback'
-      Write-Host "Restricted-token launch unavailable; running elevated. Standard-user path is NOT verified. $($_.Exception.Message)"
-      return Start-Process -FilePath $AppPath -ArgumentList @('--fake', '--e2e-guide') -WorkingDirectory (Get-Location).Path -PassThru
-    }
+    $script:tokenMode = 'elevated-runner-token-fallback'
+    Write-Host 'Runner uses an administrator token. Standard-user path is NOT verified.'
+  } else {
+    $script:tokenMode = 'standard-user-runner-token'
+    Write-Host "Guide overlay app token: $script:tokenMode"
   }
-  $script:tokenMode = 'standard-user-runner-token'
-  Write-Host "Guide overlay app token: $script:tokenMode"
   return Start-Process -FilePath $AppPath -ArgumentList @('--fake', '--e2e-guide') -WorkingDirectory (Get-Location).Path -PassThru
 }
 

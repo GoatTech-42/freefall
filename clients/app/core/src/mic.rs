@@ -31,7 +31,9 @@ pub fn input_devices() -> Vec<String> {
     {
         use cpal::traits::{DeviceTrait, HostTrait};
         if let Ok(devices) = cpal::default_host().input_devices() {
-            return devices.filter_map(|d| d.description().ok().map(|x| x.name().to_string())).collect();
+            return devices
+                .filter_map(|d| d.description().ok().map(|x| x.name().to_string()))
+                .collect();
         }
     }
     Vec::new()
@@ -313,7 +315,9 @@ mod cpal_mic {
                         .then(|| host.input_devices().ok())
                         .flatten()
                         .and_then(|mut all| all.find(|d| d.description().is_ok_and(|x| x.name() == wanted)));
-                    let dev = named.or_else(|| host.default_input_device()).ok_or("no microphone found")?;
+                    let dev = named
+                        .or_else(|| host.default_input_device())
+                        .ok_or("no microphone found")?;
                     let cfg = dev.default_input_config().map_err(|e| e.to_string())?;
                     let mut rs = Resampler::new(cfg.sample_rate(), cfg.channels());
                     let mut sink = sink;

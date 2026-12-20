@@ -429,6 +429,7 @@ mod tests {
         assert_eq!(m.closed(), 1, "stop is safe to repeat");
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_command_mic_reads_pcm_from_the_program_and_stops_it() {
         // `head -c` stands in for the recorder: 4001 bytes of 0x01, an odd count.

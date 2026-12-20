@@ -159,40 +159,62 @@ fn dismiss_overlay(w: &tauri::WebviewWindow) -> bool {
 /// captured monitor) and the confirm pill while a confirmation is open.
 fn apply_overlay_windows(app: &AppHandle, m: &OverlayModel) -> bool {
     let failed = match app.get_webview_window(OVERLAY) {
-        Some(w) if m.state == CompanionState::Idle && m.drawings.is_empty() => {
-            dismiss_overlay(&w)
-        }
+        Some(w) if m.state == CompanionState::Idle && m.drawings.is_empty() => dismiss_overlay(&w),
         Some(w) => {
             let mut failed = false;
+            let mut failure_reason = None;
             if let Some([x, y, width, height]) = m.display {
-                failed = w.set_position(tauri::PhysicalPosition::new(x as i32, y as i32)).is_err()
-                    || w.set_size(tauri::PhysicalSize::new(width as u32, height as u32)).is_err();
+                if w.set_position(tauri::PhysicalPosition::new(x as i32, y as i32))
+                    .is_err()
+                {
+                    failed = true;
+                    failure_reason = Some("set-position");
+                } else if w
+                    .set_size(tauri::PhysicalSize::new(width as u32, height as u32))
+                    .is_err()
+                {
+                    failed = true;
+                    failure_reason = Some("set-size");
+                }
             } else if let Ok(Some(mon)) = w.primary_monitor() {
-                failed = w.set_position(*mon.position()).is_err()
-                    || w.set_size(*mon.size()).is_err();
+                if w.set_position(*mon.position()).is_err() {
+                    failed = true;
+                    failure_reason = Some("set-primary-monitor-position");
+                } else if w.set_size(*mon.size()).is_err() {
+                    failed = true;
+                    failure_reason = Some("set-primary-monitor-size");
+                }
             }
 
             #[cfg(windows)]
             {
                 #[cfg(debug_assertions)]
-                let force_failure = std::env::var_os("FREEFALL_TEST_FAIL_OVERLAY_CLICK_THROUGH")
-                    .is_some();
+                let force_failure = std::env::var_os("FREEFALL_TEST_FAIL_OVERLAY_CLICK_THROUGH").is_some();
                 #[cfg(not(debug_assertions))]
                 let force_failure = false;
                 if !failed && (force_failure || w.set_ignore_cursor_events(true).is_err()) {
                     failed = true;
+                    failure_reason = Some(if force_failure {
+                        "forced-test-failure"
+                    } else {
+                        "set-ignore-cursor-events"
+                    });
                 }
                 if !failed && !windows_overlay::transparent_style_ready(&w) {
                     failed = true;
+                    failure_reason = Some("transparent-style-not-ready");
                 }
                 if !failed && w.show().is_err() {
                     failed = true;
+                    failure_reason = Some("show-window");
                 }
                 if !failed && !windows_overlay::visible(&w) {
                     failed = true;
+                    failure_reason = Some("window-not-visible");
                 }
                 if !failed && !windows_overlay::hit_test_passes(app, &w) {
                     failed = true;
+                    failure_reason = Some("hit-test-failed");
                 }
             }
             #[cfg(not(windows))]
@@ -200,17 +222,28 @@ fn apply_overlay_windows(app: &AppHandle, m: &OverlayModel) -> bool {
                 // On Linux the input region can only be set on a visible window.
                 if !failed && w.show().is_err() {
                     failed = true;
+                    failure_reason = Some("show-window");
                 }
                 if !failed && w.set_ignore_cursor_events(true).is_err() {
                     failed = true;
+                    failure_reason = Some("set-ignore-cursor-events");
                 }
             }
             if failed {
+                if let Some(reason) = failure_reason {
+                    eprintln!("Freefall overlay setup failed at {reason}; hiding the overlay.");
+                }
                 dismiss_overlay(&w);
             }
             failed
         }
-        None => m.state != CompanionState::Idle || !m.drawings.is_empty(),
+        None => {
+            let needed = m.state != CompanionState::Idle || !m.drawings.is_empty();
+            if needed {
+                eprintln!("Freefall overlay setup failed: overlay window is missing.");
+            }
+            needed
+        }
     };
     if let Some(w) = app.get_webview_window(PILL) {
         if m.confirm.is_some() {
@@ -271,12 +304,10 @@ mod windows_overlay {
     fn inside(window: Option<&WebviewWindow>, x: i32, y: i32) -> bool {
         window.is_some_and(|w| {
             w.is_visible().unwrap_or(false)
-                && w.outer_position().ok().zip(w.outer_size().ok()).is_some_and(|(p, s)| {
-                    x >= p.x
-                        && x < p.x + s.width as i32
-                        && y >= p.y
-                        && y < p.y + s.height as i32
-                })
+                && w.outer_position()
+                    .ok()
+                    .zip(w.outer_size().ok())
+                    .is_some_and(|(p, s)| x >= p.x && x < p.x + s.width as i32 && y >= p.y && y < p.y + s.height as i32)
         })
     }
 
@@ -339,9 +370,7 @@ mod windows_overlay {
         let popover = app.get_webview_window(POPOVER);
         let pill = app.get_webview_window(PILL);
         let mut tested = false;
-        for (x_quarters, y_quarters) in [
-            (1, 1), (1, 2), (1, 3), (2, 1), (2, 2), (2, 3), (3, 1), (3, 2), (3, 3),
-        ] {
+        for (x_quarters, y_quarters) in [(1, 1), (1, 2), (1, 3), (2, 1), (2, 2), (2, 3), (3, 1), (3, 2), (3, 3)] {
             let x = position.x + size.width as i32 * x_quarters / 4;
             let y = position.y + size.height as i32 * y_quarters / 4;
             if inside(popover.as_ref(), x, y) || inside(pill.as_ref(), x, y) {
@@ -794,8 +823,7 @@ fn main() {
                 let _ = notify.emit_to(POPOVER, "brain-status", status);
                 if bg.e2e_guide {
                     let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
-                    while !bg.e2e_ui_ready.load(std::sync::atomic::Ordering::Acquire)
-                        && std::time::Instant::now() < end
+                    while !bg.e2e_ui_ready.load(std::sync::atomic::Ordering::Acquire) && std::time::Instant::now() < end
                     {
                         std::thread::sleep(std::time::Duration::from_millis(20));
                     }

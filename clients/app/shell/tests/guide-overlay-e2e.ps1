@@ -92,36 +92,53 @@ public static class FreefallOverlayNative {
 }
 '@
 
-function Wait-Window([string] $title, [bool] $visible, [int] $seconds) {
+function Test-GuideError([int] $processId) {
+  $root = [System.Windows.Automation.AutomationElement]::RootElement
+  $condition = [System.Windows.Automation.PropertyCondition]::new(
+    [System.Windows.Automation.AutomationElement]::ProcessIdProperty, $processId)
+  $windows = $root.FindAll([System.Windows.Automation.TreeScope]::Children, $condition)
+  foreach ($window in $windows) {
+    try {
+      $children = $window.FindAll([System.Windows.Automation.TreeScope]::Descendants,
+        [System.Windows.Automation.Condition]::TrueCondition)
+      foreach ($child in $children) {
+        try {
+          if ($child.Current.Name -like '*on-screen guide could not start*') { return $true }
+        } catch {}
+      }
+    } catch {}
+  }
+  return $false
+}
+
+function Wait-Window([string] $title, [bool] $visible, [int] $seconds, [int] $processId = 0) {
   $end = (Get-Date).AddSeconds($seconds)
   do {
     $window = [FreefallOverlayNative]::Find($title)
     if ($window -ne [IntPtr]::Zero -and [FreefallOverlayNative]::Visible($window) -eq $visible) {
       return $window
     }
+    if ($processId -gt 0) {
+      if (-not (Get-Process -Id $processId -ErrorAction SilentlyContinue)) {
+        throw "The app process exited before window '$title' became visible."
+      }
+      if (Test-GuideError $processId) {
+        throw "The app displayed the Guide overlay startup alert before '$title' became visible."
+      }
+    }
     Start-Sleep -Milliseconds 100
   } while ((Get-Date) -lt $end)
+  if ($processId -gt 0) {
+    $appState = if (Get-Process -Id $processId -ErrorAction SilentlyContinue) { 'running' } else { 'exited' }
+    throw "Timed out waiting for window '$title' visibility to be $visible; app process was $appState."
+  }
   throw "Timed out waiting for window '$title' visibility to be $visible."
 }
 
 function Wait-GuideError([int] $processId, [int] $seconds) {
-  $root = [System.Windows.Automation.AutomationElement]::RootElement
-  $condition = [System.Windows.Automation.PropertyCondition]::new(
-    [System.Windows.Automation.AutomationElement]::ProcessIdProperty, $processId)
   $end = (Get-Date).AddSeconds($seconds)
   do {
-    $windows = $root.FindAll([System.Windows.Automation.TreeScope]::Children, $condition)
-    foreach ($window in $windows) {
-      try {
-        $children = $window.FindAll([System.Windows.Automation.TreeScope]::Descendants,
-          [System.Windows.Automation.Condition]::TrueCondition)
-        foreach ($child in $children) {
-          try {
-            if ($child.Current.Name -like '*on-screen guide could not start*') { return $true }
-          } catch {}
-        }
-      } catch {}
-    }
+    if (Test-GuideError $processId) { return $true }
     Start-Sleep -Milliseconds 150
   } while ((Get-Date) -lt $end)
   return $false
@@ -185,7 +202,7 @@ try {
   if ($probe -eq [IntPtr]::Zero) { throw 'Could not create the click-through test window.' }
 
   $successApp = Start-TestApp $false
-  $overlay = Wait-Window 'Freefall overlay' $true 30
+  $overlay = Wait-Window 'Freefall overlay' $true 30 $successApp.Id
   $popover = Wait-Window 'Freefall' $true 30
   if (-not [FreefallOverlayNative]::ProbeReceivesHit($overlay, $popover, [FreefallOverlayNative]::Find('Freefall confirm'), $probe)) {
     throw 'Guide overlay appeared but did not pass pointer hits to the window below it.'
@@ -207,6 +224,11 @@ try {
   Save-Screenshot 'freefall-guide-overlay-failure.png'
   Write-Host "Guide overlay run token mode: $script:tokenMode"
   Write-Host 'Guide overlay passed the Windows hit test; the failure path stayed hidden and displayed its alert.'
+} catch {
+  try { Save-Screenshot 'freefall-guide-overlay-failure.png' } catch {
+    Write-Host "Could not save a failure screenshot: $($_.Exception.Message)"
+  }
+  throw
 } finally {
   Stop-TestApp $failureApp
   Stop-TestApp $successApp

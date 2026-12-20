@@ -16,6 +16,7 @@ Add-Type -AssemblyName UIAutomationClient
 Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
+using System.Text;
 
 [StructLayout(LayoutKind.Sequential)]
 public struct FreefallPoint { public int X; public int Y; }
@@ -24,6 +25,8 @@ public struct FreefallPoint { public int X; public int Y; }
 public struct FreefallRect { public int Left; public int Top; public int Right; public int Bottom; }
 
 public static class FreefallOverlayNative {
+    public static string ProbeHitDiagnostics { get; private set; } = string.Empty;
+
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     static extern IntPtr FindWindow(string className, string windowName);
     [DllImport("user32.dll")]
@@ -69,19 +72,38 @@ public static class FreefallOverlayNative {
         var overlayRect = Rect(overlay);
         var popoverRect = Rect(popover);
         var pillRect = Rect(pill);
+        var probeRect = Rect(probe);
         var size = ScreenSize();
+        GetWindowThreadProcessId(overlay, out var overlayProcess);
+        GetWindowThreadProcessId(popover, out var popoverProcess);
+        GetWindowThreadProcessId(pill, out var pillProcess);
+        GetWindowThreadProcessId(probe, out var probeProcess);
+        var eligiblePoints = 0;
+        var noHwndPoints = 0;
+        var probeHits = 0;
+        var hitDetails = new StringBuilder();
         for (int xTenths = 1; xTenths <= 9; xTenths++) {
             for (int yTenths = 1; yTenths <= 9; yTenths++) {
                 var p = new FreefallPoint { X = size[0] * xTenths / 10, Y = size[1] * yTenths / 10 };
                 if (!Inside(overlayRect, p) || Inside(popoverRect, p) || Inside(pillRect, p)) continue;
+                eligiblePoints++;
                 var hit = WindowFromPoint(p);
+                if (hit == IntPtr.Zero) {
+                    noHwndPoints++;
+                    hitDetails.AppendLine($"point=({p.X},{p.Y}) HWND=none owner=none");
+                    continue;
+                }
                 GetWindowThreadProcessId(hit, out var hitProcess);
-                GetWindowThreadProcessId(probe, out var probeProcess);
-                if (hitProcess == probeProcess) return true;
+                var isProbe = hitProcess == probeProcess;
+                if (isProbe) probeHits++;
+                var owner = isProbe ? "probe" : hitProcess == overlayProcess || hitProcess == popoverProcess || hitProcess == pillProcess ? "app" : "other";
+                hitDetails.AppendLine($"point=({p.X},{p.Y}) HWND=0x{hit.ToInt64():X} PID={hitProcess} owner={owner}");
             }
         }
-        return false;
+        ProbeHitDiagnostics = $"screen={size[0]}x{size[1]} overlayRect={FormatRect(overlayRect)} popoverRect={FormatRect(popoverRect)} pillRect={FormatRect(pillRect)} probeRect={FormatRect(probeRect)} overlayPid={overlayProcess} popoverPid={popoverProcess} pillPid={pillProcess} probePid={probeProcess} eligible={eligiblePoints} noHwnd={noHwndPoints} probeHits={probeHits}\n{hitDetails}";
+        return probeHits > 0;
     }
+    static string FormatRect(int[] r) => r.Length == 4 ? $"[{r[0]},{r[1]},{r[2]},{r[3]}]" : "<unavailable>";
     static bool Inside(int[] r, FreefallPoint p) => r.Length == 4 && p.X >= r[0] && p.X < r[2] && p.Y >= r[1] && p.Y < r[3];
     public static void CloseProbe(IntPtr hWnd) { if (hWnd != IntPtr.Zero) DestroyWindow(hWnd); }
 
@@ -200,7 +222,9 @@ try {
   $successApp = Start-TestApp $false
   $overlay = Wait-Window 'Freefall overlay' $true 30 $successApp.Id
   $popover = Wait-Window 'Freefall' $true 30
-  if (-not [FreefallOverlayNative]::ProbeReceivesHit($overlay, $popover, [FreefallOverlayNative]::Find('Freefall confirm'), $probe)) {
+  $probeReceivesHits = [FreefallOverlayNative]::ProbeReceivesHit($overlay, $popover, [FreefallOverlayNative]::Find('Freefall confirm'), $probe)
+  Write-Host ([FreefallOverlayNative]::ProbeHitDiagnostics)
+  if (-not $probeReceivesHits) {
     throw 'Guide overlay appeared but did not pass pointer hits to the window below it.'
   }
   Start-Sleep -Milliseconds 400

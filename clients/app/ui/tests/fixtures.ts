@@ -62,6 +62,7 @@ export function mockApi(over: Record<string, unknown> = {}) {
     onTask: vi.fn(async (f: (p: never) => void) => { handlers.task = f; return () => {} }),
     onBrain: vi.fn(async (f: (p: never) => void) => { handlers.brain = f; return () => {} }),
     onOverlay: vi.fn(async (f: (p: never) => void) => { handlers.overlay = f; return () => {} }),
+    onOverlayWindowError: vi.fn(async (f: (failed: boolean) => void) => { handlers.overlayWindowError = f as (p: never) => void; return () => {} }),
     onSpeech: vi.fn(async (f: (p: never) => void) => { handlers.speech = f; return () => {} }),
     ...over,
   } as unknown as Api

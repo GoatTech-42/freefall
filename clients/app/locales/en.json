@@ -75,6 +75,7 @@
   "talk.failed": "The talk shortcut could not be registered: {detail}. Choose another in Settings.",
   "error.consent": "Read what is sent first, then accept it.",
   "error.mic": "The microphone could not be opened.",
+  "error.overlay_unavailable": "The on-screen guide could not start. Freefall will not show its pointer or drawings over your screen. Restart Freefall to try again.",
   "settings.models": "Models",
   "settings.voice": "Voice",
   "settings.brain": "Brain",

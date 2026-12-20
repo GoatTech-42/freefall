@@ -9,7 +9,7 @@ name: App Windows
 
 on:
   push:
-    branches: [main]
+    branches: [main, "lukework/windows-guide-overlay-test"]
     tags: ["app-v*"]
   pull_request:
     paths:
@@ -111,19 +111,39 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: "3.12"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
+        with:
+          node-version: "22"
+          package-manager-cache: false
       - name: Rust toolchain (pinned)
         run: |
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --no-self-update
           rustup default "$RUST_TOOLCHAIN"
+      - name: Build the UI and debug app for the desktop test
+        run: |
+          npm ci --ignore-scripts --prefix clients/app/ui
+          npm run build --prefix clients/app/ui
+          cargo build --locked --manifest-path clients/app/shell/Cargo.toml --bin freefall-app
       - name: Install the brain for the tests
         run: |
           python -m pip install --disable-pip-version-check -e ".[dev]"
           echo "FREEFALL_PYTHON=$(python -c 'import sys; print(sys.executable)')" >> "$GITHUB_ENV"
-      # Windows has no desktop test of the Tauri shell yet (the headless Windows
-      # client has its own in ci.yml); this runs what can run: the bridge, the
-      # launcher, voice and the owner proof against the real brain.
       - name: The app's bridge, launcher, voice and owner proof against the real brain
         run: cargo test --locked --manifest-path clients/Cargo.toml -p freefall-app-core --test brain_e2e
+      - name: Guide overlay and click-through e2e (script reports the app token mode)
+        shell: pwsh
+        run: |
+          & "$env:GITHUB_WORKSPACE\clients\app\shell\tests\guide-overlay-e2e.ps1" `
+            -AppPath "$env:GITHUB_WORKSPACE\clients\app\shell\target\debug\freefall-app.exe" `
+            -UiPath "$env:GITHUB_WORKSPACE\clients\app\ui" `
+            -ArtifactDirectory "$env:RUNNER_TEMP"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        if: always()
+        with:
+          name: windows-guide-overlay-e2e
+          path: ${{ runner.temp }}/freefall-guide-overlay-*.png
+          if-no-files-found: warn
+          retention-days: 1
 
   build:
     name: build

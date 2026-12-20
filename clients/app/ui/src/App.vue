@@ -29,6 +29,7 @@ const scope = ref<'screen' | 'app'>('screen')
 const appName = ref('')
 const view = ref<SettingsView | null>(null)
 const onboarding = ref(false)
+const overlayWindowFailed = ref(false)
 const unlisten: Array<() => void> = []
 const text = ref('')
 const listening = ref(false)
@@ -276,7 +277,8 @@ watch([mode, scope, appName], () => {
 onMounted(async () => {
   watchSize()
   window.addEventListener('focus', focusInput)
-  unlisten.push(await props.api.onTask(upsert), await props.api.onBrain((s) => (brain.value = s)), await props.api.onSummon(focusInput))
+  unlisten.push(await props.api.onTask(upsert), await props.api.onBrain((s) => (brain.value = s)), await props.api.onSummon(focusInput),
+    await props.api.onOverlayWindowError((failed) => (overlayWindowFailed.value = failed)))
   // The webview's language is the OS display language (also on Windows).
   const boot = await props.api.boot(navigator.language)
   setLang(boot.lang ?? langFromLocale(navigator.language))
@@ -343,6 +345,9 @@ onBeforeUnmount(() => {
           <svg v-else viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3" /><path d="M5 11a7 7 0 0 0 14 0M12 18v3" /></svg>
         </button>
       </form>
+      <p v-if="overlayWindowFailed" class="error" role="alert" data-testid="overlay-window-error">
+        {{ t('error.overlay_unavailable') }}
+      </p>
       <p v-if="listening && silent" class="error" role="status" data-testid="silent">{{ t('voice.silent') }}</p>
 
       <OnboardingView

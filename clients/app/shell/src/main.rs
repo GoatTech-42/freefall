@@ -66,6 +66,8 @@ pub(crate) struct App {
     pub(crate) hotkey: Mutex<HotkeySupport>,
     pub(crate) cancel_install: Mutex<Option<Arc<AtomicBool>>>,
     pub(crate) flow: Mutex<Option<Flow>>,
+    e2e_guide: bool,
+    e2e_ui_ready: AtomicBool,
 }
 
 struct Sink {
@@ -106,7 +108,8 @@ impl EventSink for Sink {
         for label in [OVERLAY, PILL, POPOVER] {
             let _ = self.app.emit_to(label, "overlay-model", m);
         }
-        apply_overlay_windows(&self.app, m);
+        let failed = apply_overlay_windows(&self.app, m);
+        let _ = self.app.emit_to(POPOVER, "overlay-window-error", failed);
         // A finished task's overlay hides after a while unless something new came.
         if matches!(
             m.state,
@@ -132,27 +135,83 @@ fn hide(app: &AppHandle, label: &str) {
     }
 }
 
+fn dismiss_overlay(w: &tauri::WebviewWindow) -> bool {
+    let hide_error = w.hide().is_err();
+    #[cfg(windows)]
+    {
+        let still_visible = !windows_overlay::hidden(w);
+        if still_visible {
+            let _ = w.destroy();
+            let _ = windows_overlay::hidden(w);
+        }
+        hide_error || still_visible
+    }
+    #[cfg(not(windows))]
+    {
+        if hide_error {
+            let _ = w.destroy();
+        }
+        hide_error
+    }
+}
+
 /// Show the overlay while there is something to show (click-through, over the
 /// captured monitor) and the confirm pill while a confirmation is open.
-fn apply_overlay_windows(app: &AppHandle, m: &OverlayModel) {
-    if let Some(w) = app.get_webview_window(OVERLAY) {
-        if m.state == CompanionState::Idle && m.drawings.is_empty() {
-            let _ = w.hide();
-        } else {
-            if let Some([x, y, width, height]) = m.display {
-                let _ = w.set_position(tauri::PhysicalPosition::new(x as i32, y as i32));
-                let _ = w.set_size(tauri::PhysicalSize::new(width as u32, height as u32));
-            } else if let Ok(Some(mon)) = w.primary_monitor() {
-                let _ = w.set_position(*mon.position());
-                let _ = w.set_size(*mon.size());
-            }
-            // Show first: on Linux the input region can only be set on a window
-            // that exists on screen (tao panics on a hidden one). The overlay
-            // never takes a click or focus; it only draws.
-            let _ = w.show();
-            let _ = w.set_ignore_cursor_events(true);
+fn apply_overlay_windows(app: &AppHandle, m: &OverlayModel) -> bool {
+    let failed = match app.get_webview_window(OVERLAY) {
+        Some(w) if m.state == CompanionState::Idle && m.drawings.is_empty() => {
+            dismiss_overlay(&w)
         }
-    }
+        Some(w) => {
+            let mut failed = false;
+            if let Some([x, y, width, height]) = m.display {
+                failed = w.set_position(tauri::PhysicalPosition::new(x as i32, y as i32)).is_err()
+                    || w.set_size(tauri::PhysicalSize::new(width as u32, height as u32)).is_err();
+            } else if let Ok(Some(mon)) = w.primary_monitor() {
+                failed = w.set_position(*mon.position()).is_err()
+                    || w.set_size(*mon.size()).is_err();
+            }
+
+            #[cfg(windows)]
+            {
+                #[cfg(debug_assertions)]
+                let force_failure = std::env::var_os("FREEFALL_TEST_FAIL_OVERLAY_CLICK_THROUGH")
+                    .is_some();
+                #[cfg(not(debug_assertions))]
+                let force_failure = false;
+                if !failed && (force_failure || w.set_ignore_cursor_events(true).is_err()) {
+                    failed = true;
+                }
+                if !failed && !windows_overlay::transparent_style_ready(&w) {
+                    failed = true;
+                }
+                if !failed && w.show().is_err() {
+                    failed = true;
+                }
+                if !failed && !windows_overlay::visible(&w) {
+                    failed = true;
+                }
+                if !failed && !windows_overlay::hit_test_passes(app, &w) {
+                    failed = true;
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                // On Linux the input region can only be set on a visible window.
+                if !failed && w.show().is_err() {
+                    failed = true;
+                }
+                if !failed && w.set_ignore_cursor_events(true).is_err() {
+                    failed = true;
+                }
+            }
+            if failed {
+                dismiss_overlay(&w);
+            }
+            failed
+        }
+        None => m.state != CompanionState::Idle || !m.drawings.is_empty(),
+    };
     if let Some(w) = app.get_webview_window(PILL) {
         if m.confirm.is_some() {
             // A fixed logical size, bottom centre of the primary monitor.
@@ -171,6 +230,131 @@ fn apply_overlay_windows(app: &AppHandle, m: &OverlayModel) {
             let _ = w.hide();
         }
     }
+    failed
+}
+
+#[cfg(windows)]
+mod windows_overlay {
+    use std::time::{Duration, Instant};
+
+    use tauri::{AppHandle, Manager, WebviewWindow};
+
+    use super::{PILL, POPOVER};
+
+    #[repr(C)]
+    struct Point {
+        x: i32,
+        y: i32,
+    }
+
+    const GWL_EXSTYLE: i32 = -20;
+    const GA_ROOT: u32 = 2;
+    const WS_EX_TRANSPARENT: u32 = 0x20;
+    const WS_EX_LAYERED: u32 = 0x80000;
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        #[link_name = "GetWindowLongPtrW"]
+        fn get_window_long_ptr_w(hwnd: isize, index: i32) -> isize;
+        #[link_name = "WindowFromPoint"]
+        fn window_from_point(point: Point) -> isize;
+        #[link_name = "GetAncestor"]
+        fn get_ancestor(hwnd: isize, flags: u32) -> isize;
+        #[link_name = "IsWindowVisible"]
+        fn is_window_visible(hwnd: isize) -> i32;
+    }
+
+    fn hwnd(window: &WebviewWindow) -> Option<isize> {
+        window.hwnd().ok().map(|h| h.0 as isize).filter(|h| *h != 0)
+    }
+
+    fn inside(window: Option<&WebviewWindow>, x: i32, y: i32) -> bool {
+        window.is_some_and(|w| {
+            w.is_visible().unwrap_or(false)
+                && w.outer_position().ok().zip(w.outer_size().ok()).is_some_and(|(p, s)| {
+                    x >= p.x
+                        && x < p.x + s.width as i32
+                        && y >= p.y
+                        && y < p.y + s.height as i32
+                })
+        })
+    }
+
+    pub fn transparent_style_ready(window: &WebviewWindow) -> bool {
+        let Some(hwnd) = hwnd(window) else {
+            return false;
+        };
+        let deadline = Instant::now() + Duration::from_millis(500);
+        loop {
+            let style = unsafe { get_window_long_ptr_w(hwnd, GWL_EXSTYLE) } as u32;
+            if style & (WS_EX_TRANSPARENT | WS_EX_LAYERED) == (WS_EX_TRANSPARENT | WS_EX_LAYERED) {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    pub fn visible(window: &WebviewWindow) -> bool {
+        let Some(hwnd) = hwnd(window) else {
+            return false;
+        };
+        let deadline = Instant::now() + Duration::from_millis(500);
+        loop {
+            if unsafe { is_window_visible(hwnd) } != 0 {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    pub fn hidden(window: &WebviewWindow) -> bool {
+        let Some(hwnd) = hwnd(window) else {
+            return true;
+        };
+        let deadline = Instant::now() + Duration::from_millis(500);
+        loop {
+            if unsafe { is_window_visible(hwnd) } == 0 {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    pub fn hit_test_passes(app: &AppHandle, window: &WebviewWindow) -> bool {
+        let Some(hwnd) = hwnd(window) else {
+            return false;
+        };
+        let (Ok(position), Ok(size)) = (window.outer_position(), window.outer_size()) else {
+            return false;
+        };
+        let popover = app.get_webview_window(POPOVER);
+        let pill = app.get_webview_window(PILL);
+        let mut tested = false;
+        for (x_quarters, y_quarters) in [
+            (1, 1), (1, 2), (1, 3), (2, 1), (2, 2), (2, 3), (3, 1), (3, 2), (3, 3),
+        ] {
+            let x = position.x + size.width as i32 * x_quarters / 4;
+            let y = position.y + size.height as i32 * y_quarters / 4;
+            if inside(popover.as_ref(), x, y) || inside(pill.as_ref(), x, y) {
+                continue;
+            }
+            tested = true;
+            let hit = unsafe { window_from_point(Point { x, y }) };
+            if hit != 0 && unsafe { get_ancestor(hit, GA_ROOT) } == hwnd {
+                return false;
+            }
+        }
+        tested
+    }
 }
 
 #[derive(serde::Serialize)]
@@ -186,6 +370,7 @@ struct Boot {
 
 #[tauri::command]
 fn boot(app: State<'_, Arc<App>>, locale: Option<String>) -> Boot {
+    app.e2e_ui_ready.store(true, std::sync::atomic::Ordering::Release);
     // The webview's navigator.language wins over the environment: Windows sets
     // no LANG, and the webview knows the OS display language.
     let lang = locale
@@ -420,7 +605,9 @@ fn quit(app: &AppHandle) {
 }
 
 fn main() {
-    let fake = std::env::args().any(|a| a == "--fake");
+    let args: Vec<String> = std::env::args().collect();
+    let fake = args.iter().any(|a| a == "--fake");
+    let e2e_guide = fake && cfg!(debug_assertions) && args.iter().any(|a| a == "--e2e-guide");
     let lang = Lang::from_env(&|k| std::env::var(k).ok());
 
     let app = tauri::Builder::default()
@@ -517,6 +704,8 @@ fn main() {
                 hotkey: Mutex::new(HotkeySupport::Global),
                 cancel_install: Mutex::new(None),
                 flow: Mutex::new(None),
+                e2e_guide,
+                e2e_ui_ready: AtomicBool::new(false),
             });
             state.ptt.set_device(&state.settings.get().mic_device);
             tauri_app.manage(state.clone());
@@ -603,6 +792,17 @@ fn main() {
             std::thread::spawn(move || {
                 let status = ensure_brain(&bg, true);
                 let _ = notify.emit_to(POPOVER, "brain-status", status);
+                if bg.e2e_guide {
+                    let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                    while !bg.e2e_ui_ready.load(std::sync::atomic::Ordering::Acquire)
+                        && std::time::Instant::now() < end
+                    {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                    if bg.e2e_ui_ready.load(std::sync::atomic::Ordering::Acquire) {
+                        let _ = bg.bridge.ask("show me a dry run", "guide", None);
+                    }
+                }
             });
             if cfg!(debug_assertions) || fake {
                 show_popover(&handle);

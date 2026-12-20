@@ -75,6 +75,7 @@
   "talk.failed": "De spreeksneltoets kon niet worden geregistreerd: {detail}. Kies een andere in Instellingen.",
   "error.consent": "Lees eerst wat er wordt verstuurd en ga dan akkoord.",
   "error.mic": "De microfoon kon niet worden geopend.",
+  "error.overlay_unavailable": "De schermgids kon niet starten. Freefall toont geen aanwijzer of tekeningen over je scherm. Start Freefall opnieuw om het nog eens te proberen.",
   "settings.models": "Modellen",
   "settings.voice": "Stem",
   "settings.brain": "Brain",

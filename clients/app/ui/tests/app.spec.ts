@@ -12,7 +12,7 @@ function fakeApi(over: Partial<Api> = {}) {
   if ('boot' in over === false) (api.boot as ReturnType<typeof vi.fn>).mockImplementation(async () => ({
     lang: boot.lang, fake: true, backend: 'fake', modes: ['dry-run', 'background', 'guide', 'drive'], gated: ['drive'], brain: { state: 'connected' },
   }))
-  return { api, emitTask: (t: TaskInfo) => handlers.task!(t as never), emitBrain: (s: BrainStatus) => handlers.brain!(s as never), boot }
+  return { api, handlers, emitTask: (t: TaskInfo) => handlers.task!(t as never), emitBrain: (s: BrainStatus) => handlers.brain!(s as never), boot }
 }
 
 beforeEach(() => setLang('en'))
@@ -87,6 +87,21 @@ describe('App', () => {
     await flushPromises()
     expect(w.text()).toContain('Stopped')
     expect(w.find('[data-testid="stop-task"]').exists()).toBe(false)
+  })
+
+  it('alerts in the bar when the on-screen guide cannot start, then clears after recovery', async () => {
+    const { api, handlers } = fakeApi()
+    const w = mount(App, { props: { api } })
+    await flushPromises()
+    handlers.overlayWindowError?.(true as never)
+    await flushPromises()
+    const alert = w.get('[data-testid="overlay-window-error"]')
+    expect(alert.attributes('role')).toBe('alert')
+    expect(alert.text().toLowerCase()).toContain('guide')
+    handlers.overlayWindowError?.(false as never)
+    await flushPromises()
+    expect(w.find('[data-testid="overlay-window-error"]').exists()).toBe(false)
+    w.unmount()
   })
 
   it('translates a refusal from Rust by its code', async () => {

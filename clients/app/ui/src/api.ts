@@ -43,6 +43,8 @@ export const api = {
     listen<SpeechProgress>('speech-progress', (e) => f(e.payload)),
   onOverlay: (f: (m: OverlayModel) => void): Promise<UnlistenFn> =>
     listen<OverlayModel>('overlay-model', (e) => f(e.payload)),
+  onOverlayWindowError: (f: (failed: boolean) => void): Promise<UnlistenFn> =>
+    listen<boolean>('overlay-window-error', (e) => f(e.payload)),
   onBrain: (f: (s: BrainStatus) => void): Promise<UnlistenFn> =>
     listen<BrainStatus>('brain-status', (e) => f(e.payload)),
   ollamaModels: () => invoke<OllamaModel[]>('ollama_models'),

@@ -15,6 +15,7 @@ Add-Type -AssemblyName System.Drawing
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -TypeDefinition @'
 using System;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
 
@@ -26,6 +27,11 @@ public struct FreefallRect { public int Left; public int Top; public int Right; 
 
 public static class FreefallOverlayNative {
     public static string ProbeHitDiagnostics { get; private set; } = string.Empty;
+
+    const int GWL_EXSTYLE = -20;
+    const uint GA_ROOT = 2;
+    const uint GW_HWNDNEXT = 2;
+    const long WS_EX_TOPMOST = 0x00000008L;
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     static extern IntPtr FindWindow(string className, string windowName);
@@ -50,6 +56,18 @@ public static class FreefallOverlayNative {
     static extern bool DestroyWindow(IntPtr hWnd);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
     static extern IntPtr GetModuleHandle(string moduleName);
+    [DllImport("user32.dll")]
+    static extern IntPtr GetAncestor(IntPtr hWnd, uint flags);
+    [DllImport("user32.dll")]
+    static extern IntPtr GetTopWindow(IntPtr hWnd);
+    [DllImport("user32.dll")]
+    static extern IntPtr GetWindow(IntPtr hWnd, uint command);
+    [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW")]
+    static extern IntPtr GetWindowLongPtr(IntPtr hWnd, int index);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    static extern int GetWindowText(IntPtr hWnd, StringBuilder text, int count);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    static extern int GetClassName(IntPtr hWnd, StringBuilder className, int count);
 
     public static IntPtr Find(string title) => FindWindow(null, title);
     public static bool Visible(IntPtr hWnd) => hWnd != IntPtr.Zero && IsWindowVisible(hWnd);
@@ -78,6 +96,10 @@ public static class FreefallOverlayNative {
         GetWindowThreadProcessId(popover, out var popoverProcess);
         GetWindowThreadProcessId(pill, out var pillProcess);
         GetWindowThreadProcessId(probe, out var probeProcess);
+        var overlayInfo = DescribeWindow("overlay", overlay);
+        var popoverInfo = DescribeWindow("popover", popover);
+        var pillInfo = DescribeWindow("pill", pill);
+        var probeInfo = DescribeWindow("probe", probe);
         var eligiblePoints = 0;
         var noHwndPoints = 0;
         var probeHits = 0;
@@ -97,11 +119,61 @@ public static class FreefallOverlayNative {
                 var isProbe = hitProcess == probeProcess;
                 if (isProbe) probeHits++;
                 var owner = isProbe ? "probe" : hitProcess == overlayProcess || hitProcess == popoverProcess || hitProcess == pillProcess ? "app" : "other";
-                hitDetails.AppendLine($"point=({p.X},{p.Y}) HWND=0x{hit.ToInt64():X} PID={hitProcess} owner={owner}");
+                var hitInfo = DescribeWindow("hit", hit);
+                hitDetails.AppendLine($"point=({p.X},{p.Y}) owner={owner} {hitInfo}");
             }
         }
-        ProbeHitDiagnostics = $"screen={size[0]}x{size[1]} overlayRect={FormatRect(overlayRect)} popoverRect={FormatRect(popoverRect)} pillRect={FormatRect(pillRect)} probeRect={FormatRect(probeRect)} overlayPid={overlayProcess} popoverPid={popoverProcess} pillPid={pillProcess} probePid={probeProcess} eligible={eligiblePoints} noHwnd={noHwndPoints} probeHits={probeHits}\n{hitDetails}";
+        ProbeHitDiagnostics = $"screen={size[0]}x{size[1]} overlayRect={FormatRect(overlayRect)} popoverRect={FormatRect(popoverRect)} pillRect={FormatRect(pillRect)} probeRect={FormatRect(probeRect)} eligible={eligiblePoints} noHwnd={noHwndPoints} probeHits={probeHits}\n{overlayInfo}\n{popoverInfo}\n{pillInfo}\n{probeInfo}\n{hitDetails}";
         return probeHits > 0;
+    }
+    static string DescribeWindow(string label, IntPtr hWnd) {
+        if (hWnd == IntPtr.Zero) return $"{label}=none";
+        GetWindowThreadProcessId(hWnd, out var processId);
+        var root = GetAncestor(hWnd, GA_ROOT);
+        GetWindowThreadProcessId(root, out var rootProcessId);
+        return $"{label}Hwnd={FormatHandle(hWnd)} {label}Pid={processId} {label}Image=\"{ProcessImage(processId)}\" {label}Class=\"{WindowClass(hWnd)}\" {label}Title=\"{WindowTitle(hWnd)}\" {label}RootHwnd={FormatHandle(root)} {label}RootPid={rootProcessId} {label}RootImage=\"{ProcessImage(rootProcessId)}\" {label}RootClass=\"{WindowClass(root)}\" {label}RootTitle=\"{WindowTitle(root)}\" {label}RootTopmost={IsTopmost(root)} {label}RootZ={ZOrder(root)}";
+    }
+    static string ProcessImage(uint processId) {
+        if (processId == 0) return "<no-process>";
+        try {
+            using (var process = Process.GetProcessById((int)processId)) {
+                try {
+                    var module = process.MainModule;
+                    return SafeText(module == null ? process.ProcessName : module.FileName);
+                } catch {
+                    return SafeText(process.ProcessName);
+                }
+            }
+        } catch (Exception error) {
+            return $"<unavailable:{error.GetType().Name}>";
+        }
+    }
+    static string WindowClass(IntPtr hWnd) {
+        if (hWnd == IntPtr.Zero) return "<none>";
+        var value = new StringBuilder(256);
+        return GetClassName(hWnd, value, value.Capacity) == 0 ? "<unavailable>" : SafeText(value.ToString());
+    }
+    static string WindowTitle(IntPtr hWnd) {
+        if (hWnd == IntPtr.Zero) return "<none>";
+        var value = new StringBuilder(512);
+        return GetWindowText(hWnd, value, value.Capacity) == 0 ? "<empty>" : SafeText(value.ToString());
+    }
+    static string SafeText(string value) {
+        if (string.IsNullOrEmpty(value)) return "<empty>";
+        value = value.Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("\r", " ").Replace("\n", " ");
+        return value.Length <= 160 ? value : value.Substring(0, 160);
+    }
+    static string FormatHandle(IntPtr hWnd) => hWnd == IntPtr.Zero ? "none" : $"0x{hWnd.ToInt64():X}";
+    static bool IsTopmost(IntPtr hWnd) => hWnd != IntPtr.Zero && (GetWindowLongPtr(hWnd, GWL_EXSTYLE).ToInt64() & WS_EX_TOPMOST) != 0;
+    static int ZOrder(IntPtr hWnd) {
+        if (hWnd == IntPtr.Zero) return -1;
+        var root = GetAncestor(hWnd, GA_ROOT);
+        var current = GetTopWindow(IntPtr.Zero);
+        for (int index = 0; current != IntPtr.Zero && index < 1024; index++) {
+            if (current == root) return index;
+            current = GetWindow(current, GW_HWNDNEXT);
+        }
+        return -1;
     }
     static string FormatRect(int[] r) => r.Length == 4 ? $"[{r[0]},{r[1]},{r[2]},{r[3]}]" : "<unavailable>";
     static bool Inside(int[] r, FreefallPoint p) => r.Length == 4 && p.X >= r[0] && p.X < r[2] && p.Y >= r[1] && p.Y < r[3];

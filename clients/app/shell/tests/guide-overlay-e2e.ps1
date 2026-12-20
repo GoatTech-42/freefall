@@ -70,19 +70,15 @@ public static class FreefallOverlayNative {
         var popoverRect = Rect(popover);
         var pillRect = Rect(pill);
         var size = ScreenSize();
-        var points = new[] {
-            new FreefallPoint { X = size[0] / 4, Y = size[1] / 4 },
-            new FreefallPoint { X = size[0] * 3 / 4, Y = size[1] / 4 },
-            new FreefallPoint { X = size[0] / 4, Y = size[1] * 3 / 4 },
-            new FreefallPoint { X = size[0] * 3 / 4, Y = size[1] * 3 / 4 },
-            new FreefallPoint { X = size[0] / 2, Y = size[1] / 2 },
-        };
-        foreach (var p in points) {
-            if (!Inside(overlayRect, p) || Inside(popoverRect, p) || Inside(pillRect, p)) continue;
-            var hit = WindowFromPoint(p);
-            GetWindowThreadProcessId(hit, out var hitProcess);
-            GetWindowThreadProcessId(probe, out var probeProcess);
-            if (hitProcess == probeProcess) return true;
+        for (int xTenths = 1; xTenths <= 9; xTenths++) {
+            for (int yTenths = 1; yTenths <= 9; yTenths++) {
+                var p = new FreefallPoint { X = size[0] * xTenths / 10, Y = size[1] * yTenths / 10 };
+                if (!Inside(overlayRect, p) || Inside(popoverRect, p) || Inside(pillRect, p)) continue;
+                var hit = WindowFromPoint(p);
+                GetWindowThreadProcessId(hit, out var hitProcess);
+                GetWindowThreadProcessId(probe, out var probeProcess);
+                if (hitProcess == probeProcess) return true;
+            }
         }
         return false;
     }

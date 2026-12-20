@@ -370,16 +370,18 @@ mod windows_overlay {
         let popover = app.get_webview_window(POPOVER);
         let pill = app.get_webview_window(PILL);
         let mut tested = false;
-        for (x_quarters, y_quarters) in [(1, 1), (1, 2), (1, 3), (2, 1), (2, 2), (2, 3), (3, 1), (3, 2), (3, 3)] {
-            let x = position.x + size.width as i32 * x_quarters / 4;
-            let y = position.y + size.height as i32 * y_quarters / 4;
-            if inside(popover.as_ref(), x, y) || inside(pill.as_ref(), x, y) {
-                continue;
-            }
-            tested = true;
-            let hit = unsafe { window_from_point(Point { x, y }) };
-            if hit != 0 && unsafe { get_ancestor(hit, GA_ROOT) } == hwnd {
-                return false;
+        for x_tenths in 1..=9 {
+            for y_tenths in 1..=9 {
+                let x = position.x + size.width as i32 * x_tenths / 10;
+                let y = position.y + size.height as i32 * y_tenths / 10;
+                if inside(popover.as_ref(), x, y) || inside(pill.as_ref(), x, y) {
+                    continue;
+                }
+                tested = true;
+                let hit = unsafe { window_from_point(Point { x, y }) };
+                if hit == 0 || unsafe { get_ancestor(hit, GA_ROOT) } == hwnd {
+                    return false;
+                }
             }
         }
         tested

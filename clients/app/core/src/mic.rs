@@ -389,7 +389,9 @@ mod cpal_mic {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
+    #[cfg(unix)]
+    use std::time::Instant;
 
     #[test]
     fn the_tone_mic_makes_real_time_audio_and_stops() {

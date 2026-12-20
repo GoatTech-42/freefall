@@ -32,6 +32,32 @@ public static class FreefallOverlayNative {
     const uint GA_ROOT = 2;
     const uint GW_HWNDNEXT = 2;
     const long WS_EX_TOPMOST = 0x00000008L;
+    const uint WM_NCHITTEST = 0x0084;
+    const int HTCLIENT = 1;
+    const int WHITE_BRUSH = 0;
+    const int ERROR_CLASS_ALREADY_EXISTS = 1410;
+    const string PROBE_WINDOW_CLASS = "FreefallProbeHitTarget";
+
+    [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+    delegate IntPtr ProbeWindowProcedure(IntPtr hWnd, uint message, IntPtr wParam, IntPtr lParam);
+    static readonly ProbeWindowProcedure ProbeWindowProcedureInstance = ProbeWindowProc;
+    static bool probeWindowClassRegistered;
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct ProbeWindowClassEx {
+        public uint cbSize;
+        public uint style;
+        [MarshalAs(UnmanagedType.FunctionPtr)] public ProbeWindowProcedure lpfnWndProc;
+        public int cbClsExtra;
+        public int cbWndExtra;
+        public IntPtr hInstance;
+        public IntPtr hIcon;
+        public IntPtr hCursor;
+        public IntPtr hbrBackground;
+        [MarshalAs(UnmanagedType.LPWStr)] public string lpszMenuName;
+        [MarshalAs(UnmanagedType.LPWStr)] public string lpszClassName;
+        public IntPtr hIconSm;
+    }
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     static extern IntPtr FindWindow(string className, string windowName);
@@ -68,6 +94,38 @@ public static class FreefallOverlayNative {
     static extern int GetWindowText(IntPtr hWnd, StringBuilder text, int count);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     static extern int GetClassName(IntPtr hWnd, StringBuilder className, int count);
+    [DllImport("user32.dll", EntryPoint = "RegisterClassExW", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern ushort RegisterClassEx(ref ProbeWindowClassEx windowClass);
+    [DllImport("user32.dll", EntryPoint = "DefWindowProcW")]
+    static extern IntPtr DefWindowProc(IntPtr hWnd, uint message, IntPtr wParam, IntPtr lParam);
+    [DllImport("gdi32.dll")]
+    static extern IntPtr GetStockObject(int objectType);
+
+    static IntPtr ProbeWindowProc(IntPtr hWnd, uint message, IntPtr wParam, IntPtr lParam) {
+        if (message == WM_NCHITTEST) return new IntPtr(HTCLIENT);
+        return DefWindowProc(hWnd, message, wParam, lParam);
+    }
+    static bool EnsureProbeWindowClass(IntPtr instance) {
+        if (probeWindowClassRegistered) return true;
+        var windowClass = new ProbeWindowClassEx {
+            cbSize = (uint)Marshal.SizeOf(typeof(ProbeWindowClassEx)),
+            style = 0,
+            lpfnWndProc = ProbeWindowProcedureInstance,
+            cbClsExtra = 0,
+            cbWndExtra = 0,
+            hInstance = instance,
+            hIcon = IntPtr.Zero,
+            hCursor = IntPtr.Zero,
+            hbrBackground = GetStockObject(WHITE_BRUSH),
+            lpszMenuName = null,
+            lpszClassName = PROBE_WINDOW_CLASS,
+            hIconSm = IntPtr.Zero,
+        };
+        var atom = RegisterClassEx(ref windowClass);
+        if (atom == 0 && Marshal.GetLastWin32Error() != ERROR_CLASS_ALREADY_EXISTS) return false;
+        probeWindowClassRegistered = true;
+        return true;
+    }
 
     public static IntPtr Find(string title) => FindWindow(null, title);
     public static bool Visible(IntPtr hWnd) => hWnd != IntPtr.Zero && IsWindowVisible(hWnd);
@@ -78,8 +136,10 @@ public static class FreefallOverlayNative {
     public static int[] ScreenSize() => new[] { GetSystemMetrics(0), GetSystemMetrics(1) };
     public static IntPtr CreateProbe() {
         var size = ScreenSize();
-        var hWnd = CreateWindowEx(0x8u, "STATIC", "Freefall overlay probe", 0x90000000u,
-            0, 0, size[0], size[1], IntPtr.Zero, IntPtr.Zero, GetModuleHandle(null), IntPtr.Zero);
+        var instance = GetModuleHandle(null);
+        if (!EnsureProbeWindowClass(instance)) return IntPtr.Zero;
+        var hWnd = CreateWindowEx(0x8u, PROBE_WINDOW_CLASS, "Freefall overlay probe", 0x90000000u,
+            0, 0, size[0], size[1], IntPtr.Zero, IntPtr.Zero, instance, IntPtr.Zero);
         if (hWnd != IntPtr.Zero) {
             ShowWindow(hWnd, 5);
             SetForegroundWindow(hWnd);

@@ -6,7 +6,7 @@ working-directory file may not set keys, endpoints or safety settings
 (CWD_CONFIG_UNTRUSTED).
 
 API keys are never stored in config. Config only names the environment
-variable that holds each key, so `secret-run exec --use NAME` style injection
+variable that holds each key, so a tool that injects keys into the environment
 works without the key touching disk.
 """
 
@@ -193,7 +193,7 @@ class Config:
     max_edge: int = 1280
     fps: float = 4.0
     jpeg_quality: int = 70
-    change_threshold: float = 1.5  # mean abs diff (0..255) on a small gray thumbnail
+    change_threshold: float = 1.5  # mean abs diff (0..255) on a small gray thumbnail; 4x this for one 4x4 cell
     heartbeat_s: float = 2.0  # keep a frame at least this often even if unchanged
     ring_size: int = 8
     display: int = 0  # 0 = display under the cursor, else CGDirectDisplayID index (1-based)
@@ -382,7 +382,10 @@ def _checked(key: str, current: Any, value: Any) -> Any:
     elif isinstance(current, float):
         expected, ok = "a number", isinstance(value, (int, float)) and not isinstance(value, bool)
         if ok:
-            value = float(value)
+            try:
+                value = float(value)
+            except OverflowError:
+                raise ValueError(f"config {key!r} must be a finite number") from None
     elif isinstance(current, str):
         expected, ok = "a string", isinstance(value, str)
     elif isinstance(current, list):
@@ -588,6 +591,11 @@ def load_config(
         _app_provider(cfg, app_provider, "provider" in named)
         named.add("provider")
     cfg.named = frozenset(named)
+    # Check the effective value so a valid override can replace a TOML nan or inf.
+    for f in fields(cfg):
+        value = getattr(cfg, f.name)
+        if isinstance(value, float) and not math.isfinite(value):
+            raise ConfigError(f"config {f.name!r} must be a finite number")
     # Path("") is the current directory. Only store notes, tasks or logs
     # there if the user chose it explicitly (e.g. ".").
     if not cfg.data_dir.strip():
@@ -606,6 +614,59 @@ def load_config(
         )
     if cfg.frames_per_turn < 1:
         raise ConfigError("frames_per_turn must be at least 1 (check FREEFALL_FRAMES_PER_TURN or the config file)")
+    # Capture settings with a range: an fps of 0 or less makes the capturer
+    # sleep for its floor period, a quality outside 1-100 is silently ignored
+    # by the encoder, a max_edge below 1 shrinks every frame to a single pixel
+    # and a negative display index names no screen. Each one degraded capture
+    # without a word, so each is refused where the other bounds are checked.
+    if not (math.isfinite(cfg.fps) and cfg.fps > 0):
+        raise ConfigError(f"fps must be greater than 0, not {cfg.fps!r} (check FREEFALL_FPS or the config file)")
+    if not 1 <= cfg.jpeg_quality <= 100:
+        raise ConfigError(
+            f"jpeg_quality must be between 1 and 100, not {cfg.jpeg_quality!r} "
+            "(check FREEFALL_JPEG_QUALITY or the config file)"
+        )
+    if cfg.max_edge < 1:
+        raise ConfigError(
+            f"max_edge must be at least 1, not {cfg.max_edge!r} (check FREEFALL_MAX_EDGE or the config file)"
+        )
+    if cfg.display < 0:
+        raise ConfigError(
+            f"display must be 0 (the display under the cursor) or a display index, not {cfg.display!r} "
+            "(check FREEFALL_DISPLAY or the config file)"
+        )
+    # The change gate compares with both of these, so a negative or NaN value
+    # inverts it instead of changing a number: a NaN threshold never reports a
+    # change (a changed screen is never sent) and a NaN heartbeat never fires
+    # (the model works from a stale view). Zero is a choice: keep every frame.
+    if not (math.isfinite(cfg.change_threshold) and cfg.change_threshold >= 0):
+        raise ConfigError(
+            f"change_threshold must be 0 or more, not {cfg.change_threshold!r} "
+            "(check FREEFALL_CHANGE_THRESHOLD or the config file)"
+        )
+    if not (math.isfinite(cfg.heartbeat_s) and cfg.heartbeat_s >= 0):
+        raise ConfigError(
+            f"heartbeat_s must be 0 or more, not {cfg.heartbeat_s!r} (check FREEFALL_HEARTBEAT_S or the config file)"
+        )
+    # A timeout of zero or less does not mean "no limit", it means "expire at
+    # once": max_seconds ends every task before its first turn, and
+    # app_response_timeout_s stops waiting for the frame the app was asked to
+    # replace, so the next step acts on the old one. risk_timeout_s expiring at
+    # once sends every safety question down the timeout path.
+    if not (math.isfinite(cfg.max_seconds) and cfg.max_seconds > 0):
+        raise ConfigError(
+            f"max_seconds must be greater than 0, not {cfg.max_seconds!r} (check FREEFALL_MAX_SECONDS or the config file)"
+        )
+    if not (math.isfinite(cfg.app_response_timeout_s) and cfg.app_response_timeout_s > 0):
+        raise ConfigError(
+            f"app_response_timeout_s must be greater than 0, not {cfg.app_response_timeout_s!r} "
+            "(check FREEFALL_APP_RESPONSE_TIMEOUT_S or the config file)"
+        )
+    if not (math.isfinite(cfg.risk_timeout_s) and cfg.risk_timeout_s > 0):
+        raise ConfigError(
+            f"risk_timeout_s must be greater than 0, not {cfg.risk_timeout_s!r} "
+            "(check FREEFALL_RISK_TIMEOUT_S or the config file)"
+        )
     early = str(cfg.stt_early or "auto").strip().lower()
     if early not in ("auto", "on", "off"):
         raise ConfigError(

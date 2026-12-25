@@ -3,6 +3,7 @@
 import signal
 import sys
 
+import httpx
 import pytest
 
 from freefall.audio import local_speech
@@ -33,7 +34,7 @@ def test_install_reports_failed_partial_file_cleanup(folder, monkeypatch, capsys
     first = next(iter(local_speech.MODELS[SPEC].files))
     (folder / (first + ".part")).mkdir()
     monkeypatch.setattr(local_speech, "other_copies", lambda: [])
-    monkeypatch.setattr(local_speech.httpx.Client, "stream", lambda *a, **kw: denied())
+    monkeypatch.setattr(httpx.Client, "stream", lambda *a, **kw: denied())
     assert main(["speech-model", "install", SPEC]) == 1
     assert capsys.readouterr().out.startswith("error Cannot save")
 

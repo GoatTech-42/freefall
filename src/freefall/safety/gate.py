@@ -20,7 +20,9 @@ Order of checks:
    pixel click, a drop or the pointer for hold/release mouse, and the
    focused element for Space and Return. A button in a dialog whose text is
    risky asks too, unless it backs out (Cancel). Without a table only the
-   score and the client-reported focus apply.
+   score and the client-reported focus apply, except that a direct command
+   (`untasked`: MCP act, Live act) at a point no element names asks when the
+   offline check scored it, since it has no task text to score.
 A low risk score never overrides rules 1-2 or the floor.
 
 Fast path (`fast_path=True`, the default): a first tier that answers in
@@ -39,8 +41,12 @@ the lists, digits, or a script it does not cover). The name floor must be
 empty too. Everything else takes the normal path.
 
 `confirmations=False` (the user turned confirmations off) turns every
-`confirm` into `allow`, except quit and close shortcuts (CLOSE_COMBOS),
-which still ask; deny rules still apply.
+`confirm` into `allow`, except for credentials, signatures and payments
+(`always_ask`): typing into a password or sign-in field, pressing a sign-in,
+sign, pay, buy or checkout control, typing into a card field, or drawing with
+the mouse in a task about a signature. Those ask every time, whatever the
+risk score. Quit and close shortcuts (CLOSE_COMBOS) still ask too. Deny
+rules still apply.
 
 `platform` is the client's OS (session.create; None: the brain's own OS).
 On Windows and Linux, Shift+Delete confirms and ctrl navigation combos skip
@@ -59,10 +65,11 @@ import math
 import re
 import time
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Awaitable, Callable, Iterable, Sequence
 
 from ..commands import (
+    NAME_KEYS,
     Command,
     command_element,
     describe_command,
@@ -70,11 +77,23 @@ from ..commands import (
     element_dialog,
     element_name,
     element_names,
+    element_role,
     quote,
 )
 from ..decide import base as q
 from ..decide.base import Answer, Decider, MalformedDecision
-from ..decide.local import BACKS_OUT, LocalDecider, normalize, readings, risky
+from ..decide.local import (
+    BACKS_OUT,
+    SORTED_ORDER,
+    LocalDecider,
+    empties_bin,
+    empty_label,
+    names_bin,
+    normalize,
+    readings,
+    risky,
+)
+from ..elements import TEXT_KEYS
 from ..platforms import resolve_platform
 from ..types import Frame
 from .terminal import ask_line
@@ -482,6 +501,215 @@ def windows_asks(text: str) -> bool:
     return _windows_search(WINDOWS_ASK_TEXT, text)
 
 
+# Two more Windows checks next to WINDOWS_DENY_TEXT; they only add denies.
+# WINDOWS_DENY_COMMAND reads command positions the way cmd splits words
+# (, ; = and switches attached to the shell), the value of `set NAME=` and a
+# command after `call`; WINDOWS_DENY_LAUNCH reads shell launches from any
+# powershell, pwsh, cmd or %COMSPEC% word. Both run on the raw text and on
+# normalize_windows_for_deny's texts (windows_deny_texts).
+# What runs: an optional drive and folder, then the command.
+_WIN_COMMAND = r"""
+        @?(?:(?:[a-z]:)?[\\/\w.-]*[\\/])?
+        (?:
+            (?:del|erase|rd|rmdir|deltree|diskpart|shutdown|taskkill|bcdedit|cipher\s+/w|
+               remove-item|ri|rm|clear-disk|initialize-disk|format-volume|remove-partition|
+               remove-volume|stop-computer|restart-computer|stop-process|invoke-expression|iex)
+               (?:\.exe)?(?=[\s/;&"']|,(?=[a-z]:|[\\/.%"'])|$)
+          | (?:invoke-expression|iex)\(
+          | format(?:\.com|\.exe)?\s+(?:[a-z]:|/)
+          | sc(?:\.exe)?\s+delete\b
+          | reg(?:\.exe)?\s+(?:delete|import|restore)\b
+          | vssadmin(?:\.exe)?\s+delete\b
+          | (?:powershell|pwsh)(?:\.exe)?\s+(?:-\w+\s+)*-e(?:nc(?:odedcommand)?)?\s
+        )"""
+# The switches before the command read one way and are matched possessively:
+# a switch never starts where the command could. A run of them also stops at
+# a switch that is itself a shell word (/cmd, -pwsh): that word starts its own
+# match with the same switches, so nothing is lost, and each switch is read
+# once instead of once per earlier shell word. Without both, "/cmd " repeated
+# to the type cap took about 60 ms.
+# cmd also splits words at , ; and =, and reads a switch right after its
+# name (`cmd/c del x`, `cmd,/c del x`).
+# Besides those, a command position is the value of `set NAME=`: cmd runs it
+# back with %NAME% (`set x=del&& call %x% C:\foo`). cmd's `call` may come
+# before the command.
+# Possessive: a run of whitespace, commas, semicolons or equals signs is read
+# once. What follows (a switch, the command, or more whitespace that \s*+
+# reads anyway) never starts with one of those characters, so giving one
+# back never finds a match, and backtracking through a long run of U+2028
+# after `powershell` took 44 ms at the type cap.
+_WIN_GAP = r"""(?:[\s,;=]++|(?=/\w+\s))"""
+WINDOWS_DENY_COMMAND = re.compile(
+    r"""(?:^|[;&|({'\r\n"]|\b(?:cmd|powershell|pwsh)(?:\.exe)?"""
+    + _WIN_GAP
+    + r"""(?:(?![/-](?:cmd|powershell|pwsh)\b|"""
+    + _WIN_COMMAND
+    + r""")[/-]\w+\s+)*+"""
+    r"""|\bset\s+(?:/[ap]\s+)?["']?[\w.#$@-]+=)\s*+(?:call\s+)?""" + _WIN_COMMAND,
+    re.I | re.X,
+)
+# Shell launches WINDOWS_DENY_COMMAND does not see, in a second pattern so its
+# deny set is untouched and the two together only add denies:
+# - cmd started through %COMSPEC%, $env:ComSpec or ${env:ComSpec}, optionally
+#   quoted (`%COMSPEC% /c del x`, `& $env:ComSpec /c rd /s /q x`), and cmd
+#   switches with a value (`cmd /e:on /c del x`);
+# - switches that take a value before the command (`powershell -w hidden
+#   -ExecutionPolicy Bypass -Command Remove-Item x`, `-w:hidden`, `-w "hidden"`);
+# - -EncodedCommand by any prefix PowerShell accepts (-e, -en, -enc, ...) or
+#   its alias -ec, after any switches (`powershell -w hidden -enc ...`), from
+#   any powershell or pwsh word: bare, at the end of a path (quoted, or under
+#   %SystemRoot% or $PSHOME), and after start, call, if, for ... do or any
+#   other command, not only at a command position.
+# Switches start with -, / or a dash PowerShell also accepts (en dash, em
+# dash, horizontal bar). Only switches that take a value (PowerShell's, and
+# Start-Process -ArgumentList) take one; a value never starts a new switch or
+# a command (`-ea del x` is -ea, then del). The switches read one way and are
+# matched possessively, so they never backtrack. A run of them stops at a
+# switch that is a shell word of its own kind (-pwsh, /cmd), which starts its
+# own match with the same switches. Slowest input found at the
+# 2,000-character type cap: see test_windows_launch_check_stays_fast_at_the_type_cap.
+_WIN_DASH = "[-/–—―]"
+_WIN_ENCODED = r"(?:ec|e(?:n(?:c(?:o(?:d(?:e(?:d(?:c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?)?)?)?)?)?)?)?)"
+# PowerShell switches that take a value, by name, prefix or alias.
+_WIN_VALUED = (
+    r"(?:w\w*|ex\w*|ep|arg\w*|ve?|ver\w*|in(?:p\w*)?|if|o(?:ut\w*)?|of|conf\w*|psc\w*|"
+    r"settings\w*|custom\w*|ea|cp)"
+)
+
+
+# The shell words each launch starts at.
+_WIN_PS_WORD = r"""\b(?:powershell|pwsh)(?:\.exe)?["']?"""
+_WIN_CMD_WORD = r"""(?:\bcmd(?:\.exe)?|%comspec%|\$\{?env:comspec\}?)["']?"""
+
+
+def _win_last(shell: str) -> str:
+    # A value that ends in this shell word ends the switch run.
+    return rf"(?![^\s;&|]*?{shell}\s)"
+
+
+def _win_valued(value: str, shell: str) -> str:
+    r"""A value-taking switch and its value. Spaces and colons separate them,
+    and the separator is read once, possessively: `pwsh -w` and 2,000 colons
+    took about 70 ms when [\s:]+ and the value both matched a colon. The
+    three readings a backtracking separator allowed are spelled out:
+    - the value after the separator (`-w hidden`, `-w:hidden`, `-w : hidden`);
+    - a separator ending in a colon gives it to a value run (`-w ::x`);
+    - a colon that ends the separator's last colon run is the value, and
+      what follows is the next switch or the command (`-Verb : -enc ...`).
+    A value that ends in a shell word of this launch's kind (`-w "pwsh`)
+    ends the run: that word starts its own match with the same switches."""
+    return rf"""{_WIN_VALUED}
+        (?:[\s:]++(?!{_WIN_DASH}|{_WIN_COMMAND}){_win_last(shell)}(?=\S){value}
+          |[\s:]++(?<=[\s:]:){_win_last(shell)}[^\s;&|]*+
+          |(?>[\s:]+:)(?=\s))"""
+
+
+def _win_switches(value: str, shell: str, encoded: bool) -> str:
+    # Possessive: once read, the switches are never read another way. A run
+    # stops at a switch that is, or whose value ends in, a shell word of this
+    # launch's kind (-pwsh, /cmd, -w:pwsh): that word starts its own match
+    # with the same switches.
+    other = rf"(?!{_WIN_ENCODED}(?:[\s:]|$))\w+" if encoded else r"\w+"
+    return rf"""
+    (?:(?!{_WIN_DASH}{shell}\s){_WIN_DASH}
+        (?:{_win_valued(value, shell)}
+         |{other}(?::{_win_last(shell)}[^\s;&|]*+)?)
+    \s+)*+"""
+
+
+_WIN_PLAIN_VALUE = r"[^\s;&|]++"
+# A PowerShell value may also be quoted, spaces inside (`-w "hidden"`,
+# `-ExecutionPolicy 'Bypass'`). The switches are read both ways, so a quote
+# that is not a value (`-Version '/c rd x'`) still denies. A quoted value
+# naming PowerShell is not read: that word starts its own match. Nor is one
+# that opens with a switch: -ArgumentList '-enc ...' passes it on.
+_WIN_QUOTED_VALUE = (
+    r"""(?:"(?:(?!\b(?:powershell|pwsh)\b)[^"\r\n])*+"|'(?:(?!\b(?:powershell|pwsh)\b)[^'\r\n])*+')"""
+    rf"(?:{_WIN_PLAIN_VALUE})?"
+)
+_WIN_PS_VALUE = rf"""(?!["']{_WIN_DASH})(?:{_WIN_QUOTED_VALUE}|{_WIN_PLAIN_VALUE})"""
+# The encoded switch may open a quoted argument line
+# (`Start-Process powershell -ArgumentList '-enc ...'`).
+_WIN_PS_TAIL = rf"""(?:["']?{_WIN_DASH}{_WIN_ENCODED}[\s:]|\s*+{_WIN_COMMAND})"""
+WINDOWS_DENY_LAUNCH = re.compile(
+    # cmd and its switches (/c, /d, /s, /e, /e:on, /v:off, /t:0a), and
+    # Start-Process's (-Verb RunAs, -ArgumentList '/c del x'), then the
+    # command. A cmd value is never quoted: the quote of -ArgumentList
+    # '/c del x' opens the command line.
+    rf"""{_WIN_CMD_WORD}{_WIN_GAP}{_win_switches(_WIN_PLAIN_VALUE, _WIN_CMD_WORD, False)}\s*+{_WIN_COMMAND}
+        |{_WIN_PS_WORD}\s++{_win_switches(_WIN_PLAIN_VALUE, _WIN_PS_WORD, True)}{_WIN_PS_TAIL}
+        |{_WIN_PS_WORD}\s++{_win_switches(_WIN_PS_VALUE, _WIN_PS_WORD, True)}
+            {_WIN_PS_TAIL}""",
+    re.I | re.X,
+)
+# Cheap literal checks before the two patterns above, on each reading. A
+# match of either pattern ends in a command word other than powershell or
+# pwsh, or in an encoded-command switch, which starts with a dash or slash
+# and e (-e, -ec, -enc, /e, -EncodedCommand ...): _WIN_COMMAND's PowerShell
+# arm needs -e, and WINDOWS_DENY_LAUNCH ends in _WIN_COMMAND or in that
+# switch. A match of WINDOWS_DENY_LAUNCH also holds a shell word. Without
+# them the patterns are not run.
+# Same flags as the patterns, so case folding (the long s, the Kelvin sign)
+# reads the same. tests/test_gate_parity_fixture.py checks that every
+# fixture text a pattern matches also passes its check.
+WIN_COMMAND_WORD = re.compile(
+    r"del|erase|rd|rmdir|deltree|diskpart|shutdown|taskkill|bcdedit|cipher|remove-item|ri|rm|clear-disk|"
+    r"initialize-disk|format-volume|remove-partition|remove-volume|stop-computer|restart-computer|"
+    r"stop-process|invoke-expression|iex|format|sc|reg|vssadmin|[-/–—―]e",
+    re.I,
+)
+WIN_SHELL_WORD = re.compile(r"cmd|comspec|powershell|pwsh", re.I)
+# A cmd variable, %name% or %name:~0,0%, and with delayed expansion !name!.
+_WIN_VARS = (r"%[A-Za-z_][\w#$@.{}()-]*+(?::[^%\r\n]*+)?%", r"![A-Za-z_][\w#$@.{}()-]*+(?::[^!\r\n]*+)?!")
+_WIN_SPLIT_VAR = re.compile("|".join(rf"(?<=[A-Za-z]){v}|{v}(?=[A-Za-z])" for v in _WIN_VARS))
+# A command name built from strings and run by the call operator & or the
+# dot: & ('Remove'+'-Item') runs Remove-Item.
+_PS_STRING = r"""(?:'([\w./-]*+)'|"([\w./-]*+)")"""
+_PS_BUILT_CALL = re.compile(rf"""[&.]\s*+\(\s*+({_PS_STRING}(?:\s*+\+\s*+{_PS_STRING})++)\s*+\)""")
+
+
+def _ps_built_name(match: re.Match[str]) -> str:
+    return "& " + "".join(a or b for a, b in re.findall(_PS_STRING, match.group(1)))
+
+
+def normalize_windows_for_deny(text: str, expand: bool = False) -> str:
+    """Undo cmd caret (^) and PowerShell backtick (`) escapes and quote
+    splitting for the Windows deny check only; backslashes stay, as they are
+    path separators. The gate checks the raw text too, so this only adds denies.
+    With expand, also read a command name built from strings and run with
+    & or . (`& ('Remove'+'-Item')`) and drop cmd variables inside a word: windows_deny_texts checks that as a third text,
+    as it can also remove what made a deny (a %COMSPEC% touching a word)."""
+    # cmd joins the next line on after a caret at the end of a line (d^ then
+    # el on the next line runs del); a PowerShell backtick there continues
+    # the command like a space.
+    out = re.sub(r"\^\r?\n", "", text)
+    out = re.sub(r"`\r?\n", " ", out)
+    if expand:
+        out = _PS_BUILT_CALL.sub(_ps_built_name, out)
+    # Quotes inside or around a bare word vanish: d"e"l, d""el and 'del' run del.
+    out = re.sub(r"""(['"])([\w./-]*)\1""", r"\2", out)
+    # cmd drops a caret and PowerShell a backtick before a letter: d^el, Re`move-Item.
+    # A caret right after a quote or a slash is a regular expression's anchor
+    # (grep "^del", s/^del //) and stays, as in windows_deny, except after
+    # cmd /c ", whose quotes cmd strips (cmd /c "^del x").
+    out = _CMD_QUOTE_CARET.sub(r"\1", out)
+    out = re.sub(r"(?<![\"'/])\^(?=[A-Za-z0-9_.-])|`(?=[A-Za-z0-9_.-])", "", out)
+    # A variable inside a word splits it: cmd expands d%x%el (x empty, or a
+    # :~0,0 substring) and, with delayed expansion, d!x!el to del. Only a
+    # variable touching a letter goes, so %COMSPEC% /c stays for the launch check.
+    return _WIN_SPLIT_VAR.sub("", out) if expand else out
+
+
+def windows_deny_texts(text: str) -> tuple[str, ...]:
+    """The texts the Windows deny patterns read: raw, normalized, and
+    normalized with strings joined and variables dropped, each once (a text
+    equal to an earlier one gives the same answer, so it is not read again:
+    at the type cap that halves the time on text with nothing to undo)."""
+    normalized = normalize_windows_for_deny(text)
+    expanded = normalize_windows_for_deny(text, expand=True)
+    return tuple(dict.fromkeys((text, normalized, expanded)))
+
+
 # cmd.exe drops a ^ before a character: `cmd /c ^del`, `d^el` run del. A ^
 # right after a quote or a slash is a regular expression's start anchor
 # (grep "^del", findstr "^rm ", Select-String '^rd ', s/^del //), not an
@@ -492,13 +720,40 @@ _CARET = re.compile(r"(?<![\"'/])\^")
 _CMD_QUOTE_CARET = re.compile(r"(/[cCkK]\s*+\")\^")
 
 
+def _windows_caret_reading(text: str) -> str:
+    """Public #607's reading: caret and backtick line ends become a space,
+    quotes around a bare word go, every cmd ^ goes (as _CARET drops it) and
+    a PowerShell backtick before a letter goes. It drops a ^ that
+    normalize_windows_for_deny keeps (`rd^ x`, ^`del), so WINDOWS_DENY_TEXT
+    reads it as one more text; the other readings stay, so it only adds denies."""
+    out = re.sub(r"[\^`]\r?\n", " ", text)
+    out = re.sub(r"""(['"])([\w./-]*)\1""", r"\2", out)
+    out = _CARET.sub("", _CMD_QUOTE_CARET.sub(r"\1", out))
+    return re.sub(r"`(?=[A-Za-z0-9_.-])", "", out)
+
+
 def windows_deny(text: str) -> bool:
     """WINDOWS_DENY_TEXT on the raw text, and again without cmd.exe's ^
     escapes, as the Unix check drops a backslash before a letter, and the
     same without invisible marks (_windows_search); or main's start-anywhere
-    reading (WINDOWS_DENY_TEXT_ANYWHERE) unless start sits in prose."""
-    return _windows_search(WINDOWS_DENY_TEXT, text) or (
+    reading (WINDOWS_DENY_TEXT_ANYWHERE) unless start sits in prose. Then
+    WINDOWS_DENY_TEXT on _windows_caret_reading, and WINDOWS_DENY_COMMAND and
+    WINDOWS_DENY_LAUNCH on windows_deny_texts: these only add denies."""
+    if _windows_search(WINDOWS_DENY_TEXT, text) or (
         _windows_search(WINDOWS_DENY_TEXT_ANYWHERE, text) and not prose_start(text)
+    ):
+        return True
+    # A caret reading equal to the text, or to the text without ^ escapes,
+    # was read above (_windows_search); it is not read again.
+    if any(ch in text for ch in "^`'\""):
+        caret = _windows_caret_reading(text)
+        read = (text, _CARET.sub("", _CMD_QUOTE_CARET.sub(r"\1", text)))
+        if caret not in read and WINDOWS_DENY_TEXT.search(caret):
+            return True
+    return any(
+        WIN_COMMAND_WORD.search(t)
+        and (WINDOWS_DENY_COMMAND.search(t) or (WIN_SHELL_WORD.search(t) and WINDOWS_DENY_LAUNCH.search(t)))
+        for t in windows_deny_texts(text)
     )
 
 
@@ -1152,25 +1407,31 @@ def normalize_for_deny(text: str) -> str:
     # reading it another way can only add a deny.
     # main's reading before #340 (ansi_c_strings_v1) comes first and as it
     # was, so this is never laxer than main.
-    readings = dict.fromkeys(
-        [ansi_c_strings_v1(out)]
-        + [
-            ansi_c_strings(out, q, c, legacy)
-            for q, c, legacy in (
-                (True, True, False),
-                (True, False, False),
-                (True, True, True),
-                (True, False, True),
-                (False, True, False),
-                (False, False, False),
-            )
-        ]
-    )
+    # All seven readings are identical without dollar-quoted strings. Avoid
+    # parsing the same text repeatedly, but still undo plain quotes and escapes.
+    readings: Iterable[str] = (out,)
+    if "$'" in out or '$"' in out:
+        readings = dict.fromkeys(
+            [ansi_c_strings_v1(out)]
+            + [
+                ansi_c_strings(out, q, c, legacy)
+                for q, c, legacy in (
+                    (True, True, False),
+                    (True, False, False),
+                    (True, True, True),
+                    (True, False, True),
+                    (False, True, False),
+                    (False, False, False),
+                )
+            ]
+        )
     done = []
     for r in readings:
         r = re.sub(r"""(['"])([\w./-]*)\1""", r"\2", r)
-        # The shell drops a backslash before a letter or digit: s\udo runs sudo.
-        done.append(re.sub(r"\\(?=[A-Za-z0-9])", "", r))
+        # The shell drops a backslash before a letter, digit, - . or /: s\udo
+        # runs sudo and rm \-rf / runs rm -rf /. Not before _: sudo\_ is the
+        # word sudo_, and keeping the backslash still reads it as sudo.
+        done.append(re.sub(r"\\(?=[A-Za-z0-9./-])", "", r))
     return READINGS_SEP.join(dict.fromkeys(done))
 
 
@@ -1204,7 +1465,7 @@ SAFE_KEYS = {"up", "down", "left", "right", "tab", "escape", "pageup", "pagedown
 # Text inputs as the clients report them (macOS AX roles; "field", "combobox"
 # and "document" from Windows UIA and Linux AT-SPI). Return in one can send a
 # message, submit a form or post: a chat composer is a text area like any
-# other (dev #353).
+# other.
 TEXT_INPUT_ROLES = {"AXTextField", "AXTextArea", "AXSearchField", "AXComboBox", "field", "combobox", "document"}
 # Single-line inputs, where a search or address field's Return only searches
 # or opens the address. A text area or document is never one of these.
@@ -1355,6 +1616,15 @@ def has_line_break(text: str) -> bool:
     return any(ch in LINE_BREAKS for ch in text)
 
 
+def fires_at_point(cmd: Command) -> bool:
+    """A pixel click or double click, a drag (it lands on the drop), or a
+    mouse release (a button fires where it is let go): the line acts on
+    whatever is at a point."""
+    if cmd.verb in ("click", "double"):
+        return "x" in cmd.args
+    return cmd.verb == "drag" or (cmd.verb == "release" and cmd.args.get("key") == "mouse")
+
+
 def presses_focus(cmd: Command) -> bool:
     """Space or Return reaching whatever has focus: `press`/`hold` of the
     key, or typed text with a space or a line break in it."""
@@ -1477,6 +1747,10 @@ FAST_VERBS = {"el_press", "el_type"}
 # focus, the client refuses the line with this error instead of clicking or
 # typing at the element's centre, and the brain checks it the normal way.
 AX_FOCUS_FAILED = "ax_focus_failed"
+# A client refuses to type into a password field unless the line carries
+# `confirmed` (the user said yes to it); the brain then asks and sends it
+# again with the yes.
+SECURE_FIELD = "secure_field"
 # Names of fields that take credentials, payment, identity or recovery
 # details. Matched as substrings of every `readings()` copy of every name
 # (normalized, casefolded, marks stripped, lookalike letters as Latin), so a
@@ -1542,6 +1816,464 @@ _SENSITIVE_OTHER = (
     "소유자|명의|복구|시드|문구|비밀"
 )
 SENSITIVE_FIELD = re.compile(rf"{_SENSITIVE_LATIN}|{_SENSITIVE_OTHER}|\b(pin|key|keys|id|ids|dob|otp)\b")
+# Actions that ask every time, even with confirmations off (the Freefall
+# lead's rule): entering credentials, signing, and paying. Matched on every
+# `readings()` copy of the names of what the action lands on (the element,
+# its dialog, the focused field), never on typed text. Sends and deletes are
+# not here: they follow the confirmations switch.
+_CREDENTIAL_NAMES = (
+    r"\bpass(?:word|code|phrase|wort)s?\b|\bpwd\b|\b(?:enter (?:your |the )?)?pin (?:code|number)\b|\benter (?:your |the )?pin\b|"
+    r"kennw|wachtw|contrase|\bsenha|mot de passe|"
+    r"\b(?:user ?name|login|log ?in|logon|sign ?in|signin|credentials?|apple ?id)\b|"
+    r"benutzername|\bidentifiant|nom d'utilisateur|nombre de usuario|nome utente|gebruikersnaam|nazwa uzytkownika|"
+    r"iniciar sesi|se connecter|\banmeld|einlogg|\bentrar\b|\baccedi\b|\binloggen\b|\bzaloguj|"
+    r"one[- ]time (?:code|password)|\botp\b|\b2fa\b|two[- ]factor|verification code|"
+    r"\bauth(?:entication|orization)? code|\b(?:\d|four|six|eight)[- ]digit code|"
+    r"(?:api|secret|private|access) (?:key|token)|seed phrase|recovery phrase|mnemonic|"
+    r"парол|\bлогин|\bвойти\b|\bвход\b|كلمة المرور|كلمة السر|تسجيل الدخول|पासवर्ड|लॉग इन|लॉगिन|साइन इन|"
+    r"密码|密碼|登录|登入|パスワード|ログイン|サインイン|暗証|비밀번호|로그인|암호(?!화)"
+)
+_SIGNATURE_NAMES = (
+    r"signatur|\be-?sign|\bsign(?:ing|ed)?\b(?!\s*-?\s*(?:in|up|out|on|off)\b)|"
+    r"unterschr|\bfirm(?:ar|a|e)\b|firma (?:aqu|digital|electr)|\bassin(?:ar|e|atura)\b|\bsign(?:er|e)\b|"
+    r"autograph|\binitials?\b|"
+    r"подпис|توقيع|हस्ताक्षर|签名|簽名|署名|서명"
+)
+_PAYMENT_NAMES = (
+    r"\bpay(?:s|ing|ment|ments)?\b|paypal|\bbuy(?:s|ing)?\b|purchas|check[- ]?out|\bpre-?orders?\b|"
+    r"\b(?:place|complete|confirm|submit) (?:an? |the |your |my )?orders?\b|\border now\b|"
+    r"\bsubscribe\b|\b(?:start|begin|activate|confirm) (?:a |an |the |your |my )?(?:paid )?subscription|"
+    r"\b(?:start|begin|try) (?:a |the |your |my )?(?:\d+[- ]day )?(?:free )?trial\b|\btry (?:it |\w+ )?(?:for )?free\b|"
+    r"\bupgrade\b(?! (?:available|complete|completed|later|details|notes|guide|history|log|failed|in progress)\b)|"
+    r"\brent\b|\bdonat(?:e|ion)|\bbook (?:now|it)\b|\b(?:confirm|complete) (?:the |your |my )?booking|"
+    # Subscribe, Rent and Reorder charge money with or without a price shown
+    # (the Freefall lead): the same in the other languages of the offline
+    # check. Reordering a list, tabs or rows is not a purchase.
+    r"\bre-?order\b(?! (?:the |a |this |these |your |my )?(?:list|items?|columns?|rows?|tabs?|layers?|pages?|slides?|sections?|fields?|cards?|songs?|tracks?|photos?)\b)|"
+    r"\border (?:it )?again\b|"
+    r"\babonnier|s'abonner|s’abonner|\babonne[rz]\b|\bsuscri(?:bir|be|ba)|\bassine\b|\babbonati\b|\babbonarsi\b|"
+    r"\babonneren\b|\bsubskryb|\bprenumerera|\bpredplat|\belofizet|\bberlangganan|\babone ol|[dđ]ang ky goi|"
+    r"подписаться|оформить подписку|اشترك|सदस्यता ल|订阅|訂閱|購読|구독|"
+    r"\bmieten\b|\bausleihen\b|\blouer\b|\balquilar\b|\balugar\b|\bnoleggia|\bhuren\b|\bwypozycz|\bkirala\b|"
+    r"\bsewa\b|\bhyr\b|\bvuokraa\b|\bpujcit\b|\bkolcsonz|\bthue\b|арендовать|взять напрокат|استئجار|"
+    r"किराए पर|租用|租借|レンタル|대여|"
+    r"erneut bestellen|nachbestellen|commander (?:a|de) nouveau|volver a pedir|pedir de nuevo|"
+    r"(?:pedir|encomendar|comprar) novamente|\briordina|opnieuw bestellen|zamow ponownie|tekrar siparis|"
+    r"pesan lagi|bestall igen|znovu objednat|ujrarendel|\bmua lai\b|повторить заказ|заказать снова|"
+    r"إعادة الطلب|再次购买|再来一单|再次購買|再購入|もう一度注文|재주문|다시 주문|"
+    r"(?:credit|debit|bank) card|card ?number|card ?holder|name on (?:the )?card|\bcvv|\bcvc|security code|\biban\b|"
+    r"\bexpir(?:y|ation)(?: date)?\b|\bexp\.? date|\bvalid (?:thru|through|until)\b|\bmm ?/ ?yy\b|"
+    r"kartennummer|karteninhaber|ablaufdatum|g[uü]ltig bis|num[eé]ro de (?:la )?carte|titulaire de la carte|"
+    r"date d'expiration|n[uú]mero de (?:la )?tarjeta|titular de la tarjeta|fecha de (?:caducidad|vencimiento)|"
+    r"n[uú]mero do cart[aã]o|data de validade|numero (?:della )?carta|data di scadenza|kaartnummer|vervaldatum|"
+    r"numer karty|data waznosci|kart numarasi|son kullanma|nomor kartu|masa berlaku|kortnummer|utgangsdatum|"
+    r"kortin numero|voimassaoloaika|voimassa asti|cislo karty|platnost (?:karty|do)|kartyaszam|lejarat|số thẻ|ngay het han|"
+    r"номер карты|срок действия|رقم البطاقة|تاريخ الانتهاء|कार्ड नंबर|समाप्ति तिथि|卡号|卡號|有效期|カード番号|有効期限|"
+    r"카드 ?번호|유효 ?기간|\brouting number|\baccount number|\bsort code|"
+    r"(?:bank|wire|money) transfer|transfer (?:money|funds)|send money|"
+    # Found in review: renewals, paid tiers and plans,
+    # bids and offers, wallets, tips, pledges and reservations.
+    r"\brenew\b|\b(?:join|get|go|try|unlock|buy|start|upgrade to) (?:\w+ )?(?:premium|pro|plus|gold|vip)\b|"
+    r"\bbecome an? (?:member|subscriber|sponsor|patron|supporter)\b|\bjoin now\b|"
+    r"\b(?:choose|select|change|pick|activate|switch) (?:a |an |the |this |that |your |my )?(?:\w+ )?plan\b|"
+    r"\bswitch to (?:annual|yearly|monthly)\b|"
+    r"\bplace (?:a |an |your |my )?bid\b|\bbid now\b|\bmake (?:a |an |your |my )?offer\b|"
+    r"\bclaim (?:the |this |your |my )?(?:\w+ )?(?:offer|deal|discount)\b|"
+    r"\badd (?:funds|money|credit|balance)\b|\btop[- ]?up\b|\brecharge\b|"
+    r"\bpledge\b|\bsponsor\b|\b(?:add|leave|send|give) (?:a |an )?tip\b|\btip (?:the |your )?(?:creator|host|driver|author)\b|"
+    r"\breview (?:your |my |the )?order\b|"
+    r"\bpagar\b|\bpago\b|\bcomprar|\bpayer\b|paiement|\bachet(?:er|ez)\b|\bachat|bezahl|zahlung|\bzahlen\b|\bkaufen|"
+    r"\bbestellen|pagamento|оплат|купить|заказать|دفع|شراء|भुगतान|खरीद|"
+    # The same in Hindi typed in Latin script: "Bhugtan karein", "Abhi
+    # kharidein", "Order karo" (Pay, Buy now, Place order).
+    r"\bbhugtaa?n\b|\bkhar(?:i|ee)d(?:o|iye|ein|en|na)\b|\bkhar(?:i|ee)d (?:lo|lijiye|len|lein|do|dijiye|dein)\b|"
+    # Not putting a list in order ("Alphabetical order karo").
+    rf"{SORTED_ORDER}\border (?:place )?(?:karo|kardo|karein|karen|kijiye|kar (?:do|dijiye|dein|den))\b|"
+    r"支付|付款|购买|購買|下单|購入|支払|注文|결제|구매|주문|"
+    # Buy, Place order and Checkout in the other languages of the offline
+    # check: de, fr, es/pt, it, nl, pl, tr, id, sv, fi, cs, hu, vi, ru, ar,
+    # hi, zh, ja.
+    r"zur kasse|bestellung (?:abschicken|absenden|aufgeben|abschliessen)|kauf abschl|"
+    r"\bcommandez\b|commander maintenant|(?:passer|valider|confirmer) (?:la |ma |votre )?commande|"
+    r"(?:finalizar|confirmar|completar|realizar|efetuar|concluir|tramitar) (?:la |a |tu |sua )?compra\b|(?:realizar|hacer|tramitar|confirmar|finalizar|fazer|efetuar|enviar) (?:el |o |mi |meu |seu )?pedido|"
+    r"\bacquist|\bpaga\b|alla cassa|(?:effettua|conferma|invia) (?:l'|l’|il )?ordine|"
+    r"\bkopen\b|afreken|bestelling plaatsen|"
+    r"\bkup (?:teraz|ter)\b|\bkupuj|zamawiam|\bzamow|"
+    r"sat[ıi]n al|hemen al|\bsiparis(?:i|ini)? (?:ver|tamamla|onayla|olustur)|\bbeli\b|\bbayar\b|"
+    r"\bkop (?:nu|direkt)\b|slutfor kop|lagg bestallning|\bosta\b|\btilaa\b|"
+    r"\bkoupit|\bobjedn|zaplatit|vasarl|megrendel|\bmua (?:ngay|lai)\b|[dđ]at hang|thanh toan|"
+    r"оформить|к оформлению|оформлени[ея] заказа|(?:совершить|подтвердить|завершить) покупку|"
+    r"اشتر|اطلب|[إا]تمام (?:الطلب|الشراء|الدفع)|ऑर्डर (?:कर|दें|प्लेस)|चेकआउट|"
+    r"结算|結算|结账|結帳|提交订单|提交訂單|レジ"
+)
+SIGNATURE = re.compile(_SIGNATURE_NAMES, re.I)
+# A money amount: "$4.99", "4,99 €", "USD 20", "€9.99/month".
+_AMOUNT = (
+    r"(?:(?:us|ca|au|nz|hk|s)?[$€£¥₹₽₩₺]|\b(?:usd|eur|gbp|jpy|inr|rub|chf|cad|aud)\b)\s*\d[\d.,\s]*"
+    r"|\d[\d.,\s]*\s*(?:[$€£¥₹₽₩₺]|\b(?:usd|eur|gbp|jpy|inr|rub|chf|cad|aud|dollars?|euros?)\b)"
+)
+# A button that is only a price ("$4.99", "4,99 € / month"), and a transfer
+# with an amount ("Transfer $50").
+_PRICE = re.compile(
+    rf"^\s*(?:{_AMOUNT})\s*(?:/\s*(?:mo|month|yr|year|week|wk)\.?|(?:per|a) (?:month|year|week))?\s*$"
+    rf"|\btransfer\b.*(?:{_AMOUNT})|(?:{_AMOUNT}).*\btransfer\b"
+    # "Send $20", "Tip $5", "Pledge €10", "Bid $40"
+    rf"|\b(?:send|tip|pledge|bid|give|donate)\b.*(?:{_AMOUNT})"
+    # "Install for $2.99", "Get – $0.99", "Unlock all for 4,99 €"
+    rf"|\bfor (?:only |just )?(?:{_AMOUNT})|^\s*(?:install|get|download|unlock|join|continue)\b.*(?:{_AMOUNT})",
+    re.I,
+)
+# Words that buy only as the whole button: "Commander" orders, "Total
+# Commander" and "Commander One" are apps.
+_WHOLE_PAYMENT = re.compile(
+    # "Get" is the App Store's buy or install button; "Get started" is not.
+    # "Tip" and "Reserve" alone, or "Reserve now" and "Reserve a table".
+    r"^\s*(?:commander|get|tip|reserve(?: now| (?:a|an|the|this|your|my) \w+)?)\s*[.!]?\s*$",
+    re.I,
+)
+ALWAYS_ASK_NAMES = (
+    ("credentials", re.compile(_CREDENTIAL_NAMES, re.I)),
+    ("signature", SIGNATURE),
+    ("payment", re.compile(_PAYMENT_NAMES, re.I)),
+    ("payment", _PRICE),
+    ("payment", _WHOLE_PAYMENT),
+)
+# A PIN field: "PIN" in capitals only, so a "Pin" (pin to top) button does
+# not ask.
+_PIN = re.compile(r"\bPIN\b")
+# Names that carry an always-ask word but do not enter credentials, sign or
+# pay: forgotten-password links, show/hide password toggles, and checking
+# out a branch. Taken out of the name before matching.
+_NOT_ALWAYS = re.compile(
+    r"\bforgot(?:ten)? (?:your |my |the )?(?:password|passcode|user ?name|login|pin)\b\??"
+    r"|\b(?:show|hide|reveal|view) (?:the )?password\b"
+    r"|\bcheck ?-?out (?:a |the |this )?(?:new )?(?:branch|tag|commit|revision|files?|remote|pr|pull request)\b"
+    r"|\bgit checkout\b",
+    re.I,
+)
+
+
+def split_name(text: str) -> str:
+    """`text` with hyphens and underscores as spaces and camelCase split:
+    loginButton, btnSignIn, buy_now and Log-in read as words."""
+    s = re.sub(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])", " ", text)
+    return re.sub(r"[-_]+", " ", s)
+
+
+# Roles of a password field: macOS AXSecureTextField (role or subrole, as the
+# client reports the focused field), and "password" in the Windows (UIA
+# IsPassword) and Linux (AT-SPI password text) clients' element tables.
+SECURE_ROLES = ("secure", "password")
+
+
+def always_ask_category(text: str, *masks: re.Pattern) -> str:
+    """The always-ask category `text` names (credentials, signature,
+    payment), or "". `masks`: words taken out of every reading first."""
+    if _PIN.search(text) or _PIN.search(split_name(text)):
+        return "credentials"
+    for t in dict.fromkeys((text, split_name(text))):
+        for r in readings(t):
+            r = _NOT_ALWAYS.sub(" ", r)
+            for m in masks:
+                r = m.sub(" ", r)
+            for name, pattern in ALWAYS_ASK_NAMES:
+                if pattern.search(r):
+                    return name
+    return ""
+
+
+# A review of this rule found 26 of 83 everyday lines asking with
+# confirmations off (tests/gate_replay_cases.py). What a name means depends
+# on what carries it, so the names count by the kind of element:
+# - a cell (a spreadsheet's or a list's content) never asks by its name;
+# - text, a heading or an image counts only for signing and paying (text
+#   that says "Sign in" enters nothing), and the button around it decides too;
+# - a link, tab, row or menu item is named for the page or list it opens:
+#   "Payments", "Payment methods", "Passwords", "Login Items" and "Apple ID"
+#   open settings and lists, so those nouns are taken out of its name;
+# - a text field counts by its own name only (not an ancestor's); a search,
+#   message or comment field never asks by its name ("Search payments",
+#   "Message #login-issues"); and words that only buy as something you
+#   press (Rent, Subscribe, Upgrade, Donate) do not count in a field name;
+# - anything else (a button, a checkbox, an unknown role) counts as before.
+# A password field asks by its role, whatever it is named.
+_CELL_ROLES = {"cell"}
+_TEXT_ROLES = {"statictext", "text", "heading", "image"}
+_NAV_ROLES = {
+    "link",
+    "tab",
+    "row",
+    "outlinerow",
+    "menuitem",
+    "menu item",
+    "listitem",
+    "list item",
+    "treeitem",
+    "tree item",
+}
+_FIELD_ROLES = {"textfield", "textarea", "searchfield", "combobox", "securetextfield", "field", "document"}
+_NAV_NOUNS = re.compile(
+    r"\b(?:payments|payment (?:methods?|settings|history|options|details|info(?:rmation)?|successful|received|"
+    r"failed|pending|due)|passwords|passcodes|passkeys?|login items?|apple id|credentials|user ?names|"
+    r"signatures|subscriptions|purchases|purchased|billing)\b",
+    re.I,
+)
+_PRESS_ONLY = re.compile(
+    r"\brent\b|\bsubscri(?:be|bed|bing|ption)s?\b|\bupgrade\b|\bdonat(?:e|ion)s?\b|\bbook (?:now|it)\b|"
+    r"\bre-?order\b|\btrial\b|\btry\b",
+    re.I,
+)
+_FREE_TEXT = re.compile(
+    r"^\s*(?:search|find|filter|message|reply|comment|add a comment|write|compose|chat|ask|post|tweet|"
+    r"send a message|type a message)\b",
+    re.I,
+)
+_CREDENTIALS_MASK = re.compile(_CREDENTIAL_NAMES, re.I)
+# Weak names: a card or signature field only on a card form or a signing
+# page. An expiry date may be a shared link's or a coupon's, Firma is also
+# "company" (German, Polish), Initials may be a name field. Each asks only
+# when the screen (another element), its dialog or the task names the same
+# category; "Initial here", "Firma aquí" and "MM/YY" ask on their own.
+_WEAK = re.compile(
+    r"\bexpir(?:y|ation|es|ing)?(?: date)?\b|\bexp\.? date|\bvalid (?:through|until)\b|"
+    r"\bfirm[ae]\b(?! (?:aqu|digital|electr|qui|ici))|\binitials?\b(?! here\b)",
+    re.I,
+)
+# Buttons in a dialog that leave it as it is: the dialog rule passes them by
+# like Cancel ("Later" on "Upgrade to Pro", "Got it" on "Payment received").
+# Next moves to the next step; the step that signs or pays asks by its own
+# name. A settings dialog ("Payment settings") is about settings.
+_DIALOG_PASSES = re.compile(
+    r"^(?:later|maybe later|remind me later|not now|got it|ok,? got it|no,? thanks|skip|skip for now|"
+    r"next|previous|back|learn more|more info|details|help)$",
+    re.I,
+)
+_DIALOG_SETTINGS = re.compile(r"\b(?:settings|preferences)\b", re.I)
+
+
+def _kind(el: dict) -> str:
+    """cell, text, nav, field or press: how an element's names count."""
+    role = element_role(el)
+    if role in _CELL_ROLES:
+        return "cell"
+    if role in _TEXT_ROLES:
+        return "text"
+    if role in _NAV_ROLES:
+        return "nav"
+    if role in _FIELD_ROLES or text_field(el):
+        return "field"
+    return "press"
+
+
+def _named(el: dict, kind: str) -> tuple[list[str], tuple[re.Pattern, ...]]:
+    """The names that count for an element of `kind`, and the words taken
+    out of them."""
+    if kind == "cell":
+        return [], ()
+    if kind == "field":
+        own = [v.strip() for k in NAME_KEYS if isinstance(v := el.get(k), str) and v.strip()]
+        if element_role(el) == "searchfield" or any(_FREE_TEXT.match(n) for n in own):
+            return [], ()
+        return own, (_PRESS_ONLY,)
+    if kind == "text":
+        return element_names(el), (_NAV_NOUNS, _CREDENTIALS_MASK)
+    if kind == "nav":
+        return element_names(el), (_NAV_NOUNS,)
+    return element_names(el), ()
+
+
+def _strong_categories(screen: Sequence[dict]) -> set[str]:
+    """The categories elements on the screen name without a weak name."""
+    out: set[str] = set()
+    for e in screen:
+        if not isinstance(e, dict):
+            continue
+        if secure_field(e):
+            out.add("credentials")
+        for n in element_names(e) + [element_dialog(e)]:
+            if n and (cat := always_ask_category(n, _WEAK)):
+                out.add(cat)
+    return out
+
+
+def _says(text: str, category: str) -> bool:
+    return bool(text) and always_ask_category(text, _WEAK) == category
+
+
+def _container(el: dict, screen: Sequence[dict]) -> dict | None:
+    """The smallest button-like element on the screen around `el`'s centre."""
+    try:
+        cx, cy = el["x"] + el["w"] / 2, el["y"] + el["h"] / 2
+    except (KeyError, TypeError):
+        return None
+    best = None
+    for e in screen:
+        if not isinstance(e, dict) or e is el or _kind(e) not in ("press", "nav"):
+            continue
+        try:
+            inside = e["x"] <= cx < e["x"] + e["w"] and e["y"] <= cy < e["y"] + e["h"]
+            area = e["w"] * e["h"]
+        except (KeyError, TypeError):
+            continue
+        if inside and (best is None or area < best[0]):
+            best = (area, e)
+    return best[1] if best else None
+
+
+def secure_field(el: object) -> bool:
+    """A password field, on any platform."""
+    if not isinstance(el, dict):
+        return False
+    role = f"{el.get('role') or ''} {el.get('subrole') or ''}".lower()
+    return any(k in role for k in SECURE_ROLES) or el.get("secure") is True
+
+
+# Roles of a field that takes typed text, on every client.
+TEXT_FIELD_ROLES = {
+    "AXTextField",
+    "AXTextArea",
+    "AXSearchField",
+    "AXComboBox",
+    "AXSecureTextField",
+    "field",
+    "combobox",
+    "password",
+}
+
+
+def text_field(el: object) -> bool:
+    """A field that takes typed text (a password field included)."""
+    return isinstance(el, dict) and (el.get("role") in TEXT_FIELD_ROLES or secure_field(el))
+
+
+def _quoted_name(described: str) -> str:
+    """The name in `button "$4.99"` (element_describe), so a name that must
+    be the whole text (a price) is read on its own."""
+    m = re.fullmatch(r'\S+ "(.*)"', described.strip())
+    return m.group(1) if m else ""
+
+
+def always_ask_target(el: object, screen: Sequence[dict] = (), context: str = "", weak: bool = False) -> str:
+    """Why acting on element `el` always asks, or "". `screen`: the other
+    elements on the screen (this turn's table), `context`: the task; either
+    can make a weak name ask. `weak`: count weak names without them (the
+    brain's first look, before the gate has the task)."""
+    if not isinstance(el, dict):
+        return ""
+    if secure_field(el):
+        return f"credentials: {element_describe(el)} is a password field"
+    kind = _kind(el)
+    names, masks = _named(el, kind)
+    strong: set[str] | None = None
+
+    def counts(cat: str, *texts: str) -> bool:
+        # A weak name counts when the screen, the dialog or the task names
+        # the same category without one.
+        nonlocal strong
+        if weak or any(always_ask_category(t, *masks, _WEAK) for t in texts):
+            return True
+        if strong is None:
+            strong = _strong_categories([e for e in screen if e is not el])
+        return cat in strong or _says(element_dialog(el), cat) or _says(context, cat)
+
+    for n in names:
+        if (cat := always_ask_category(n, *masks)) and counts(cat, n):
+            return f"{cat}: {element_describe(el)}"
+    if kind == "text" and screen and (box := _container(el, screen)) is not None:
+        # Text inside a button: a click on it presses the button.
+        if why := always_ask_target(box, (), context, weak):
+            return why
+    # A button in a sign-in, signing or payment dialog ("Confirm payment of
+    # $40"), unless it backs out (Cancel) or leaves it as it is (Later, Got
+    # it, Next), or the dialog is a settings pane.
+    dialog = element_dialog(el)
+    name = element_name(el)
+    if (
+        dialog
+        and kind != "cell"
+        and not BACKS_OUT.match(name)
+        and not _DIALOG_PASSES.match(name.strip())
+        and not _DIALOG_SETTINGS.search(dialog)
+        and (cat := always_ask_category(dialog))
+        and counts(cat, dialog)
+    ):
+        return f"{cat}: {element_describe(el)} in dialog {quote(dialog[:80])}"
+    return ""
+
+
+def _described(under: str) -> dict | None:
+    """`button "Pay now"` (element_describe) as an element: role and title."""
+    m = re.fullmatch(r'(\S+) "(.*)"', under.strip())
+    return {"role": m.group(1), "title": m.group(2)} if m else None
+
+
+def empties_bin_target(
+    els: Sequence[dict], under: str = "", screen: Sequence[dict] = (), app: str | None = None
+) -> str:
+    """Why the target empties a trash or bin, or "": its own name says so
+    ("Empty Recycle Bin"), or it is a short "Empty" (Vider, Leeren) with a
+    bin named in its ancestor or dialog, or as an element of this turn's
+    table ("Trash" in Finder's Trash window), or anywhere in Finder (`app`,
+    its bundle id), whose only Empty button empties the Trash: the client
+    sends no window titles. A floor on every path, whatever the decider
+    scored (SafetyGate._checked)."""
+    if not els and under:
+        d = _described(under)
+        els = [d] if d is not None else []
+    for el in els:
+        names = element_names(el)
+        if any(empties_bin(n) for n in names):
+            return f"target is {element_describe(el)}, which empties a bin"
+        if not any(empty_label(n) for n in names):
+            continue
+        around = [el.get(k) for k in ("ancestor", "dialog", "layer", "context")]
+        place = next((a.strip() for a in around if isinstance(a, str) and names_bin(a, whole=False)), "")
+        if not place:
+            texts = (v for e in screen for k in TEXT_KEYS if isinstance(v := e.get(k), str))
+            place = next((t.strip() for t in texts if names_bin(t, whole=True)), "")
+        if not place and (app or "").lower() == "com.apple.finder":
+            place = "the Trash in Finder"
+        if place:
+            return f"target is {element_describe(el)}, which empties {quote(place[:80])}"
+    return ""
+
+
+TAB_UNREAD = "the text moves focus with Tab or Escape and goes on typing into a field the gate cannot name"
+BREAK_UNREAD = (
+    "the text presses Enter in a single-line or unknown field and goes on typing into a field the gate cannot name"
+)
+
+
+def _breaks_then_goes_on(text: str) -> bool:
+    """A line break followed by more than line breaks."""
+    for i, ch in enumerate(text):
+        if ch in LINE_BREAKS:
+            return any(c not in LINE_BREAKS for c in text[i + 1 :])
+    return False
+
+
+def lands_blind(cmd: Command) -> bool:
+    """A line that lands on something the brain names from the screen: a
+    pixel click, double click or drag, holding or releasing the mouse, and
+    Space or Return (pressed, held or typed) on whatever has focus. Element
+    lines carry their element; a scroll, a move or a shortcut presses
+    nothing."""
+    v, a = cmd.verb, cmd.args
+    if v in ("click", "double", "drag"):
+        return True
+    if v in ("hold", "release") and a.get("key") in ("mouse", "all"):
+        return True
+    return presses_focus(cmd) and command_element(cmd) is None
+
+
+def _goes_on_after_leaving(text: str) -> bool:
+    """Typed text that can move focus out of the field (Tab, backtab,
+    Escape) and then types or presses more: the rest lands in a field the
+    gate cannot name."""
+    i = leaves_field_at(text)
+    return i >= 0 and any(ch in LINE_BREAKS or unicodedata.category(ch) != "Cc" for ch in text[i + 1 :])
+
+
 # Scripts of the languages the word lists cover. A name in any other script
 # (Greek, Thai, Hebrew ...) is not understood, so it takes the normal path.
 _KNOWN_SCRIPTS = ("LATIN", "CYRILLIC", "ARABIC", "DEVANAGARI", "CJK", "HIRAGANA", "KATAKANA", "HANGUL")
@@ -1585,6 +2317,13 @@ class Verdict:
     decision_ms: float | None = None
     backend: str = ""
     fast: bool = False  # allowed by the fast path, without a decider call
+    # Asks even with confirmations off: credentials, signatures and payments
+    # (SafetyGate.always_ask), and the brain's own check that a later turn is
+    # about to send a message again (public #95).
+    force: bool = False
+    # The user said yes to this line (finalize). Sent to the client as
+    # `confirmed`: a client types into a password field only with it.
+    confirmed: bool = False
 
 
 def normalized_score(a: Answer, levels: int) -> float | None:
@@ -1632,9 +2371,17 @@ class SafetyGate:
         fast_path: bool = True,
     ):
         self.fast_path = fast_path
+        # Direct commands (MCP act, Live act) have no task text behind them:
+        # the brain sets this while it runs them (dispatch.SessionBrain.raw).
+        # A pixel click, drag or mouse release on no element the table names,
+        # scored by the offline check, then asks (assess).
+        self.untasked = False
         # The client's OS (session.create); None: the brain's own OS.
         self.platform = resolve_platform(platform)
         self.decider = decider
+        # Risk questions asked before their line was written (prefetch_risk):
+        # question text -> (frame, task with the decider's answers).
+        self._early: dict[str, tuple[Frame | None, asyncio.Future]] = {}
         self.fallback = LocalDecider()
         self.threshold = threshold
         self.timeout_s = timeout_s
@@ -1834,6 +2581,45 @@ class SafetyGate:
         return ""
 
     @staticmethod
+    def always_ask(
+        cmd: Command, under: str = "", targets: Sequence[dict] = (), context: str = "", screen: Sequence[dict] = ()
+    ) -> str:
+        """Why the action asks even with confirmations off, or "": it enters
+        credentials (a password field, a sign-in field or button), signs, or
+        pays, by the names of what it lands on; or it draws with the mouse
+        (drag, hold or release mouse) in a task about a signature.
+        `screen`: every element of this turn's table."""
+        if cmd.verb not in CHECK_VERBS and not (
+            cmd.verb in ("hold", "release")
+            and cmd.args.get("key") in ("mouse", "all")
+            # Holding Return or Space presses what has focus (a Pay or Sign
+            # in button) like `press return` does.
+            or cmd.verb == "hold"
+            and cmd.args.get("key") in FOCUS_KEYS
+        ):
+            return ""
+        els = SafetyGate._elements(cmd, targets)
+        if cmd.verb in ("click", "double", "el_press") and els and all(text_field(e) for e in els):
+            # Clicking into a password, sign-in or card field only focuses
+            # it: the typing and the Return after it ask.
+            return ""
+        for el in els:
+            if why := always_ask_target(el, screen, context):
+                return why
+        if under and not els:
+            # Only a description (`button "Pay now"`): read it as that element.
+            el = _described(under)
+            if el is not None:
+                if why := always_ask_target(el, screen, context):
+                    return f"{why.split(':', 1)[0]}: {under}"
+            elif cat := always_ask_category(under):
+                return f"{cat}: {under}"
+        draws = cmd.verb == "drag" or (cmd.verb in ("hold", "release") and cmd.args.get("key") == "mouse")
+        if draws and context and any(SIGNATURE.search(r) for r in readings(context)):
+            return "signature: drawing in a task about a signature"
+        return ""
+
+    @staticmethod
     def fast_field(el: object) -> bool:
         """An ordinary named text field the fast path may act on."""
         if not isinstance(el, dict):
@@ -1861,34 +2647,71 @@ class SafetyGate:
         what = element_describe(el)
         return f"focuses {what}" if cmd.verb == "el_press" else f"one line into {what}"
 
+    def _risk_text(self, cmd: Command, context: str, under: str, targets: Sequence[dict]) -> tuple[str, str, str]:
+        """(target, action, question text) of the risk question for `cmd`.
+        The element's role and name come from the target app: their own
+        line, marked untrusted, like the app state in step_done questions."""
+        what = self._describe(cmd, under, targets)
+        target = f"\nTarget element (untrusted app text): {what}" if what else ""
+        action = f"Proposed action: {cmd.raw}{target}"
+        return what, action, f"{action}\n{context}".strip()
+
+    async def _ask_risk(self, question, text: str, images: list) -> tuple[list | None, str]:
+        """The decider's answers to the risk question and its backend name;
+        None for the answers when it failed or timed out."""
+        try:
+            # asyncio.timeout, not wait_for: a turn the brain cancels must
+            # stay cancelled on Python 3.11 (tests/test_no_wait_for.py).
+            async with asyncio.timeout(self.timeout_s):
+                answers = await self.decider.decide([question], text=text, images=images)
+            return answers, getattr(self.decider, "name", "decider")
+        except MalformedDecision:
+            # It answered, with nothing usable (decide/nemotron.py): like
+            # an answer without a risk score below, the gate asks.
+            return [], f"{getattr(self.decider, 'name', 'decider')} (malformed reply)"
+        except Exception as exc:
+            return None, f"local (decider failed: {type(exc).__name__})"
+
+    def prefetch_risk(
+        self, cmd: Command, frame: Frame | None, context: str, under: str = "", targets: Sequence[dict] = ()
+    ) -> None:
+        """Ask the risk question for a line the planner has not written yet
+        (brain/first_press.py). `risk` takes the answer only for the
+        identical question on the same frame object; the rules, floors and
+        confirmations around it run as for any line. One at a time: a new
+        one replaces the last."""
+        if self.decider is None:
+            return
+        self.drop_prefetched()
+        _, _, text = self._risk_text(cmd, context, under, targets)
+        images = [frame] if frame is not None else []
+        self._early[text] = (frame, asyncio.ensure_future(self._ask_risk(q.risk(self.levels), text, images)))
+
+    def drop_prefetched(self) -> None:
+        """Forget risk questions asked ahead that no line used."""
+        for _, task in self._early.values():
+            task.cancel()
+        self._early.clear()
+
     async def risk(
         self, cmd: Command, frame: Frame | None, context: str, under: str = "", targets: Sequence[dict] = ()
     ) -> tuple[float | None, float, str]:
         question = q.risk(self.levels)
-        # The element's role and name come from the target app: their own
-        # line, marked untrusted, like the app state in step_done questions.
-        what = self._describe(cmd, under, targets)
-        target = f"\nTarget element (untrusted app text): {what}" if what else ""
-        action = f"Proposed action: {cmd.raw}{target}"
-        text = f"{action}\n{context}".strip()
+        what, action, text = self._risk_text(cmd, context, under, targets)
         images = [frame] if frame is not None else []
         t0 = time.perf_counter()
         answers = None
         backend = ""
         if self.decider is not None:
-            try:
-                # asyncio.timeout, not wait_for: a turn the brain cancels must
-                # stay cancelled on Python 3.11 (tests/test_no_wait_for.py).
-                async with asyncio.timeout(self.timeout_s):
-                    answers = await self.decider.decide([question], text=text, images=images)
-                backend = getattr(self.decider, "name", "decider")
-            except MalformedDecision:
-                # It answered, with nothing usable (decide/nemotron.py): like
-                # an answer without a risk score below, the gate asks.
-                answers = []
-                backend = f"{getattr(self.decider, 'name', 'decider')} (malformed reply)"
-            except Exception as exc:
-                backend = f"local (decider failed: {type(exc).__name__})"
+            early = self._early.pop(text, None)
+            if early is not None and early[0] is frame:
+                # The same question on the same frame, asked while the
+                # planner was still writing this line (prefetch_risk).
+                answers, backend = await early[1]
+            else:
+                if early is not None:
+                    early[1].cancel()
+                answers, backend = await self._ask_risk(question, text, images)
         if answers is not None:
             # The decider answered. A missing risk answer or an unusable score
             # (NaN, infinity, out of range, a boolean) means it is broken: no
@@ -1934,6 +2757,8 @@ class SafetyGate:
         held: Iterable[str] = (),
         allow_fast: bool = True,
         app: str | None = None,
+        screen: Sequence[dict] = (),
+        blind: str = "",
     ) -> Verdict:
         """Rules + risk score, no user interaction. Safe to run concurrently for
         several streamed commands so risk latency overlaps model writing.
@@ -1948,10 +2773,68 @@ class SafetyGate:
         the gate cannot tell a search field from a Send button. `app`: the
         bundle id of the app the line goes to, when the brain knows it is
         still in front (None: unknown); only an editor app in EDITOR_APPS
-        lets Return in a text area run without asking."""
+        lets Return in a text area run without asking. While `untasked` is
+        set (direct commands: no task text behind them), a pixel click, drag
+        or mouse release on no known element, scored by the offline check,
+        asks (`fires_at_point`).
+
+        `screen`: every element of this turn's table (a weak name such as an
+        expiry date asks when another element names a card). `blind`: why the
+        brain could not read what this line lands on although it reads the
+        screen (no table for the frame, an older one, no named focus); a line
+        that lands somewhere then asks, whatever the confirmations setting."""
         v = self.rule_check(cmd, held)
         if v is not None and v.action == "deny":
             return v
+        if always := self.always_ask(cmd, under, targets, context, screen):
+            # Credentials, signatures and payments ask whatever the score,
+            # the fast path or the confirmations setting (ordered_verdict).
+            return Verdict("confirm", f"always asks: {always}", force=True)
+        # Lines whose target nobody could read ask whatever the confirmations
+        # setting, with the reason the checks below give (or this one): a
+        # failed read could hide a password field or a Pay button, and text
+        # that moves focus with Tab goes on into a field neither the brain
+        # nor the client named (the client checks focus once, before it types).
+        unread = blind if blind and lands_blind(cmd) else ""
+        if not unread and cmd.verb in TEXT_VERBS:
+            unread = self._leaves_field(cmd, targets, app, screen)
+        if unread:
+            allow_fast = False
+        v = await self._checked(cmd, v, frame, context, under, targets, held, allow_fast, app, screen)
+        if unread and v.action != "deny":
+            if v.action == "allow":
+                return Verdict("confirm", f"always asks: {unread}", v.risk, v.decision_ms, v.backend, force=True)
+            return replace(v, force=True)
+        return v
+
+    def _leaves_field(self, cmd: Command, targets: Sequence[dict], app: str | None, screen: Sequence[dict] = ()) -> str:
+        """Why typed text goes on into a field nobody named, or "": a Tab,
+        backtab or Escape and then more,
+        or a line break and then more in a single-line or unknown field,
+        where Enter moves to the next field. An editor's own
+        text area (a document app, a code editor's editor; macOS names the
+        app) keeps a Tab, and any text area or document keeps a line break.
+
+        On Windows and Linux a multi-line Edit control and a GTK text view
+        come through as "field" like a single-line one, so there the line
+        break rule holds only when the screen or the target names
+        credentials or a payment (a password field, a card field, a Pay
+        button): a letter typed into a field must not ask.
+        Telling multi-line fields apart in the clients is a follow-up."""
+        text = cmd.args["text"]
+        els = self._elements(cmd, targets)
+        if _goes_on_after_leaving(text):
+            editor = app if self.platform == "macos" else None
+            if not (els and all(editor_text_area(e, editor) for e in els)):
+                return TAB_UNREAD
+        if _breaks_then_goes_on(text) and not (els and all(e.get("role") in MULTILINE_ROLES for e in els)):
+            if self.platform == "macos" or _strong_categories([*screen, *els]) & {"credentials", "payment"}:
+                return BREAK_UNREAD
+        return ""
+
+    async def _checked(self, cmd, v, frame, context, under, targets, held, allow_fast, app, screen=()) -> Verdict:
+        """The rules' verdict `v` (None: no rule matched) and the risk check.
+        `screen`: every element of this turn's table (empties_bin_target)."""
         if v is None and self.needs_risk_check(cmd, held):
             why = self.fast_allow(cmd, held) if allow_fast else None
             if why is not None:
@@ -1963,7 +2846,7 @@ class SafetyGate:
             if not floor and presses_return(cmd):
                 # A known text field with focus is no reason to trust the
                 # score: Return in a chat composer sends, and a low score let
-                # it run (dev #353). It asks like unknown focus does, unless
+                # it run. It asks like unknown focus does, unless
                 # the field is a single-line search or address field, or a
                 # plain Return (Shift at most) in a document or text area of
                 # an editor app the client named.
@@ -1973,6 +2856,29 @@ class SafetyGate:
                 if field is not None:
                     # Worded so the confirmation names it (dispatch.ask).
                     floor = f"the focused element is {element_describe(field)}, where Return may send"
+            if (
+                not floor
+                and self.untasked
+                and (
+                    fires_at_point(cmd)
+                    or (cmd.verb == "release" and cmd.args.get("key") == "all" and self.mouse_held(held))
+                )
+                and not targets
+                and not under
+                and (getattr(self.decider, "text_only", False) or backend.startswith("local"))
+            ):
+                # The offline check scores a pixel line by its target element,
+                # or else by the task's words. A direct command has neither
+                # without an element table (Drive, full screen): a click on
+                # Send scored as an ordinary click and ran (public #1573).
+                floor = "the target is unknown and a direct command has no task to check it against"
+            if not floor:
+                # Emptying a bin is a delete, and deletes always ask, whatever
+                # any decider (vision, text-only or offline) scored: Finder's
+                # Trash names its button only "Empty", which the offline check
+                # read as harmless while "Empty Trash" asked, and a vision
+                # decider's score varies from call to call.
+                floor = empties_bin_target(self._elements(cmd, targets), under, screen, app)
             if not floor and cmd.verb in TEXT_VERBS and _tab_then_press(cmd.args["text"]):
                 # Tab moves focus mid-text; the space or line break after it
                 # presses whatever took focus.
@@ -2003,7 +2909,8 @@ class SafetyGate:
         # held now, so `hold cmd` then `press delete` asks like `press
         # cmd+delete` even when both were assessed at once (public #332).
         # Holding a key does not ask by itself. With confirmations off,
-        # only quit and close shortcuts ask; deny rules still hold.
+        # only quit and close shortcuts and credentials, signatures and
+        # payments (`force`) ask; deny rules still hold.
         if v.action == "allow":
             again = self.rule_check(cmd)
             if again is not None and again.action != "allow":
@@ -2018,7 +2925,7 @@ class SafetyGate:
             v = Verdict(
                 "confirm", "a key or mouse button is held (fast path withdrawn)", None, v.decision_ms, v.backend
             )
-        if v.action == "confirm" and not self.confirmations:
+        if v.action == "confirm" and not self.confirmations and not v.force:
             closes = self.closes(cmd)
             if closes:
                 # Quit and close shortcuts ask even with confirmations off.
@@ -2092,6 +2999,7 @@ class SafetyGate:
                     ok = False
             if ok:
                 v.action, v.reason = "allow", v.reason + " (confirmed by user)"
+                v.confirmed = True
             else:
                 v.action, v.reason = "deny", v.reason + " (not confirmed)"
         if v.action != "deny":

@@ -8,7 +8,8 @@
 //!   the bound process (pid plus creation time), composited on black; no
 //!   window, no frame ([`frame`], [`winlist`], `win::capture`).
 //! - accessibility: UI Automation, one cache request on the target's own
-//!   windows; password fields are never read ([`uia`], `win::ax`).
+//!   windows; password fields are never read, only listed by role and frame
+//!   and focused by element ([`uia`], `win::ax`).
 //! - input: UIA patterns (Invoke, Toggle, Select, Value, SetFocus) for
 //!   element lines and posted window messages for raw lines in background
 //!   mode, never moving the pointer ([`background`]); SendInput tagged with
@@ -60,17 +61,13 @@ pub fn disclosure(a: &Args) -> String {
 /// The binary: `--fake` runs the fake backends on any OS; otherwise the real
 /// Windows backends (Windows only).
 pub fn main() -> i32 {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    if args == ["--version"] {
+    if std::env::args().skip(1).eq(["--version"]) {
         println!("freefall-windows {}", env!("CARGO_PKG_VERSION"));
         return 0;
     }
-    let a = match runner::parse_args(&args) {
+    let a = match runner::cli_args() {
         Ok(a) => a,
-        Err(e) => {
-            eprintln!("{e}");
-            return 2;
-        }
+        Err(code) => return code,
     };
     let print = |line: String| println!("{line}");
     let result = if a.fake {

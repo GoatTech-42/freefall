@@ -4,10 +4,11 @@ what live mode would post."""
 from __future__ import annotations
 
 import sys
+import unicodedata
 from dataclasses import dataclass, field
 
 from ..commands import Command
-from .keys import KEY_CODES, MODIFIERS, flags_for
+from .keys import KEY_CODES, MODIFIERS, flags_for, normalize_key
 from .mapping import Mapping
 
 
@@ -47,8 +48,9 @@ class OSEvent:
         if self.kind == "scroll":
             return f"scroll({self.x:.1f},{self.y:.1f} dx={self.dx} dy={self.dy})"
         if self.kind == "unicode":
-            t = self.text or ""
-            return f"unicode({t[:40]!r}{'...' if len(t) > 40 else ''})"
+            # Printed (posted:, released:): a chunk of typed text, so its length only.
+            n = len(self.text or "")
+            return f"unicode({n} char{'' if n == 1 else 's'})"
         if self.kind == "sleep":
             return f"sleep({self.ms}ms)"
         return self.kind
@@ -77,6 +79,73 @@ class HeldState:
 # Pixels per scroll "line" in the screenshot space the model sees.
 SCROLL_PX_PER_LINE = 40
 TYPE_CHUNK = 20  # CGEventKeyboardSetUnicodeString handles up to 20 UTF-16 units
+_JOINER = "\u200d"
+_VARIATION = {"\ufe0e", "\ufe0f"}
+_SKIN_TONES = range(0x1F3FB, 0x1F400)
+_REGIONAL = range(0x1F1E6, 0x1F200)
+
+
+def _units(text: str) -> int:
+    """UTF-16 code units, what CGEventKeyboardSetUnicodeString counts."""
+    return sum(2 if ord(ch) > 0xFFFF else 1 for ch in text)
+
+
+def _clusters(text: str) -> list[str]:
+    """Split into the glyphs the client draws: an accent stays with its base,
+    an emoji with its joiner, tone or variation selector, and two regional
+    indicators are one flag."""
+    out: list[str] = []
+    i, n = 0, len(text)
+    while i < n:
+        j = i + 1
+        while j < n:
+            ch = text[j]
+            if (
+                ch == _JOINER
+                or ch in _VARIATION
+                or ord(ch) in _SKIN_TONES
+                or unicodedata.combining(ch)
+                or text[j - 1] == _JOINER
+            ):
+                j += 1
+                continue
+            break
+        if j == i + 1 and ord(text[i]) in _REGIONAL and i + 1 < n and ord(text[i + 1]) in _REGIONAL:
+            j = i + 2
+        out.append(text[i:j])
+        i = j
+    return out
+
+
+def type_chunks(text: str, limit: int = TYPE_CHUNK) -> list[str]:
+    """The chunks one `type` posts: at most `limit` UTF-16 units each, cut
+    between glyphs so no emoji or accented letter arrives in two halves."""
+    out: list[str] = []
+    current: list[str] = []
+    used = 0
+    for cluster in _clusters(text):
+        size = _units(cluster)
+        if size > limit:
+            # One glyph the client cannot post whole: split it at the limit.
+            if current:
+                out.append("".join(current))
+                current, used = [], 0
+            for ch in cluster:
+                units = _units(ch)
+                if used + units > limit and current:
+                    out.append("".join(current))
+                    current, used = [], 0
+                current.append(ch)
+                used += units
+            continue
+        if used + size > limit and current:
+            out.append("".join(current))
+            current, used = [], 0
+        current.append(cluster)
+        used += size
+    if current:
+        out.append("".join(current))
+    return out
 
 
 def plan_events(cmd: Command, mapping: Mapping | None, held: HeldState) -> list[OSEvent]:
@@ -127,11 +196,7 @@ def plan_events(cmd: Command, mapping: Mapping | None, held: HeldState) -> list[
         return [OSEvent("mouse_move", x, y, flags=f), OSEvent("scroll", x, y, dx=lines_x, dy=lines_y, flags=f)]
 
     if v == "type":
-        text = a["text"]
-        evs = []
-        for i in range(0, len(text), TYPE_CHUNK):
-            evs.append(OSEvent("unicode", text=text[i : i + TYPE_CHUNK], flags=f))
-        return evs
+        return [OSEvent("unicode", text=chunk, flags=f) for chunk in type_chunks(a["text"])]
 
     if v == "press":
         keys = a["keys"]
@@ -185,6 +250,21 @@ def plan_events(cmd: Command, mapping: Mapping | None, held: HeldState) -> list[
     return []  # say, done, note, task, inspect: no OS input
 
 
+def sync_held(held: HeldState, names: list[str]) -> None:
+    """Seed `held` from what the client reports down (client.state `held`).
+    The Mac client names a mouse button `mouse_<button>`; the Windows and
+    Linux clients say ctrl, alt and win. Buttons go to the button slot, keys
+    are named as the brain names them, and a name the brain does not know is
+    left out: the client lets go of its own keys on `release all`."""
+    held.keys, held.button = [], None
+    for name in names:
+        k = name.strip().lower()
+        if k.startswith("mouse"):
+            held.button = k.removeprefix("mouse").lstrip("_") or "left"
+        elif (key := normalize_key(k)) and key not in held.keys:
+            held.keys.append(key)
+
+
 def release_all(held: HeldState) -> list[OSEvent]:
     evs = []
     if held.button:
@@ -192,5 +272,6 @@ def release_all(held: HeldState) -> list[OSEvent]:
         held.button = None
     while held.keys:
         k = held.keys.pop()
-        evs.append(OSEvent("key_up", keycode=KEY_CODES[k], key=k, flags=held.flags))
+        if k in KEY_CODES:  # letting go never fails on a name it does not know
+            evs.append(OSEvent("key_up", keycode=KEY_CODES[k], key=k, flags=held.flags))
     return evs

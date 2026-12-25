@@ -23,7 +23,9 @@ from pathlib import Path
 from websockets.asyncio.server import serve as listen
 from websockets.exceptions import ConnectionClosed, InvalidMessage, InvalidUpgrade
 
-from .dispatch import DryRunOnly, MissingKey
+from ..config import ConfigError
+from ..redact import redact
+from . import session as session_mod
 from .session import Session
 
 
@@ -130,7 +132,8 @@ class Hub:
         if ws.request.path != "/v1/session":
             await ws.close(1008, "expected /v1/session")
             return
-        s = Session(self.cfg, ws, task_ids=self.task_ids)
+        # The task path loads once session.created is out (Session.create).
+        s = Session(self.cfg, ws, task_ids=self.task_ids, defer_task_path=True)
         try:
             async with asyncio.timeout(10):
                 raw = await ws.recv()
@@ -154,10 +157,14 @@ class Hub:
             async for msg in ws:
                 try:
                     await s.receive(msg)
-                except DryRunOnly as exc:
+                except session_mod.DryRunOnly as exc:
                     await s.emit("error", code="dry_run_only", message=str(exc))
-                except MissingKey as exc:
+                except session_mod.MissingKey as exc:
                     await s.emit("error", code="missing_key", message=str(exc))
+                except ConfigError as exc:
+                    # A model spec no request can use (public #2487): say what to
+                    # fix, instead of the bad_event below and a client timeout.
+                    await s.emit("error", code="bad_config", message=redact(str(exc)))
                 except (
                     ValueError,
                     TypeError,
@@ -285,7 +292,7 @@ def ws_logger() -> logging.Logger:
     return log
 
 
-async def serve(host, port, cfg):
+async def serve(host, port, cfg, on_listening=None):
     hub = Hub(cfg, owner_token=take_owner_token())
     path = socket_path(port)
     async with listen(hub.websocket, host, port, max_size=8 << 20, origins=[None], logger=ws_logger()):
@@ -295,6 +302,10 @@ async def serve(host, port, cfg):
             control = await asyncio.start_unix_server(hub.control, path)
         async with control:
             try:
+                # Only now is the port really ours: saying so earlier printed
+                # "listening" before a port already in use failed the bind (#1048).
+                if on_listening is not None:
+                    on_listening()
                 await asyncio.Future()
             finally:
                 # Before the control server closes: it would wait for them.

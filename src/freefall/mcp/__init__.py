@@ -53,6 +53,9 @@ class Decision(BaseModel):
     levels: int | None = Field(None, ge=2, le=10)
 
 
+QUERY_TIMEOUT = 10.0
+
+
 class Bridge:
     def __init__(self):
         self.local = None
@@ -93,10 +96,17 @@ class Bridge:
             request = dict(op=op, **args)
             if token is not None:
                 request["token"] = token
+            # A mutating request may wait for the user. Bound only read-only queries.
+            deadline = asyncio.timeout(QUERY_TIMEOUT if op in {"observe", "tasks", "task_status"} else None)
             try:
-                writer.write(json.dumps(request).encode() + b"\n")
-                await writer.drain()
-                response = json.loads(await reader.readline())
+                async with deadline:
+                    writer.write(json.dumps(request).encode() + b"\n")
+                    await writer.drain()
+                    response = json.loads(await reader.readline())
+            except TimeoutError as exc:
+                if deadline.expired():
+                    raise TimeoutError("Brain control query timed out") from exc
+                raise
             finally:
                 writer.close()
             if token is not None and response.get("error") == "unauthorized":
@@ -150,7 +160,11 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         decider: str | None = None,
     ) -> dict:
         """Start a task in `mode`, or in the app's current mode (Background by default; dry-run
-        without the app). Poll freefall_task_status with task_id. Drive needs explicit app consent."""
+        without the app). Poll freefall_task_status with task_id. Drive needs explicit app consent.
+        A task list: `text` with one numbered or bulleted line per task (two or more) runs them
+        one after another, each checked and confirmed on its own; `list` holds every task_id.
+        A failed task stops the list unless a line says "keep going if one fails"; the tasks
+        that did not start end "stopped" with a note. While a task runs this refuses as busy."""
         return await bridge.call("run_task", text=text, mode=mode, provider=provider, decider=decider)
 
     @m.tool()
@@ -172,7 +186,9 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
 
     @m.tool()
     async def freefall_act(lines: list[str]) -> list[str]:
-        """Run validated command lines in order through safety in the current mode. Coordinates are JPEG pixels."""
+        """Run validated command lines in order through safety in the current mode. Coordinates are
+        JPEG pixels. At most 12 lines per call (the shared act cap); a longer batch is refused
+        whole and no line runs."""
         return await bridge.call("act", lines=lines)
 
     @m.tool()

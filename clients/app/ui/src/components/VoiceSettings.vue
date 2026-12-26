@@ -164,9 +164,10 @@ onBeforeUnmount(() => {
   </div>
   <h2 class="grph">{{ t('stt.models') }}</h2>
   <p v-if="noModels" class="mute sm">{{ t('stt.no_models') }}</p>
-  <template v-else>
+  <p v-else-if="!speech && !problem" class="mute sm">{{ t('brain.checking') }}</p>
+  <template v-else-if="speech">
     <p class="mute sm">{{ t('stt.models.hint') }}</p>
-    <ul v-if="speech" class="grp panel gap-tm" data-testid="speech-models">
+    <ul class="grp panel gap-tm" data-testid="speech-models">
       <li v-for="[id] in speech.models" :key="id" class="opt" :data-model="id">
         <span class="grow">{{ NAMES[id] ?? id }}<small>{{ t('stt.about.' + id.replace(':', '-')) }}</small><small>{{ state(id) }}</small></span>
         <button v-if="id in progress" type="button" class="btn" data-action="cancel" @click="api.speechCancel()">{{ t('stt.cancel') }}</button>

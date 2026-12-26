@@ -163,6 +163,13 @@ describe('SettingsView', () => {
     expect(api.speechRemove).toHaveBeenCalledWith('whisper:small')
     w.unmount()
   })
+  it('offers no download before the brain has answered', async () => {
+    const { w } = mountIt('voice', { speechStatus: vi.fn(() => new Promise<never>(() => {})) })
+    await flushPromises()
+    expect(w.text()).toContain('Checking…')
+    expect(w.text()).not.toContain('Download one')
+    w.unmount()
+  })
   it('says when the brain cannot run local speech models', async () => {
     const { w } = mountIt('voice', { speechStatus: vi.fn(async () => ({ runtime: { state: 'needs-runtime' }, models: [] })) })
     await flushPromises()

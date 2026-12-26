@@ -233,13 +233,19 @@ final class FakeSink: PCMSink {
     // MARK: Cloud voice, streamed
 
     /// A fetch that yields `chunks` one by one, waiting `gap` between them.
-    static func slowFetch(_ chunks: [Data], gap: UInt64 = 40_000_000, requests: Box<[URLRequest]>) -> OpenAISpeech.Fetch {
+    /// With `open`, it holds everything after the first chunk until the test
+    /// sets `open.value`: the test sees the stream half done on any runner.
+    static func slowFetch(_ chunks: [Data], gap: UInt64 = 40_000_000, requests: Box<[URLRequest]>,
+                          open: Box<Bool>? = nil) -> OpenAISpeech.Fetch {
         { req in
             requests.value.append(req)
             return AsyncThrowingStream { c in
                 let t = Task {
-                    for ch in chunks {
+                    for (i, ch) in chunks.enumerated() {
                         try? await Task.sleep(nanoseconds: gap)
+                        if i > 0, let open {
+                            while !open.value && !Task.isCancelled { try? await Task.sleep(nanoseconds: 5_000_000) }
+                        }
                         if Task.isCancelled { break }
                         c.yield(ch)
                     }
@@ -252,7 +258,9 @@ final class FakeSink: PCMSink {
 
     final class Box<T> { var value: T; init(_ v: T) { value = v } }
 
-    func waitUntil(_ cond: () -> Bool, timeout: Double = 2) async {
+    /// Only a guard against a hang: it ends as soon as `cond` holds, so a
+    /// loaded runner makes a test slower, never red.
+    func waitUntil(_ cond: () -> Bool, timeout: Double = GuideTests.lineEndTimeout) async {
         let end = Date().addingTimeInterval(timeout)
         while !cond() && Date() < end { try? await Task.sleep(nanoseconds: 10_000_000) }
     }
@@ -283,13 +291,16 @@ final class FakeSink: PCMSink {
     @Test func cloudVoiceStreamsAndStartsOnTheFirstChunk() async throws {
         let sink = FakeSink()
         let reqs = Box<[URLRequest]>([])
+        let open = Box(false)
         let chunk = Data(repeating: 1, count: 4_800)
         let tts = OpenAISpeech(key: "sk-test-123", voice: "nova", rate: 0.5, sink: sink,
-                               fetch: Self.slowFetch([chunk, chunk, chunk, Data([1, 2, 3])], requests: reqs))
+                               fetch: Self.slowFetch([chunk, chunk, chunk, Data([1, 2, 3])], requests: reqs, open: open))
         tts.speak("Search is at the top.")
         await waitUntil { !sink.chunks.isEmpty }
-        // Playing before the stream is done: only the first chunk so far.
+        // Playing before the stream is done: the fetch holds the rest until
+        // `open`, so only the first chunk so far, however slow the runner.
         #expect(sink.chunks.count < 4)
+        open.value = true
         await waitUntil { sink.chunks.count == 4 }
         #expect(sink.chunks.map(\.count) == [4_800, 4_800, 4_800, 2])  // the odd tail byte is dropped
         let req = try #require(reqs.value.first)

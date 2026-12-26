@@ -11,7 +11,9 @@ import Testing
 @Suite(.serialized) struct FlightDispatchTests {
     static let display = DisplayGeometry(id: 1, x: 0, y: 0, widthPt: 1512, heightPt: 982, scale: 1)
 
-    func waitUntil(_ timeout: Double = 2, _ cond: () -> Bool) async {
+    /// Only a guard against a hang: it ends as soon as `cond` holds, so a
+    /// loaded runner makes a test slower, never red.
+    func waitUntil(_ timeout: Double = 30, _ cond: () -> Bool) async {
         let end = Date().addingTimeInterval(timeout)
         while !cond() && Date() < end { try? await Task.sleep(nanoseconds: 5_000_000) }
     }
@@ -56,8 +58,11 @@ import Testing
     @MainActor @Test func clickRunsWhileTheCompanionIsStillFlying() async throws {
         let (s, overlay) = session()
         overlay.model.advance(pointer: .zero)
-        var done: [(line: String, out: ExecOutcome, flying: Bool, at: Double)] = []
-        s.events.commandDone = { c, out in done.append((c.line, out, overlay.model.flight != nil, BuddyModel.now)) }
+        // At the click: the flight in the model, and the callbacks it holds for its landing.
+        var done: [(line: String, out: ExecOutcome, flying: Bool, held: Int, at: Double)] = []
+        s.events.commandDone = { c, out in
+            done.append((c.line, out, overlay.model.flight != nil, overlay.model.landing.count, BuddyModel.now))
+        }
 
         let ready = BuddyModel.now
         s.queue = [WireCommand(cmdID: "c1", line: "click 900 500", frameSeq: 1, mode: "dry-run")]
@@ -69,7 +74,10 @@ import Testing
         let first = try #require(done.first)
         #expect(first.out.ok && first.out.via == "dry-run")
         #expect(first.flying || Theme.Motion.reduce)
-        #expect(first.at < lands, "acted \(Int((first.at - ready) * 1000)) ms after ready; the flight lands at \(Int((lands - ready) * 1000)) ms")
+        // In model time, not wall time: the click ran before the flight landed
+        // (no frame step has run), and it was not queued to run at the landing.
+        // A wall-clock compare fails whenever a busy runner pauses the test.
+        #expect(first.held == 0, "the click waited for the landing")
         #expect(first.out.planned.filter { $0.kind == .mouseDown }.count == 1)
         #expect(s.executor.postedCount == 0)
         print("flight dispatch: ready 0 ms, done \(Int((first.at - ready) * 1000)) ms, lands \(Int((lands - ready) * 1000)) ms")

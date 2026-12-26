@@ -53,6 +53,17 @@ import Testing
 
     static let fullChunk = PCMChunker().samplesPerChunk * 2
 
+    /// Only a guard against a hang: each wait ends as soon as its event comes,
+    /// so a loaded runner makes these tests slower, never red.
+    static let hangGuard: Double = 30
+
+    /// Runs `body` on a thread of its own, as Core Audio runs a tap on its IO
+    /// thread. A GCD global queue can wait for a pool thread that a busy
+    /// runner frees seconds later.
+    static func onOwnThread(_ body: @escaping @Sendable () -> Void) {
+        Thread(block: body).start()
+    }
+
     @Test func stopStopsTheEngineBeforeRemovingTheTap() throws {
         let input = FakeInput()
         let mic = MicStreamer(input: input)
@@ -97,9 +108,9 @@ import Testing
         try mic.start()
         let tap = input.lastTap
         let buf = try buffer(input.format)
-        DispatchQueue.global().async { tap(buf) }
-        #expect(entered.wait(timeout: .now() + 2) == .success)
-        DispatchQueue.global().async {
+        Self.onOwnThread { tap(buf) }
+        #expect(entered.wait(timeout: .now() + Self.hangGuard) == .success)
+        Self.onOwnThread {
             mic.stop()
             stopped.signal()
         }
@@ -107,7 +118,7 @@ import Testing
         // the old code flushed the chunker under its feet.
         #expect(stopped.wait(timeout: .now() + 0.2) == .timedOut)
         release.signal()
-        #expect(stopped.wait(timeout: .now() + 2) == .success)
+        #expect(stopped.wait(timeout: .now() + Self.hangGuard) == .success)
         let got = sizes.all
         #expect(got.first == Self.fullChunk)
         #expect(got.count == 2)
@@ -150,11 +161,15 @@ import Testing
             let tap = input.lastTap
             let group = DispatchGroup()
             for _ in 0..<8 {
-                DispatchQueue.global().async(group: group) { for _ in 0..<10 { tap(buf) } }
+                group.enter()
+                Self.onOwnThread {
+                    for _ in 0..<10 { tap(buf) }
+                    group.leave()
+                }
             }
             mic.stop()
             let afterStop = sizes.all.count
-            #expect(group.wait(timeout: .now() + 5) == .success)
+            #expect(group.wait(timeout: .now() + Self.hangGuard) == .success)
             #expect(sizes.all.count == afterStop)
         }
     }

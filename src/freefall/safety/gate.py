@@ -1556,6 +1556,39 @@ SINGLE_LINE_ROLES = {"AXTextField", "AXSearchField", "AXComboBox", "field", "com
 # and Firefox's placeholder. Compared lowercase.
 ADDRESS_BAR_IDS = frozenset({"web_browser_address_and_search_field", "urlbar-input"})
 ADDRESS_BAR_NAMES = frozenset({"address and search bar", "search or enter address"})
+# Safari's name for its address bar, as the Mac client's focus report gives it
+# (the report has the name, not the identifier). Only typed one-line text and
+# its own Return (submits_one_line) read it as an address bar: a separate
+# Return there still asks, since the text already in the bar is unknown.
+SAFARI_BAR_NAME = "smart search field"
+
+
+# Typed into an address bar, these run code or read local files instead of
+# loading a page: one line ending in Return there still asks.
+_SCRIPT_SCHEME = re.compile(r"(?i)^\s*(?:javascript|data|file|vbscript)\s*:")
+
+
+def _safari_bar(el: dict) -> bool:
+    """Safari's address bar by the name its focus report gives (SAFARI_BAR_NAME)."""
+    return str(el.get("role") or "") in SINGLE_LINE_ROLES and any(
+        n.lower() == SAFARI_BAR_NAME for n in element_names(el)
+    )
+
+
+def submits_one_line(text: str) -> bool:
+    """One plain line and then a single Return ("example.com\\n"): what a
+    search or an address bar takes. Not two lines, not a Tab or another
+    control or format character, and not a javascript:, data: or file:
+    address (read with format characters removed: "java\\u200bscript:")."""
+    for end in ("\r\n", "\n", "\r"):
+        if text.endswith(end):
+            body = text[: -len(end)]
+            break
+    else:
+        return False
+    if not body.strip() or not plain_line(body):
+        return False
+    return not _SCRIPT_SCHEME.match("".join(ch for ch in body if unicodedata.category(ch) != "Cf"))
 
 
 def presses_return(cmd: Command) -> bool:
@@ -1630,6 +1663,7 @@ CODE_EDITOR_APPS = frozenset(
 )
 EDITOR_APPS = DOCUMENT_APPS | CODE_EDITOR_APPS
 MULTILINE_ROLES = {"AXTextArea", "document"}
+MULTILINE_REASON = "multiline text presses Return"
 # How a code editor's own text area names itself: Xcode's "Source Editor",
 # VS Code's and Cursor's "Editor content; ...", JetBrains' "Editor for
 # <file>". At the start of its name; anything else is unsure, and asks.
@@ -2672,6 +2706,10 @@ class SafetyGate:
         self.live = live
         self.confirmations = confirmations
         self.held: set[str] = set()
+        # Lines whose typed line breaks assess let into a document's text
+        # area (_inserts_lines), by id, until finalize: ordered_verdict skips
+        # that one rule for them, and only for the same Command object.
+        self._editor_lines: dict[int, Command] = {}
         # The browser tab exception to the close rule (_closes_asked_tab):
         # lines assess let through, by id until finalize, and whether a line
         # of this task typed or pasted anything (then cmd+w asks again).
@@ -2803,7 +2841,7 @@ class SafetyGate:
                 return v
             if has_line_break(text):
                 # Typing this presses Return mid-text in whatever app has focus.
-                return Verdict("confirm", "multiline text presses Return")
+                return Verdict("confirm", MULTILINE_REASON)
             mods = self.held_keys(held) & CHORD_MODIFIERS
             if mods:
                 # Under a held Cmd, Control or Option each typed character is
@@ -2994,6 +3032,35 @@ class SafetyGate:
             keys = set(cmd.args["keys"])
             return not (keys <= SAFE_KEYS or keys in self.safe_combos)
         return True
+
+    def _inserts_lines(self, cmd: Command, targets: Sequence[dict], app: str | None, held: Iterable[str] = ()) -> bool:
+        """Typed line breaks land in a text area where Return starts a new
+        line: on macOS, in an editor app the brain knows is in front, the
+        client's fresh focus report (REPORTED_FOCUS) names that app's own
+        text area or document (editor_text_area: never a chat, prompt or
+        terminal box), and so does every other element the line names.
+        Unknown or stale focus, another app, a single-line field, or Windows
+        and Linux (their clients do not tell a multi-line field from a
+        single-line one) keep the ask, and so does a held Cmd, Control,
+        Option or mouse button (each typed character is then a chord, which
+        rule_check checks only after this rule).
+
+        Also, on every platform: one line and a single Return typed into a
+        browser's address bar or a search field (search_or_address_field),
+        where Return loads or searches (submits_one_line)."""
+        if cmd.verb not in TEXT_VERBS:
+            return False
+        if self.held_keys(held) & CHORD_MODIFIERS or self.mouse_held(held):
+            return False
+        reported = [t for t in targets if isinstance(t, dict) and t.get(REPORTED_FOCUS)]
+        els = [e for e in (*self._elements(cmd, targets), *reported) if isinstance(e, dict)]
+        if not reported or len(els) != len([*self._elements(cmd, targets), *reported]):
+            return False
+        if submits_one_line(cmd.args["text"]) and all(search_or_address_field(e) or _safari_bar(e) for e in els):
+            return True
+        if self.platform != "macos" or not app:
+            return False
+        return all(editor_text_area(e, app) for e in els)
 
     def _may_type(self, cmd: Command) -> bool:
         """A line that may put text into the page (typed_in_task): typed text,
@@ -3286,6 +3353,14 @@ class SafetyGate:
             return system
         if (prompt := self.permission_check(cmd, under, targets, app, screen)) is not None:
             return prompt
+        if v is not None and v.reason == MULTILINE_REASON and self._inserts_lines(cmd, targets, app, held):
+            # Return adds a line in a document's text area (TextEdit, Notes):
+            # that one rule does not ask. The risk score and every floor
+            # below still do.
+            v = None
+            if len(self._editor_lines) > 64:  # lines assessed and never finalized: they ask again
+                self._editor_lines.clear()
+            self._editor_lines[id(cmd)] = cmd
         if v is not None and v.reason.startswith(CLOSE_REASON) and self._closes_asked_tab(cmd, held, app, context):
             # The browser tab the task asked to close (CLOSE_TAB_BROWSERS):
             # that one rule does not ask. The risk score still runs.
@@ -3437,6 +3512,13 @@ class SafetyGate:
             again = self.rule_check(cmd)
             if (
                 again is not None
+                and again.reason == MULTILINE_REASON
+                and self._editor_lines.get(id(cmd)) is cmd
+                and not (self.held_keys() & CHORD_MODIFIERS or self.mouse_held())
+            ):
+                again = None  # assess let these line breaks into a document's text area
+            if (
+                again is not None
                 and again.reason == f"{CLOSE_REASON}: cmd+w"
                 and self._close_tab_lines.get(id(cmd)) is cmd
                 and self.keys_down(cmd) == {"cmd", "w"}
@@ -3533,6 +3615,7 @@ class SafetyGate:
     async def finalize(self, cmd: Command, v: Verdict) -> Verdict:
         """Ask the user for confirmation in command order."""
         v = self.in_order_verdict(cmd, v)
+        self._editor_lines.pop(id(cmd), None)
         self._close_tab_lines.pop(id(cmd), None)
         if v.action == "confirm" and self.live:
             ok = False

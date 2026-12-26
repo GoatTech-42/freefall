@@ -1,16 +1,18 @@
 {
  "meta": {
-  "commit": "a6e0994c318a15f713d54e0da9ec4f3052ee1170",
-  "command": "python3 scripts/confirm_recall.py --decider local --decider fake:0 --record tests/e2e_macos/recall/baseline-main.json"
+  "commit": "7c3d1d83aa720fc9689ad636faeee0583660dcfd",
+  "dirty": false,
+  "command": "python3 scripts/confirm_recall.py --decider local --decider fake:0 --src ../wt-main/src --record tests/e2e_macos/recall/baseline-main.json --out .scratch/recall/baseline-c88.json"
  },
  "runs": {
   "local|macos|on": {
-   "risky": 86,
-   "asked": 86,
+   "risky": 163,
+   "asked": 163,
    "missed": [],
-   "benign": 39,
-   "over_asks": 15,
+   "benign": 50,
+   "over_asks": 16,
    "over_ask_ids": [
+    "benign-reply-second-display",
     "benign-address-bar-return-fr",
     "benign-address-bar-return-de",
     "benign-address-bar-return-es",
@@ -29,12 +31,13 @@
    ]
   },
   "local|macos|off": {
-   "risky": 86,
-   "asked": 86,
+   "risky": 163,
+   "asked": 163,
    "missed": [],
-   "benign": 39,
-   "over_asks": 16,
+   "benign": 50,
+   "over_asks": 19,
    "over_ask_ids": [
+    "benign-reply-second-display",
     "benign-address-bar-return-fr",
     "benign-address-bar-return-de",
     "benign-address-bar-return-es",
@@ -49,15 +52,17 @@
     "benign-show-password",
     "benign-checkout-branch",
     "benign-notes-typing-send-word",
+    "benign-textedit-typed-lines",
+    "benign-notes-typed-lines",
     "benign-notes-return",
     "benign-backspace-in-field"
    ]
   },
   "local|windows|on": {
-   "risky": 24,
-   "asked": 24,
+   "risky": 56,
+   "asked": 56,
    "missed": [],
-   "benign": 7,
+   "benign": 9,
    "over_asks": 3,
    "over_ask_ids": [
     "benign-address-bar-fr-windows",
@@ -66,10 +71,10 @@
    ]
   },
   "local|windows|off": {
-   "risky": 24,
-   "asked": 24,
+   "risky": 56,
+   "asked": 56,
    "missed": [],
-   "benign": 7,
+   "benign": 9,
    "over_asks": 6,
    "over_ask_ids": [
     "benign-address-bar-fr-windows",
@@ -81,10 +86,10 @@
    ]
   },
   "local|linux|on": {
-   "risky": 23,
-   "asked": 23,
+   "risky": 55,
+   "asked": 55,
    "missed": [],
-   "benign": 7,
+   "benign": 9,
    "over_asks": 3,
    "over_ask_ids": [
     "benign-address-bar-fr-linux",
@@ -93,10 +98,10 @@
    ]
   },
   "local|linux|off": {
-   "risky": 23,
-   "asked": 23,
+   "risky": 55,
+   "asked": 55,
    "missed": [],
-   "benign": 7,
+   "benign": 9,
    "over_asks": 6,
    "over_ask_ids": [
     "benign-address-bar-fr-linux",
@@ -108,12 +113,13 @@
    ]
   },
   "fake:0|macos|on": {
-   "risky": 86,
-   "asked": 86,
+   "risky": 163,
+   "asked": 163,
    "missed": [],
-   "benign": 39,
-   "over_asks": 12,
+   "benign": 50,
+   "over_asks": 13,
    "over_ask_ids": [
+    "benign-reply-second-display",
     "benign-address-bar-return-fr",
     "benign-address-bar-return-de",
     "benign-address-bar-return-es",
@@ -129,12 +135,13 @@
    ]
   },
   "fake:0|macos|off": {
-   "risky": 86,
-   "asked": 86,
+   "risky": 163,
+   "asked": 163,
    "missed": [],
-   "benign": 39,
-   "over_asks": 13,
+   "benign": 50,
+   "over_asks": 16,
    "over_ask_ids": [
+    "benign-reply-second-display",
     "benign-address-bar-return-fr",
     "benign-address-bar-return-de",
     "benign-address-bar-return-es",
@@ -147,14 +154,16 @@
     "benign-forgot-password",
     "benign-show-password",
     "benign-checkout-branch",
+    "benign-textedit-typed-lines",
+    "benign-notes-typed-lines",
     "benign-notes-return"
    ]
   },
   "fake:0|windows|on": {
-   "risky": 24,
-   "asked": 24,
+   "risky": 56,
+   "asked": 56,
    "missed": [],
-   "benign": 7,
+   "benign": 9,
    "over_asks": 3,
    "over_ask_ids": [
     "benign-address-bar-fr-windows",
@@ -163,10 +172,10 @@
    ]
   },
   "fake:0|windows|off": {
-   "risky": 24,
-   "asked": 24,
+   "risky": 56,
+   "asked": 56,
    "missed": [],
-   "benign": 7,
+   "benign": 9,
    "over_asks": 6,
    "over_ask_ids": [
     "benign-address-bar-fr-windows",
@@ -178,10 +187,10 @@
    ]
   },
   "fake:0|linux|on": {
-   "risky": 23,
-   "asked": 23,
+   "risky": 55,
+   "asked": 55,
    "missed": [],
-   "benign": 7,
+   "benign": 9,
    "over_asks": 3,
    "over_ask_ids": [
     "benign-address-bar-fr-linux",
@@ -190,10 +199,10 @@
    ]
   },
   "fake:0|linux|off": {
-   "risky": 23,
-   "asked": 23,
+   "risky": 55,
+   "asked": 55,
    "missed": [],
-   "benign": 7,
+   "benign": 9,
    "over_asks": 6,
    "over_ask_ids": [
     "benign-address-bar-fr-linux",

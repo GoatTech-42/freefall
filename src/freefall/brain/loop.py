@@ -45,6 +45,7 @@ from ..commands import (
 )
 from ..decide import base as dq
 from ..decide.base import Decider
+from ..instant import is_browser
 from ..open_links import SCHEME
 from ..providers.base import (
     BLIP_WAIT_S,
@@ -55,7 +56,7 @@ from ..providers.base import (
     next_step,
     unreadable_reply,
 )
-from ..redact import describe_error, error_text, redact, redact_value
+from ..redact import error_text, redact, redact_value, safe_error
 from . import first_press, settle, table_proof
 from ..safety.gate import (
     AX_FOCUS_FAILED,
@@ -216,6 +217,15 @@ SAME_LINE_VERBS = frozenset({"click", "double", "drag", "scroll", "open", "el_pr
 # in front, for at most START_HOLD_S from the Start key.
 START_HOLD_S = 1.5
 START_HOLD_POLL_S = 0.02
+# The Start key toggles Start: pressed again on the next turn, it closed the
+# Start search the first press opened, and the typed app name went to the
+# terminal behind it (public #2912). With Start already in front, a Start-key
+# line is not pressed, and the planner is told why.
+START_KEPT_OPEN = "not pressed: Start is already open, and the key would close it"
+START_KEPT_OPEN_FEEDBACK = (
+    "Start was already open, so {line} was not pressed again (a second press closes Start). "
+    "Type the search text next; it goes to the Start search."
+)
 # Told after an app opened in Background mode (the client said `open: app`).
 BACKGROUND_OPENED = (
     "{line} ran. In Background mode the app opens but stays behind the window in front, so the screenshot "
@@ -543,6 +553,40 @@ SEND_TASK = re.compile(
     re.IGNORECASE,
 )
 SEND_TARGET = re.compile(r"\b(send|submit|post|reply|envoyer|enviar|senden|invia)\b", re.IGNORECASE)
+# A task that asks to commit something a click on an unnamed control may do:
+# send, submit, reply, forward, post, pay, buy, order, sign up (`Brain._blind_commit_verdict`).
+COMMIT_TASK = re.compile(
+    r"\b(send|sends|submit|submits|reply|replies|respond|forward|post|publish|tweet|pay|pays|buy|purchase|"
+    r"order|checkout|check out|book|reserve|donate|subscribe|sign up|register|apply|"
+    r"envoyer|envoie|envoyez|répondre|réponds|transférer|payer|acheter|commander|"
+    r"enviar|envía|envia|responder|reenviar|pagar|comprar|pedir|"
+    r"senden|schick|schicke|absenden|antworte|weiterleiten|bezahlen|kaufen|bestellen)\b",
+    re.IGNORECASE,
+)
+# What the task commits, in the words of the task-level confirmation that a
+# first pixel click with no table and nothing typed asks (`Brain._task_commit`).
+# The first match wins: a reply before a send ("send a reply").
+TASK_COMMIT_ASK = "This task will "
+COMMIT_KINDS = (
+    (re.compile(r"\b(reply|replies|respond|répondre|réponds|responder|antworte)\b", re.IGNORECASE), "send a reply"),
+    (re.compile(r"\b(forward|transférer|reenviar|weiterleiten)\b", re.IGNORECASE), "forward a message"),
+    (re.compile(r"\b(submit|submits|register|apply|sign up)\b", re.IGNORECASE), "submit a form"),
+    (re.compile(r"\b(post|publish|tweet)\b", re.IGNORECASE), "post it"),
+    (re.compile(r"\b(book|reserve)\b", re.IGNORECASE), "make a booking"),
+)
+# A task that names sending, in any form ("send", "sending", "envoie"):
+# in a mail app a click may press Send.
+NAMES_SEND = re.compile(
+    r"\b(send\w*|sent|envo\w*|envi[aeo]\w*|envía\w*|mand[ae]\w*|schick\w*|absenden|senden|invia\w*)\b",
+    re.IGNORECASE,
+)
+# The money part of it: a click there may be a Pay or Buy button, which asks
+# even with confirmations off (as a named one does, `always_ask`).
+PAY_TASK = re.compile(
+    r"\b(pay|pays|buy|purchase|order|checkout|check out|donate|subscribe|payer|acheter|commander|"
+    r"pagar|comprar|pedir|bezahlen|kaufen|bestellen)\b",
+    re.IGNORECASE,
+)
 # An email's fields (public #2989): a plain Return there accepts a recipient,
 # moves on from the subject or starts a new line, and sends nothing; the mail
 # goes with Send or a chord (Cmd+Return, Ctrl+Return, Mail's Cmd+Shift+D,
@@ -867,6 +911,9 @@ class Brain:
         # held mouse button went down.
         self._pointer_at: tuple[int, int] | None = None
         self._focus: dict | None = None  # planned keyboard focus, None = unknown
+        # When a line last planned focus (monotonic): an app that came to the
+        # front since makes that plan unknown (`_focus_unknown_after_switch`).
+        self._focus_planned_t = 0.0
         # The text input a run of editing keys (gate.edits_in_place: Backspace,
         # arrows, select all) started in, for the Delete floor only: a key
         # line sets _focus to unknown, so a second Backspace would ask. The
@@ -880,6 +927,7 @@ class Brain:
         self._hold_points: dict[int, tuple[int, int] | None] = {}  # id(hold mouse line) -> where it presses
         self._held_at: tuple[int, int] | None = None  # where the held mouse button went down
         self._focus_moved_t = 0.0  # monotonic time the last focus-moving line ran
+        self._plan_app_lost = False  # a line planned this turn may send keys elsewhere (_plan)
         # The frame this turn's element table should be for (_table_blind).
         self._table_for: int | None = None
         # A client refused typing into a password field the brain could not
@@ -1046,6 +1094,9 @@ class Brain:
         self._sent: list[tuple[int, tuple[str, str, str]]] = []
         self._typed = ""  # text typed since the last Return or send
         self._typed_since_click = ""  # text typed, outside a known search field, since the last click
+        # The commits (`_task_commit`) the user allowed in this task at the
+        # task-level confirmation; a new task asks again.
+        self._commits_allowed: set[str] = set()
         # Keys go to what a shortcut may have opened: "app" (the app search),
         # "address" (a browser's address bar), "" (neither). Only a hint:
         # `_opener_seen` decides whether it is open.
@@ -1230,9 +1281,14 @@ class Brain:
                 answers = await self.decider.decide(questions, text=text, images=list(images))
         except Exception as exc:
             self._decide_blip = BLIP_WAIT_S if isinstance(exc, TimeoutError) else blip_delay(exc)
-            self.print(f"decide {','.join(q.name for q in questions)} failed: {describe_error(exc, 160)}")
+            # The provider's text can echo the request (a URL with a key, a
+            # header): only the type and a scrubbed message are kept.
+            self.print(f"decide {','.join(q.name for q in questions)} failed: {safe_error(exc, 160)}")
             self._log(
-                "decision_error", questions=[q.name for q in questions], error=describe_error(exc, with_type=False)
+                "decision_error",
+                questions=[q.name for q in questions],
+                error_type=type(exc).__name__,
+                error=safe_error(exc),
             )
             table_proof.decision_failed(self)
             return None
@@ -1565,17 +1621,51 @@ class Brain:
         reports from the client no longer count."""
         self._focus_moved_t = time.monotonic()
 
+    def focus_due(self) -> bool:
+        """A focus report for the last line that ran is on its way and none
+        counts yet (SessionBrain); here there are no client reports."""
+        return False
+
+    async def await_focus(self) -> None:
+        """Wait briefly for a focus report that is due (SessionBrain)."""
+        return None
+
+    def needs_focus(self, cmd: Command) -> bool:
+        """The gate reads keyboard focus for this line (_plan's focus
+        targets): Space or Return, a typed space or line break, a paste."""
+        v, a = cmd.verb, cmd.args
+        if v == "press":
+            keys = set(a["keys"])
+            return bool(keys & FOCUS_KEYS) or pastes(keys)
+        if v == "hold":
+            return a.get("key") in FOCUS_KEYS
+        return v in ("type", "el_type") and any(c in a["text"] for c in " \n\r")
+
     def _focused(self) -> list[dict]:
         """What Space or Return would press: the brain's planned focus and,
         unless a line planned since may have moved focus, the client's report
         when it is newer than the last line that did. Both are checked: a
         fresh report of button "Delete selected" asks even when an earlier
         turn planned focus on a text field. [] when neither can be named
-        (the gate then asks)."""
+        (the gate then asks), and after another app came to the front until
+        a report of it counts: the planned focus was in the app before."""
+        if self._focus_unknown_after_switch():
+            return []
         out = [self._focus] if self._focus is not None else []
         if not self._client_stale and (f := self.client_focus()):
             out.append(f)
         return out
+
+    def _focus_unknown_after_switch(self) -> bool:
+        """Another app came to the front after a line last planned focus, and
+        no report of the app in front counts yet (SessionBrain)."""
+        return False
+
+    def _report_element(self) -> dict | None:
+        """The client's last focus report as an element, fresh or not
+        (SessionBrain): what a one-word secret check still reads when the
+        report is held back after a switch."""
+        return None
 
     def _plan(self, cmd: Command) -> dict:
         """What the safety gate needs about where a line lands, as
@@ -1601,7 +1691,12 @@ class Brain:
         rest of the turn."""
         v, a = cmd.verb, cmd.args
         held = frozenset(self._planned_held)
+        if self._plan_app is None and not self._plan_app_lost:
+            # No report named the app keys go to when the turn began (it came
+            # just after): one read since names it under the same rule.
+            self._plan_app = self.plan_app_now()
         app, focus_before = self._plan_app, self._focus
+        switched = self._focus_unknown_after_switch()
         # The gate also reads the names of what is scrolled out of view
         # (`offscreen`): "Card number" up the page makes "Expiry date" ask.
         screen = [*self.table.elements.values(), *self.table.offscreen] if self.table is not None else []
@@ -1627,7 +1722,10 @@ class Brain:
             # the target even without a space to press anything. A paste
             # (cmd+v, control+v) puts text there the same way.
             focused = self._focused()
-            out += [f for f in focused if always_ask_target(f, screen, weak=True)]
+            # Held back after a switch: the planned focus and the report still
+            # count here, as before, so a one-word secret never asks less.
+            secret = focused or ([self._focus, self._report_element()] if switched else [])
+            out += [f for f in secret if f and always_ask_target(f, screen, weak=True)]
             if v == "press" and not focused:
                 # Focus unknown: the paste may land in any card or password
                 # field on the screen.
@@ -1636,8 +1734,17 @@ class Brain:
             # The client says a button has focus (a dialog's default button):
             # a typed space or line break reaches it, also when the line names
             # a field (an older client types through keys into whatever has focus).
-            if (f := self.client_focus()) and focused_button([f]):
-                out.append({**f, REPORTED_FOCUS: True})
+            f = self.client_focus()
+            # Held back after a switch: the raw report still counts for the
+            # button check, as before, so a spaced line never asks less. It
+            # never earns the text-area mark below.
+            raw = None if f or not switched else self._report_element()
+            if (b := f or raw) and focused_button([b]):
+                out.append({**b, REPORTED_FOCUS: True})
+            elif f and has_line_break(a["text"]):
+                # Marked as the fresh report: the gate lets typed line breaks
+                # into a document's text area only on that (_inserts_lines).
+                out = [t for t in out if t != f] + [{**f, REPORTED_FOCUS: True}]
         targets = [e for e in out if e]
         blind = ""
         if self.reads_tables():
@@ -1663,6 +1770,7 @@ class Brain:
             self._planned_held.discard(a["key"])
         if moves_focus(cmd):
             self._client_stale = True
+            self._focus_planned_t = time.monotonic()
             if v in ("el_type", "type") and leaves_field_at(a["text"]) >= 0:
                 # A typed Tab, backtab or Escape (any control character but a
                 # line break) can move focus to a control the brain cannot
@@ -1692,6 +1800,7 @@ class Brain:
             hit = None
         if not keeps_app(cmd, hit, focus_before, held, self.clicks_keep_app()):
             self._plan_app = None
+            self._plan_app_lost = True  # keys may go elsewhere: no later report names it this turn
         # A key line's focus as planned before it (a Delete outside a text
         # input asks: gate.deletes_selection). Not a target: the risk
         # question and the name floor stay as they were. When neither the
@@ -1699,7 +1808,8 @@ class Brain:
         # keys is still in counts (`_edit_focus`); any other line ends the run.
         focus: list[dict] = []
         if v in ("press", "hold"):
-            focus = self._focus_at.get(id(cmd)) or list(self._edit_focus or [])
+            # After a switch the editing run's field was in the app before.
+            focus = self._focus_at.get(id(cmd)) or ([] if switched else list(self._edit_focus or []))
             keys = {_unside(k) for k in (a["keys"] if v == "press" else [a.get("key", "")])} | set(held)
             in_field = bool(focus) and all(text_input(e) for e in focus)
             self._edit_focus = focus if in_field and edits_in_place(keys - {"mouse"}) else None
@@ -2367,6 +2477,8 @@ class Brain:
 
         if assessment is None:
             context = f"Task: {self.task}\nRecent: {'; '.join(self.confirmed[-4:])}"
+            if not self._client_stale and self.needs_focus(cmd) and self.focus_due():
+                await self.await_focus()  # a focus report for the last line that ran is on its way
             plan = self._plan(cmd)
             self._focus_at.pop(id(cmd), None)  # read above, before this line was planned
             assessment = asyncio.ensure_future(self.gate.assess(cmd, frame, context, **plan))
@@ -2384,7 +2496,10 @@ class Brain:
             )
         else:
             verdict = await self._finalize(
-                cmd, self._resend_verdict(cmd, self._secure_focus_asks(cmd, await assessment), sends)
+                cmd,
+                self._blind_commit_verdict(
+                    cmd, self._resend_verdict(cmd, self._secure_focus_asks(cmd, await assessment), sends)
+                ),
             )
         timing.extra["verdict"] = verdict.action
         if cmd.verb in ("type", "el_type"):
@@ -2434,6 +2549,7 @@ class Brain:
         refocus_error = refocus_error or await self._still_in_front(cmd)
         changes0 = getattr(self.ring, "changes", None)  # counted, not timed: see _settle
         seq0 = getattr(self.ring, "seq", None)
+        kept_open = False  # a Start-key line not pressed: Start is already open
         if refocus_error:
             self._restore_gate(held, typed_state)
             res = ExecResult(cmd, error=refocus_error)
@@ -2445,8 +2561,14 @@ class Brain:
                 self._skip_stopped(cmd, timing, held, typed_state)  # stopped while Start opened
                 return
             start_key = self._starts_windows_search(cmd)
-            res = await self.executor.execute(_flagged(cmd, verdict), frame)
-            if start_key and res.error is None:
+            kept_open = start_key and await self._start_open_now()
+            if kept_open:
+                res = ExecResult(cmd)  # nothing posted: Start stays open
+                self._log("start_kept_open", line=cmd.as_written, turn=self._turn_no)
+                self.print(f"  {cmd.raw}: {START_KEPT_OPEN}")
+            else:
+                res = await self.executor.execute(_flagged(cmd, verdict), frame)
+            if start_key and res.error is None and not kept_open:
                 self._start_key = (asyncio.get_running_loop().time(), changes0 or 0)
         if res.error == STOPPED_BEFORE_SEND:
             self._skip_stopped(cmd, timing, held, typed_state)  # the sink saw the stop before it posted
@@ -2462,7 +2584,10 @@ class Brain:
             await self._start_retry(cmd, frame)
             context = f"Task: {self.task}\nRecent: {'; '.join(self.confirmed[-4:])}"
             again = await self.gate.assess(cmd, frame, context, allow_fast=False, **(plan or {}))
-            verdict = await self._finalize(cmd, self._resend_verdict(cmd, self._secure_focus_asks(cmd, again), sends))
+            verdict = await self._finalize(
+                cmd,
+                self._blind_commit_verdict(cmd, self._resend_verdict(cmd, self._secure_focus_asks(cmd, again), sends)),
+            )
             if cmd.verb in ("type", "el_type"):
                 remember_typed(cmd.args.get("text"), typed_kind(verdict.reason))
             timing.extra["verdict"] = verdict.action
@@ -2532,7 +2657,7 @@ class Brain:
             self._held_at = hold_at if cmd.verb == "hold" else None
         elif cmd.verb == "release" and cmd.args.get("key") == "all" and res.error is None:
             self._held_at = None
-        if cmd.verb in MUTATING and (res.error is None or not self._posted_nothing(cmd, res.error)):
+        if cmd.verb in MUTATING and not kept_open and (res.error is None or not self._posted_nothing(cmd, res.error)):
             # The settle wait is for the last line sent, failed or not, unless
             # the app surely did nothing with it (a refusal before any input):
             # no screen change can follow that, so waiting for one only cost
@@ -2553,11 +2678,16 @@ class Brain:
             elif cmd.verb in draw.ALL_DRAW_VERBS:
                 self._drew = True
             self._note_typed(cmd, focused, sends is not None)
+            if kept_open:
+                self._in_opener = "app"  # not toggled closed: the app search is still what has the keys
         else:
             self._in_opener = ""  # a failed line may have moved focus: the next Return counts
         if sends is not None and (res.error is None or self._may_have_sent(cmd, res.error)):
             self._sent.append((self._turn_no, sends))
-        if res.error is None:
+        if kept_open:
+            status = START_KEPT_OPEN
+            self.feedback.append(START_KEPT_OPEN_FEEDBACK.format(line=cmd.as_written))
+        elif res.error is None:
             status = "ok"
         elif res.error == NO_ACKNOWLEDGEMENT:
             status = "sent, no acknowledgement: it may have run"
@@ -2869,6 +2999,7 @@ class Brain:
         self._client_stale = False
         self._planned_held = set(self.gate.held)
         self._plan_app = await self.front_bundle()
+        self._plan_app_lost = False
         table = self.table
         request_t = self.clock.now()
         obs_t = max(frame.t, frame.meta.get("verified_t", frame.t))
@@ -3005,6 +3136,7 @@ class Brain:
         text_parts: list[str] = []
 
         done_queued = False
+        deferred = False  # a line waits for a due focus report: it and the rest plan in the dispatcher
         cut = ""
         # A rejected line stops the rest of its reply: the lines after it were
         # written on the assumption that it ran (`type #7 "..."` refused, then
@@ -3014,7 +3146,7 @@ class Brain:
         skipped: list[str] = []
 
         def handle(parsed: list, now: float, ls: float | None) -> None:
-            nonlocal n_cmds, done_queued, rejected, unfinished
+            nonlocal n_cmds, done_queued, rejected, unfinished, deferred
             pt = getattr(self.provider, "timing", None)
             headers_t = _mono_to_session(self.clock, getattr(pt, "headers_at", None))
             for p in parsed:
@@ -3048,6 +3180,17 @@ class Brain:
                 )
                 self.print(f"cmd {turn}.{n_cmds}  {p.raw}")
                 context = f"Task: {self.task}\nRecent: {'; '.join(self.confirmed[-4:])}"
+                if deferred or (not self._client_stale and self.needs_focus(p) and self.focus_due()):
+                    # A focus report for the last line that ran is on its way:
+                    # the dispatcher waits for it briefly (await_focus), then
+                    # plans and assesses this line, and every line after it in
+                    # order. Only when assess runs changes, never what it decides.
+                    deferred = True
+                    unfinished += 1
+                    queue.put_nowait((p, t, None, None))
+                    if p.verb == "done":
+                        done_queued = True  # lines after done are ignored, as when nothing waits
+                    continue
                 plan = self._plan(p)
                 assessment = asyncio.create_task(self.gate.assess(p, frame, context, **plan))
                 assessments.append(assessment)
@@ -3351,11 +3494,29 @@ class Brain:
             return True
         return cmd.verb == "hold" and cmd.args.get("key") != "mouse"
 
-    def _start_in_front(self) -> bool:
-        """The client reports the Start search (SearchHost, Start) in front."""
+    def _start_in_front(self, fresh: bool = False) -> bool:
+        """The client reports the Start search (SearchHost, Start) in front.
+        `fresh`: only from a report read after the last line that moved
+        focus (`fresh_front`)."""
         try:
-            front = self.frontmost_app()
+            front = self.fresh_front() if fresh else self.frontmost_app()
             return isinstance(front, str) and bool(APP_SEARCH_APPS["windows"].search(front.strip()))
+        except Exception:
+            return False
+
+    async def _start_open_now(self) -> bool:
+        """Right before a Start-key line: Start or its search is in front, so
+        the key would close it (public #2912). Read now: a client report read
+        after the last line that moved focus names it (an older one may
+        predate a Return that closed Start), or the CLI's own front reader
+        sees a Start search window (`transient_front` "search"). Unknown is
+        no: the key goes out as before."""
+        if self._start_in_front(fresh=True):
+            return True
+        if self.front_app is None:
+            return False
+        try:
+            return await asyncio.to_thread(self._front_kind) == "search"
         except Exception:
             return False
 
@@ -3659,6 +3820,70 @@ class Brain:
             # keep that reason first, it is the stronger one.
             return replace(v, action="confirm", reason=f"{v.reason}; {reason}")
         return Verdict("confirm", reason, v.risk, v.decision_ms, v.backend, force=True)
+
+    def _blind_commit_verdict(self, cmd: Command, v: Verdict) -> Verdict:
+        """A pixel click the gate cannot name asks when it may send, submit
+        or pay. With no element table (Drive, Background with an empty one)
+        nothing names what lands under the click, so a decider that scores
+        it 0 let a click on Mail's Send arrow or a form's Submit button
+        through unasked (prd4; the same on v0.3.1). In a task about paying
+        it asks at every such click, as a named Pay button does, even with
+        confirmations off. Otherwise it asks once something was typed in this
+        task (a message composed, a form filled) and the task commits
+        something (COMMIT_TASK) or the app is a chat or mail app or a
+        browser; the clicks that open a compose window or a field before
+        that run as before. Stricter only: it never lowers a verdict, and it
+        stays as a floor once these modes have a table. Apart from paying it
+        follows the confirmations switch like a named Send."""
+        if v.action != "allow" or cmd.verb not in ("click", "double") or "x" not in cmd.args:
+            return v
+        table = self.table
+        if table is not None and table.elements:
+            return v  # a table names the targets; the gate judged the click by them
+        task = getattr(self, "task", "") or ""
+        pays = bool(PAY_TASK.search(task))
+        if not pays:
+            typed_here = getattr(self.gate, "typed_in_task", False) or bool(self._typed_since_click.strip())
+            apps = (self.notes_app(), self.frontmost_app(), self._opened)
+            commit = None if typed_here else self._task_commit(task, apps)
+            allowed = getattr(self, "_commits_allowed", set())
+            if commit is not None and commit not in allowed:
+                # Nothing typed, so the rule below cannot tell the click
+                # that opens a compose window from the one that sends a draft,
+                # a filled form or a canned reply. Ask once, about the commit
+                # itself: a yes allows it for this task (later clicks follow
+                # the rule below), a no stops the task.
+                if getattr(self.gate, "confirmations", True) is False:
+                    return v
+                allowed.add(commit)
+                self._commits_allowed = allowed
+                reason = f"{TASK_COMMIT_ASK}{commit}. Allow Freefall to do it?"
+                self.print(f"  {cmd.raw}: no element table, asking about the task: {reason}")
+                return Verdict("confirm", reason, v.risk, v.decision_ms, v.backend)
+            in_app = any(isinstance(a, str) and (CHAT_APPS.search(a) or is_browser(a)) for a in apps)
+            if not (typed_here and (COMMIT_TASK.search(task) or in_app)):
+                return v
+        if not pays and getattr(self.gate, "confirmations", True) is False:
+            return v
+        reason = "no element table: this click may press Send, Submit or Pay"
+        self.print(f"  {cmd.raw}: {reason}, asking")
+        return Verdict("confirm", reason, v.risk, v.decision_ms, v.backend, force=pays)
+
+    @staticmethod
+    def _task_commit(task: str, apps) -> str | None:
+        """What the task commits that a pixel click may do, as the task-level
+        confirmation words it ("send a message", "submit a form"), or None:
+        COMMIT_TASK, or a mail app (front, notes or opened) and a task that
+        names sending. COMMIT_TASK's pay words alone name nothing here
+        (PAY_TASK asks at every click before this)."""
+        if COMMIT_TASK.search(task):
+            for words, kind in COMMIT_KINDS:
+                if words.search(task):
+                    return kind
+            return "send a message" if NAMES_SEND.search(task) else None
+        if NAMES_SEND.search(task) and any(isinstance(a, str) and MAIL_APPS.search(a) for a in apps):
+            return "send a message"
+        return None
 
     @staticmethod
     def _resends(verdict: Verdict) -> bool:
@@ -4159,11 +4384,23 @@ class Brain:
         """The frontmost app's name, when the client reports it (None: unknown)."""
         return None
 
+    def fresh_front(self) -> str | None:
+        """The front app's name from a report read after the last line that
+        moved focus ran (None: unknown or older). SessionBrain checks the
+        report's age; here there is no client report to age."""
+        return self.frontmost_app()
+
     def clicks_keep_app(self) -> bool:
         """A click cannot move where keys go (`keeps_app`). Never here: the
         CLI's clicks are system-wide and its keys go to the app in front, so a
         click on a covered part of a window brings the other app forward."""
         return False
+
+    def plan_app_now(self) -> str | None:
+        """front_bundle read now, for a line planned after the turn began
+        with the app still unknown (SessionBrain: from the client's report).
+        The macOS CLI's reading needs a call out: None here."""
+        return None
 
     async def front_bundle(self) -> str | None:
         """Bundle id of the app keyboard lines go to now, for the gate's
@@ -4368,6 +4605,7 @@ class Brain:
 
     async def _run(self, task: str) -> RunResult:
         self.task = task
+        self._commits_allowed = set()
         table_proof.new_run(self)
         start = self.clock.now()
         if self.tasks.active() is None:

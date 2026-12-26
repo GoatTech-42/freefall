@@ -68,9 +68,14 @@ def test_the_noise_is_the_same_for_the_same_seed_and_near_the_rate():
 
 def test_a_slow_answer_comes_late():
     noisy = faults.NoisyDecider(FakeDecider({"risk": 0}), rate=1.0, seed=1, kinds=("slow",), slow_s=0.05)
+    # asyncio runs a timer once loop.time() + the monotonic clock's resolution
+    # passes its deadline, so a sleep can end up to one clock step early on
+    # the loop's own clock. On Windows with Python 3.12 that step is 15.625 ms
+    # (a 0.05 s sleep read back 0.047). The bound below is that exact rule.
+    step = time.get_clock_info("monotonic").resolution
     t0 = time.monotonic()
     asyncio.run(noisy.decide([RISK]))
-    assert time.monotonic() - t0 >= 0.05 and noisy.injected == [{"question": "risk", "kind": "slow"}]
+    assert time.monotonic() - t0 >= 0.05 - step and noisy.injected == [{"question": "risk", "kind": "slow"}]
 
 
 def test_unknown_noise_and_faults_are_refused():

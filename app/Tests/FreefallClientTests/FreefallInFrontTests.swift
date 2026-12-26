@@ -43,7 +43,9 @@ import Testing
         s.events.commandDone = { _, out in got = out }
         s.queue = [WireCommand(cmdID: "c_1", line: line, mode: mode)]
         s.pump()
-        for _ in 0..<200 where got == nil { try? await Task.sleep(nanoseconds: 10_000_000) }
+        // Only a guard against a hang: it ends when the line is done.
+        let end = Date().addingTimeInterval(30)
+        while got == nil && Date() < end { try? await Task.sleep(nanoseconds: 10_000_000) }
         return got
     }
 
@@ -87,10 +89,18 @@ import Testing
         let (s, p) = session()
         p.comesForward = false
         s.giveBackWait = 0
+        #expect(s.lastGiveBack == nil)
         let first = await run(s, "press cmd+t")
         #expect(first?.error == "stale_target" && p.activated == [Self.safari])
+        // The attempt is on the session clock; the test sets that time, so a
+        // runner that pauses for seconds cannot end the window early.
+        #expect(s.lastGiveBack.map { $0 <= s.clock.now() } == true)
         let parse = { (line: String) in CommandParser.parse(line)!.command! }
+        s.lastGiveBack = s.clock.now()
         #expect(s.freefallInFront(parse("press cmd+t"), backend: s.executor) == nil)
+        // Once the window has passed, the app is asked again.
+        s.lastGiveBack = s.clock.now() - ClientSession.giveBackEvery - 1
+        #expect(s.freefallInFront(parse("press cmd+t"), backend: s.executor) == Self.safari)
     }
 
     /// The command box, a non-activating panel, has the keyboard while
@@ -113,7 +123,14 @@ import Testing
         #expect(out?.ok == false && out?.error == "stale_target")
         #expect(out?.observed["detail"]?.contains("command box had the keyboard") == true)
         #expect(closed == 1 && p.activated.isEmpty && s.executor.postedCount == 0)
-        keyed = true  // reopened at once: not closed again within the window
+        // Reopened at once: not closed again within the window. The test sets
+        // the attempt time, so a runner that pauses cannot end the window early.
+        #expect(s.lastGiveBack.map { $0 <= s.clock.now() } == true)
+        keyed = true
+        s.lastGiveBack = s.clock.now()
         #expect(!s.boxHoldsKeys(parse("type \"hi\""), backend: s.executor))
+        // Once the window has passed, the box is closed again.
+        s.lastGiveBack = s.clock.now() - ClientSession.giveBackEvery - 1
+        #expect(s.boxHoldsKeys(parse("type \"hi\""), backend: s.executor))
     }
 }

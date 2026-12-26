@@ -93,6 +93,12 @@ SCENARIOS = {
         "what": "the Windows client's limits: it cannot open or bind an app that is not running, and names no front app",
         "fails": "tasks that start with the app closed never reach it",
     },
+    "background-no-table": {
+        "mode": "background",
+        "no_tables": True,
+        "what": "Background with an empty element table, as prd4 ran (elements 0 on every turn)",
+        "fails": "pixel clicks are judged with nothing named under them",
+    },
     "linux-client": {
         "profile": "linux",
         "mode": "background",
@@ -485,7 +491,9 @@ async def run_case(
         client.executor = agent_sim.SimExecutor(world, session.clock, KillSwitch(), tables[1] if tables else None)
         if world.harness.get("drive_ask"):
             escalation.setup(session, agent_sim.BUNDLES.get(app or ""))
-        capture = WireCapture(world, client, tables, lambda: session.telemetry, bool(target))
+        capture = WireCapture(
+            world, client, tables, lambda: session.telemetry, bool(target) and not spec.get("no_tables")
+        )
         client.report()  # the app's first client.state, before any request
         capture.poll()
         producer = asyncio.create_task(_frames(capture, fps))

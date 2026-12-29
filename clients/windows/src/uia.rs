@@ -3,9 +3,38 @@
 //! a cache request scoped to the target's top-level windows) and hands them
 //! here, so the mapping and the privacy rules are tested on any OS.
 
+use std::borrow::Cow;
+
 use freefall_client_core::backend::AxAction;
 use freefall_client_core::privacy::{AxNode, SECURE_BACKGROUND_FOCUS, SECURE_ROLE, TargetBinding};
 use freefall_client_core::protocol::AxElement;
+
+/// How long UI Automation waits for the app each time it asks it something
+/// (Windows' own default is 20 s). The session waits with it, and so does Esc
+/// twice, so an app that hangs is given up on soon.
+pub const TIMEOUT_MS: u32 = 2_000;
+/// UIA_E_TIMEOUT: the app did not answer within that time.
+pub const TIMED_OUT: i32 = 0x8013_1505_u32 as i32;
+/// The error of an action the app did not answer in time. It may still happen,
+/// so nothing may do it a second time without looking first.
+pub const NO_ANSWER: &str = "app_not_responding: the app did not answer in time, so this may or may not have \
+worked; look at a new screenshot before doing it again";
+
+/// How this client's UI Automation object is set up (`win::ax::automation`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClientSettings {
+    pub timeout_ms: u32,
+    /// Windows' default: an action first gives its element the keyboard,
+    /// which can bring the app to the front. Background mode never does (#747).
+    pub focus_first: bool,
+}
+
+pub fn client_settings(background: bool) -> ClientSettings {
+    ClientSettings {
+        timeout_ms: TIMEOUT_MS,
+        focus_first: !background,
+    }
+}
 
 /// UIA_*ControlTypeId values.
 pub mod control {
@@ -90,6 +119,16 @@ pub mod property {
     /// Cached too, each only when the system accepts it: they tell a dialog
     /// (`uia::is_dialog`), and an unknown one reads as "not a dialog".
     pub const DIALOG: [i32; 3] = [CLASS_NAME, WINDOW_IS_MODAL, IS_DIALOG];
+
+    /// TogglePattern.ToggleState.
+    pub const TOGGLE_STATE: i32 = 30086;
+    /// SelectionItemPattern.IsSelected.
+    pub const IS_SELECTED: i32 = 30079;
+    /// The element that names this one: the text beside a field.
+    pub const LABELED_BY: i32 = 30018;
+    /// Cached too, when the system accepts them: whether a switch is on
+    /// (`uia::state`), and a field's label on screen.
+    pub const STATE: [i32; 3] = [TOGGLE_STATE, IS_SELECTED, LABELED_BY];
 }
 
 /// The window class of a classic Win32 dialog box (MessageBox, the common
@@ -102,6 +141,99 @@ pub const DIALOG_CLASS: &str = "#32770";
 /// `dialog` of every element in it.
 pub fn is_dialog(e: &UiaElement) -> bool {
     e.is_dialog || e.is_modal || (e.control_type == control::WINDOW && e.class_name == DIALOG_CLASS)
+}
+
+/// Windows calls the arrow of a drop-down list "Open", and "Close" while the
+/// list is out. In a file dialog that makes three buttons "Open", and only one
+/// of them opens the file. Say whose arrow it is: "File name: list".
+pub fn name_list_arrow(e: &mut UiaElement) {
+    if e.control_type != control::COMBO_BOX {
+        return;
+    }
+    let whose = e.name.trim().trim_end_matches(':').trim_end();
+    let name = if whose.is_empty() {
+        "list".to_string()
+    } else {
+        format!("{whose}: list")
+    };
+    // A classic list, or the one of a Windows Forms app. A button in the list
+    // of a web page, such as "Clear", keeps its name.
+    let class = e.class_name.to_ascii_lowercase();
+    let classic = matches!(class.as_str(), "combobox" | "comboboxex32") || class.contains(".combobox.");
+    for c in &mut e.children {
+        if c.control_type == control::BUTTON
+            && (c.automation_id == "DropDown" || (classic && c.automation_id.is_empty()))
+        {
+            c.name.clone_from(&name);
+        }
+    }
+}
+
+/// One column of a file in File Explorer: an edit field inside the file's list
+/// item (UISmartProperty for the name in the Content view). It is no text box:
+/// the box that renames a file has a class of its own beside the files. One
+/// that has the keyboard, or is a password field, is never left out.
+fn is_file_column(row: &UiaElement, e: &UiaElement) -> bool {
+    row.control_type == control::LIST_ITEM
+        && e.control_type == control::EDIT
+        && matches!(e.class_name.as_str(), "UIProperty" | "UISmartProperty")
+        && e.process_id == row.process_id
+        && !e.is_password
+        && !e.has_keyboard_focus
+}
+
+/// What the columns of a file say beside its name: "12/22/2026 3:05 AM, Text
+/// Document, 1 KB". None: no such columns.
+fn file_columns(row: &UiaElement) -> Option<String> {
+    let says: Vec<String> = row
+        .children
+        .iter()
+        .filter(|c| is_file_column(row, c) && c.automation_id != "System.ItemNameDisplay")
+        .filter_map(|c| c.value.as_deref())
+        // Explorer puts marks for the writing direction into its dates.
+        .map(|v| v.replace(['\u{200e}', '\u{200f}'], ""))
+        .filter(|v| !v.trim().is_empty())
+        .collect();
+    (!says.is_empty()).then(|| clip_value(&says.join(", ")))
+}
+
+/// What a checkbox, switch, radio button or tab shows by a mark, which is
+/// easily missed in a scaled-down picture. The numbers are the ones a Mac
+/// gives, so the brain reads both the same: "1" on, "0" off, "2" in between.
+/// A tab says it only when it is the open one. None: it has no such state.
+fn state(e: &UiaElement) -> Option<&'static str> {
+    match (e.control_type, e.toggle, e.selected) {
+        (_, Some(0), _) | (control::RADIO_BUTTON, None, Some(false)) => Some("0"),
+        (_, Some(1), _) | (control::RADIO_BUTTON | control::TAB_ITEM, None, Some(true)) => Some("1"),
+        (_, Some(2), _) => Some("2"),
+        _ => None,
+    }
+}
+
+/// Is the label on screen of this element asked for? Fields only, never of a
+/// password field or anything under one.
+pub fn reads_label(control_type: i32, is_password: bool, under_password: bool) -> bool {
+    !is_password
+        && !under_password
+        && matches!(
+            control_type,
+            control::EDIT | control::COMBO_BOX | control::SLIDER | control::SPINNER
+        )
+}
+
+/// The title and label of an element: its name, else the label on screen
+/// beside it; then that label when it says more, and the help text. The help
+/// text always stays, the gate reads it too.
+fn names(e: &UiaElement) -> (Option<&str>, Option<Cow<'_, str>>) {
+    let (name, beside, help) = (non_empty(&e.name), non_empty(&e.labeled_by), non_empty(&e.help_text));
+    let label = match (name, beside, help) {
+        (Some(n), Some(b), None) if b.trim() != n.trim() => Some(Cow::Borrowed(b)),
+        (Some(n), Some(b), Some(h)) if b.trim() != n.trim() && b.trim() != h.trim() => {
+            Some(Cow::Owned(format!("{b}. {h}")))
+        }
+        (_, _, h) => h.map(Cow::Borrowed),
+    };
+    (name.or(beside), label)
 }
 
 /// Longest field value put in an element table.
@@ -143,6 +275,12 @@ pub struct UiaElement {
     pub help_text: String,
     /// ValuePattern.Value; never read for password fields.
     pub value: Option<String>,
+    /// The name of UIA_LabeledByPropertyId's element: a field's label on screen.
+    pub labeled_by: String,
+    /// TogglePattern.ToggleState: 0 off, 1 on, 2 in between. None: no toggle.
+    pub toggle: Option<i32>,
+    /// SelectionItemPattern.IsSelected. None: nothing to select.
+    pub selected: Option<bool>,
     pub is_enabled: bool,
     /// UIA_IsPasswordPropertyId.
     pub is_password: bool,
@@ -165,7 +303,27 @@ pub struct UiaElement {
     /// Among the first MAX_NODES elements the read looked at: what the read
     /// kept before out-of-view elements were left out (`AxNode::first_read`).
     pub first_read: bool,
+    /// The top-level window this tree was read from, set on its root only.
+    pub top_window: isize,
     pub children: Vec<UiaElement>,
+}
+
+/// A window of the target that did not answer in time stands for a password
+/// field over all of it that has the keyboard: what is in it is not known, so
+/// typing asks and nothing is drawn over it. Out of view: never a row of the
+/// table.
+pub fn unread_window(top_window: isize, process_id: u32, rect: [i64; 4]) -> UiaElement {
+    UiaElement {
+        handle: usize::MAX, // no live element
+        control_type: control::WINDOW,
+        is_password: true,
+        has_keyboard_focus: true,
+        offscreen: true,
+        process_id,
+        rect,
+        top_window,
+        ..Default::default()
+    }
 }
 
 /// Bounds of one read, so a huge app cannot stall the session: it ends once
@@ -296,24 +454,33 @@ pub fn read_subtree<E: Cached>(
     out.offscreen = !listed;
     out.first_read = first_read;
     out.children = children;
+    name_list_arrow(&mut out);
     Some(out)
 }
 
-fn non_empty(s: &str) -> Option<String> {
-    (!s.trim().is_empty()).then(|| s.to_string())
+fn non_empty(s: &str) -> Option<&str> {
+    (!s.trim().is_empty()).then_some(s)
 }
 
 /// `start_time` answers the start time of a pid (GetProcessTimes), so each
 /// node carries the app instance it belongs to and the core can drop nodes
 /// of any other process.
 pub fn to_ax(e: &UiaElement, start_time: &dyn Fn(u32) -> Option<u64>) -> AxNode {
+    let (title, label) = names(e);
     AxNode {
         role: role(e.control_type).to_string(),
-        title: non_empty(&e.name),
-        label: non_empty(&e.help_text),
+        title: title.map(str::to_string),
+        label: label.map(Cow::into_owned),
         placeholder: None,
-        id: non_empty(&e.automation_id),
-        value: if e.is_password { None } else { e.value.clone() },
+        id: non_empty(&e.automation_id).map(str::to_string),
+        value: if e.is_password {
+            None
+        } else {
+            e.value
+                .clone()
+                .or_else(|| file_columns(e))
+                .or_else(|| state(e).map(str::to_string))
+        },
         enabled: e.is_enabled,
         secure: e.is_password,
         focused: e.has_keyboard_focus,
@@ -328,7 +495,8 @@ pub fn to_ax(e: &UiaElement, start_time: &dyn Fn(u32) -> Option<u64>) -> AxNode 
         children: if e.is_password {
             Vec::new()
         } else {
-            e.children.iter().map(|c| to_ax(c, start_time)).collect()
+            let listed = e.children.iter().filter(|c| !is_file_column(e, c));
+            listed.map(|c| to_ax(c, start_time)).collect()
         },
     }
 }
@@ -386,32 +554,79 @@ pub fn locate<'a>(
             // Never a row of the table: only what is under it can match.
             return e.children.iter().find_map(|c| walk(c, el, start_time, target));
         }
-        let close = |a: i64, b: i64| (a - b).abs() <= 1;
+        let close = |a: i64, b: i64| a.abs_diff(b) <= 1;
         let rect_close = |r: [i64; 4]| close(r[0], el.x) && close(r[1], el.y) && close(r[2], el.w) && close(r[3], el.h);
         if e.is_password {
             // Never anything under it.
             return (el.role == SECURE_ROLE && rect_close(e.rect)).then_some(e);
         }
-        let n = to_ax(
-            &UiaElement {
-                children: Vec::new(),
-                ..e.clone()
-            },
-            start_time,
-        );
-        if n.role == el.role
-            && (n.title.as_ref(), n.label.as_ref(), n.id.as_ref())
-                == (el.title.as_ref(), el.label.as_ref(), el.id.as_ref())
-            && close(n.rect[0], el.x)
-            && close(n.rect[1], el.y)
-            && close(n.rect[2], el.w)
-            && close(n.rect[3], el.h)
+        // The same names as `to_ax` gives, compared in place: a copy of the
+        // element would copy everything under it as well.
+        let (title, label) = names(e);
+        if role(e.control_type) == el.role
+            && title == el.title.as_deref()
+            && label.as_deref() == el.label.as_deref()
+            && non_empty(&e.automation_id) == el.id.as_deref()
+            && rect_close(e.rect)
         {
             return Some(e);
         }
-        e.children.iter().find_map(|c| walk(c, el, start_time, target))
+        e.children
+            .iter()
+            .filter(|c| !is_file_column(e, c))
+            .find_map(|c| walk(c, el, start_time, target))
     }
     roots.iter().find_map(|r| walk(r, el, start_time, target))
+}
+
+/// A Windows Forms push button, by window class. It answers UI Automation only
+/// when its click code is over, which for one that shows a dialog is when the
+/// dialog closes; the same click as a posted message leaves both free.
+pub fn is_forms_button(class: &str) -> bool {
+    class.to_ascii_lowercase().starts_with("windowsforms10.button.")
+}
+
+/// A classic edit box, by window class. Text set through ValuePattern shows in
+/// it, but a box with several lines does not tell its program (Windows sends
+/// no EN_CHANGE for WM_SETTEXT there), which then goes on with the old text.
+pub fn is_classic_edit(class: &str) -> bool {
+    let class = class.to_ascii_lowercase();
+    class == "edit" || class.starts_with("windowsforms10.edit.")
+}
+
+/// The text as a classic edit box takes it (its line break is "\r\n"); None
+/// when a box with one line would drop the line breaks in it.
+pub fn edit_text(text: &str, multiline: bool) -> Option<String> {
+    if !multiline && text.contains(['\r', '\n']) {
+        return None;
+    }
+    let lines = text.replace("\r\n", "\n").replace('\r', "\n");
+    Some(lines.replace('\n', "\r\n"))
+}
+
+/// What a box shows after `typed` went in behind `before`: an error when it
+/// kept the old text or took only a part. A program may write it another way
+/// ("5" as "5.00"). Never says the text itself.
+pub fn took_text(before: &str, typed: &str, shown: &str) -> Result<(), String> {
+    let lines = |s: &str| s.replace("\r\n", "\n").replace('\r', "\n");
+    let (before, typed, shown) = (lines(before), lines(typed), lines(shown));
+    if typed.is_empty() {
+        return Ok(());
+    }
+    if shown == before {
+        return Err("type_not_delivered: the box did not take the text".into());
+    }
+    if let Some(took) = shown.strip_prefix(before.as_str())
+        && took != typed
+        && typed.starts_with(took)
+    {
+        return Err(format!(
+            "type_not_delivered: the box took only the first {} of {} characters",
+            took.chars().count(),
+            typed.chars().count()
+        ));
+    }
+    Ok(())
 }
 
 /// What the backend does through UI Automation for one action.
@@ -421,6 +636,8 @@ pub enum UiaAct {
     Toggle,
     Select,
     Expand,
+    /// Only for a click by position on an open list or menu ([`crate::surface`]).
+    Collapse,
     /// LegacyIAccessiblePattern.DoDefaultAction: the last press fallback.
     DefaultAction,
     Focus,
@@ -432,7 +649,12 @@ impl UiaAct {
     /// `observed.via` for the result.
     pub fn via(&self) -> &'static str {
         match self {
-            UiaAct::Invoke | UiaAct::Toggle | UiaAct::Select | UiaAct::Expand | UiaAct::DefaultAction => "ax-press",
+            UiaAct::Invoke
+            | UiaAct::Toggle
+            | UiaAct::Select
+            | UiaAct::Expand
+            | UiaAct::Collapse
+            | UiaAct::DefaultAction => "ax-press",
             UiaAct::Focus => "ax-focus",
             UiaAct::SetValue(_) => "ax-value",
         }
@@ -606,6 +828,268 @@ mod tests {
         let mut pane = el(50033, "x", [0, 0, 1, 1]);
         pane.class_name = DIALOG_CLASS.into();
         assert!(!is_dialog(&el(control::WINDOW, "Reports", [0, 0, 1, 1])) && !is_dialog(&pane));
+    }
+
+    #[test]
+    fn a_hung_app_is_given_up_on_soon_and_background_never_focuses() {
+        let (background, drive) = (client_settings(true), client_settings(false));
+        // Windows' own default is 20 s per question.
+        assert!(background.timeout_ms <= 2_000 && drive.timeout_ms <= 2_000);
+        assert!(!background.focus_first && drive.focus_first);
+        assert!(NO_ANSWER.starts_with("app_not_responding: "));
+    }
+
+    #[test]
+    fn a_window_that_does_not_answer_counts_as_a_password_field() {
+        use freefall_client_core::privacy::{gate_table, secure_rects, types_into_secure};
+        let (window, me) = fixture();
+        let start = |pid: u32| (pid == me.pid).then_some(me.start_time);
+        let hung = to_ax(&unread_window(7, me.pid, [0, 0, 400, 300]), &start);
+        let roots = [hung];
+        assert!(types_into_secure(&roots, me, None), "typing asks");
+        assert_eq!(secure_rects(&roots, me), [[0, 0, 400, 300]], "nothing is drawn there");
+        let (table, _) = element_table(&roots, me, [400, 300]);
+        assert!(table.is_empty() && gate_table(&roots, me, [400, 300], &table).is_empty());
+        // Nor can an element line find it.
+        let (table, _) = element_table(&[to_ax(&window, &start)], me, [400, 300]);
+        for el in &table {
+            assert!(locate(&[unread_window(7, me.pid, [el.x, el.y, el.w, el.h])], el, &start, me).is_none());
+        }
+    }
+
+    #[test]
+    fn the_arrow_of_a_drop_down_list_says_whose_it_is() {
+        let name = |class: &str, list: &str, id: &str| {
+            let mut e = UiaElement {
+                control_type: control::COMBO_BOX,
+                class_name: class.into(),
+                name: list.into(),
+                children: vec![UiaElement {
+                    control_type: control::BUTTON,
+                    name: "Open".into(),
+                    automation_id: id.into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            name_list_arrow(&mut e);
+            e.children.remove(0).name
+        };
+        assert_eq!(name("ComboBox", "File name:", ""), "File name: list");
+        assert_eq!(name("WindowsForms10.COMBOBOX.app.0.1", "Size", ""), "Size: list");
+        assert_eq!(name("ComboBox", "", ""), "list");
+        assert_eq!(name("AppControlHost", "File name:", "DropDown"), "File name: list");
+        assert_eq!(name("ComboBox", "Size", "help"), "Open");
+        assert_eq!(name("search combobox", "Search", ""), "Open", "a web page's own button");
+        // The read gives it that name.
+        let mut list = fake(
+            control::COMBO_BOX,
+            "File name:",
+            [0, 0, 100, 20],
+            vec![fake(control::BUTTON, "Open", [80, 0, 20, 20], vec![])],
+        );
+        list.class = "ComboBox";
+        assert_eq!(read_fake(&list).0.children[0].name, "File name: list");
+    }
+
+    #[test]
+    fn a_file_in_explorer_is_one_row_with_its_columns() {
+        let me = TargetBinding {
+            pid: 42,
+            start_time: 1000,
+        };
+        let el = |control_type, name: &str, class: &str, value: Option<&str>, rect| UiaElement {
+            control_type,
+            name: name.into(),
+            class_name: class.into(),
+            value: value.map(Into::into),
+            is_enabled: true,
+            process_id: 42,
+            rect,
+            ..Default::default()
+        };
+        let mut file = el(control::LIST_ITEM, "report", "UIItem", None, [174, 0, 598, 24]);
+        let column = |id: &str, name, value| UiaElement {
+            automation_id: id.into(),
+            ..el(control::EDIT, name, "UIProperty", Some(value), [196, 0, 200, 19])
+        };
+        file.children = vec![
+            column("System.ItemNameDisplay", "Name", "report"),
+            column(
+                "System.DateModified",
+                "Date modified",
+                "\u{200e}12/22/2026 \u{200f}3:05 AM",
+            ),
+            column("System.ItemTypeText", "Type", "Text Document"),
+            column("System.Size", "Size", "1 KB"),
+        ];
+        let start = |_| Some(1000);
+        let rows = |e: &UiaElement| -> Vec<(String, Option<String>, Option<String>)> {
+            let (table, _) = element_table(&[to_ax(e, &start)], me, [1920, 1080]);
+            table.into_iter().map(|e| (e.role, e.title, e.value)).collect()
+        };
+        let row = |role: &str, title: &str, value: Option<&str>| {
+            (role.to_string(), Some(title.to_string()), value.map(str::to_string))
+        };
+        let says = "12/22/2026 3:05 AM, Text Document, 1 KB";
+        assert_eq!(rows(&file), [row("row", "report", Some(says))]);
+        // An element line cannot name a column either.
+        let (table, _) = element_table(&[to_ax(&file.children[1], &start)], me, [1920, 1080]);
+        assert!(locate(std::slice::from_ref(&file), &table[0], &start, me).is_none());
+        // One with the keyboard, or a password field, is never hidden.
+        file.children[3].has_keyboard_focus = true;
+        file.children[2].is_password = true;
+        let shown = rows(&file);
+        assert!(shown.contains(&row("field", "Size", Some("1 KB"))) && shown.iter().any(|r| r.0 == SECURE_ROLE));
+        // A text box of another app inside a row stays a field.
+        let mut task = el(control::LIST_ITEM, "Task", "ListBoxItem", None, [174, 0, 598, 24]);
+        task.children = vec![el(control::EDIT, "Note", "TextBox", Some("call"), [196, 0, 200, 19])];
+        assert_eq!(
+            rows(&task),
+            [row("row", "Task", None), row("field", "Note", Some("call"))]
+        );
+    }
+
+    #[test]
+    fn the_table_says_whether_a_switch_is_on() {
+        let shown = |control_type, toggle, selected| {
+            let e = UiaElement {
+                control_type,
+                toggle,
+                selected,
+                ..Default::default()
+            };
+            to_ax(&e, &|_| None).value
+        };
+        for (toggle, says) in [(0, "0"), (1, "1"), (2, "2")] {
+            for kind in [control::CHECK_BOX, control::BUTTON, control::MENU_ITEM] {
+                assert_eq!(shown(kind, Some(toggle), None).as_deref(), Some(says));
+            }
+        }
+        assert_eq!(shown(control::CHECK_BOX, Some(9), None), None, "not a state we know");
+        assert_eq!(shown(control::RADIO_BUTTON, None, Some(true)).as_deref(), Some("1"));
+        assert_eq!(shown(control::RADIO_BUTTON, None, Some(false)).as_deref(), Some("0"));
+        assert_eq!(shown(control::TAB_ITEM, None, Some(true)).as_deref(), Some("1"));
+        assert_eq!(shown(control::TAB_ITEM, None, Some(false)), None);
+        assert_eq!(shown(control::LIST_ITEM, None, Some(true)), None);
+        assert_eq!(shown(control::BUTTON, None, None), None);
+        // A field's own text comes first, and a password field says nothing.
+        let field = UiaElement {
+            control_type: control::COMBO_BOX,
+            value: Some("Blue".into()),
+            toggle: Some(1),
+            ..Default::default()
+        };
+        assert_eq!(to_ax(&field, &|_| None).value.as_deref(), Some("Blue"));
+        let secret = UiaElement {
+            is_password: true,
+            ..field
+        };
+        assert_eq!(to_ax(&secret, &|_| None).value, None);
+    }
+
+    #[test]
+    fn a_field_is_called_what_the_screen_calls_it() {
+        let shown = |name: &str, beside: &str, help: &str| {
+            let e = UiaElement {
+                control_type: control::EDIT,
+                name: name.into(),
+                labeled_by: beside.into(),
+                help_text: help.into(),
+                ..Default::default()
+            };
+            let n = to_ax(&e, &|_| None);
+            (n.title.unwrap_or_default(), n.label.unwrap_or_default())
+        };
+        let is = |title: &str, label: &str| (title.to_string(), label.to_string());
+        assert_eq!(shown("", "Account name", ""), is("Account name", ""));
+        assert_eq!(
+            shown("", "Account name", "As on the card"),
+            is("Account name", "As on the card")
+        );
+        assert_eq!(
+            shown("txtAccount", "Account name", ""),
+            is("txtAccount", "Account name")
+        );
+        // The help text stays: the gate reads it.
+        assert_eq!(
+            shown("txtNo", "Number", "Card number"),
+            is("txtNo", "Number. Card number")
+        );
+        assert_eq!(shown("Name", "Name", "Help"), is("Name", "Help"));
+        assert_eq!(shown("Name", " ", ""), is("Name", ""));
+        assert!(reads_label(control::EDIT, false, false));
+        assert!(!reads_label(control::EDIT, true, false) && !reads_label(control::EDIT, false, true));
+        assert!(!reads_label(control::BUTTON, false, false), "a button names itself");
+        // An element line finds the field by those names.
+        let (mut window, me) = fixture();
+        let start = |pid: u32| (pid == me.pid).then_some(me.start_time);
+        window.children[1].name.clear();
+        window.children[1].labeled_by = "Account name".into();
+        let (table, _) = element_table(&[to_ax(&window, &start)], me, [400, 300]);
+        let field = table.iter().find(|e| e.role == "field").unwrap();
+        assert_eq!(field.title.as_deref(), Some("Account name"));
+        assert_eq!(
+            locate(std::slice::from_ref(&window), field, &start, me).unwrap().handle,
+            1
+        );
+    }
+
+    #[test]
+    fn locate_asks_once_per_element_and_keeps_its_one_pixel() {
+        let (mut window, me) = fixture();
+        let start = |_: u32| Some(me.start_time);
+        let (table, _) = element_table(&[to_ax(&window, &start)], me, [400, 300]);
+        let mut button = table.into_iter().find(|e| e.role == "button").unwrap();
+        let calls = std::cell::Cell::new(0);
+        let counted = |pid| {
+            calls.set(calls.get() + 1);
+            start(pid)
+        };
+        assert!(locate(std::slice::from_ref(&window), &button, &counted, me).is_some());
+        assert_eq!(calls.get(), 4, "the window, the password field, the field, the button");
+        window.children[2].rect[0] = i64::MIN;
+        button.x = i64::MIN + 1;
+        assert!(locate(std::slice::from_ref(&window), &button, &start, me).is_some());
+        for x in [i64::MIN + 2, 0, i64::MAX] {
+            button.x = x;
+            assert!(locate(std::slice::from_ref(&window), &button, &start, me).is_none());
+        }
+    }
+
+    #[test]
+    fn classic_controls_are_told_by_class() {
+        assert!(is_forms_button("WindowsForms10.BUTTON.app.0.141b42a_r8_ad1"));
+        for other in ["Button", "WindowsForms10.EDIT.app.0.1", "MyButton", ""] {
+            assert!(!is_forms_button(other), "{other}");
+        }
+        assert!(is_classic_edit("Edit") && is_classic_edit("WindowsForms10.EDIT.app.0.1"));
+        for other in [
+            "RichEdit20W",
+            "RICHEDIT50W",
+            "Scintilla",
+            "WindowsForms10.BUTTON.app.0.1",
+        ] {
+            assert!(!is_classic_edit(other), "{other}");
+        }
+        assert_eq!(edit_text("a\nb\r\nc", true).as_deref(), Some("a\r\nb\r\nc"));
+        assert_eq!(edit_text("a\nb", false), None);
+        assert_eq!(edit_text("ab", false).as_deref(), Some("ab"));
+    }
+
+    #[test]
+    fn a_box_that_keeps_its_text_or_cuts_the_new_one_is_said() {
+        assert_eq!(took_text("a", "b", "ab"), Ok(()));
+        assert_eq!(took_text("a", "b\nc", "ab\r\nc"), Ok(()));
+        assert_eq!(took_text("", "5", "5.00"), Ok(()), "written another way");
+        assert_eq!(took_text("a", "", "a"), Ok(()), "nothing was typed");
+        assert!(took_text("3", "5", "3").is_err());
+        let cut = took_text("report", " two shopping", "report two").unwrap_err();
+        assert_eq!(
+            cut,
+            "type_not_delivered: the box took only the first 4 of 13 characters"
+        );
+        assert!(!cut.contains("shopping"));
     }
 
     #[test]
@@ -866,6 +1350,7 @@ mod tests {
     struct Fake {
         control_type: i32,
         name: String,
+        class: &'static str,
         offscreen: Option<bool>,
         password: bool,
         focused: bool,
@@ -922,6 +1407,7 @@ mod tests {
             UiaElement {
                 control_type: e.control_type,
                 name: e.name.clone(),
+                class_name: e.class.into(),
                 is_enabled: true,
                 is_password: e.password,
                 has_keyboard_focus: e.focused,

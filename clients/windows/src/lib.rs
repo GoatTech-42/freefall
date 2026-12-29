@@ -12,7 +12,8 @@
 //!   and focused by element ([`uia`], `win::ax`).
 //! - input: UIA patterns (Invoke, Toggle, Select, Value, SetFocus) for
 //!   element lines and posted window messages for raw lines in background
-//!   mode, never moving the pointer ([`background`]); SendInput tagged with
+//!   mode, never moving the pointer ([`background`]), or the control at the
+//!   point where an app ignores those ([`surface`]); SendInput tagged with
 //!   EVENT_TAG only in drive mode, refused while a modifier is held ([`keys`]).
 //! - user monitor: low-level keyboard and mouse hooks; Esc twice stops
 //!   everything, user input takes over ([`hooks`], `win::monitor`).
@@ -27,6 +28,7 @@ pub mod frame;
 pub mod hooks;
 pub mod keys;
 pub mod launch;
+pub mod surface;
 pub mod tray;
 pub mod uia;
 pub mod winlist;

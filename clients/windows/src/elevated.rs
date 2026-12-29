@@ -151,7 +151,7 @@ mod tests {
             Ok(())
         );
         assert!(
-            check_points(&[scroll.clone()], (200.0, 0.0), &up).is_err(),
+            check_points(std::slice::from_ref(&scroll), (200.0, 0.0), &up).is_err(),
             "the pointer is there already"
         );
         assert!(check_points(&[to(200.0), scroll], (0.0, 0.0), &up).is_err());

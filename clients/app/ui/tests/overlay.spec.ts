@@ -167,6 +167,35 @@ describe('PillApp', () => {
   })
 })
 
+describe('a window that is up before the app answers', () => {
+  beforeEach(() => vi.useFakeTimers())
+  afterEach(() => vi.useRealTimers())
+  const confirm = { confirm_id: 'k1', summary: 'press return (send)', countdown_s: 3 }
+
+  it('asks again, so the pill has its question and its language', async () => {
+    const { api } = fakeApi({ confirm, rev: 1 }, 'nl')
+    const early = new Error('state not managed')
+    vi.mocked(api.boot).mockRejectedValueOnce(early)
+    vi.mocked(api.overlayModel).mockRejectedValueOnce(early).mockRejectedValueOnce(early)
+    const w = mount(PillApp, { props: { api } })
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(w.text()).toContain('press return (send)')
+    expect(w.text()).toContain('Freefall wil dit doen')
+  })
+
+  it('keeps a change that is newer than the first answer', async () => {
+    const { api, push } = fakeApi()
+    let answer: (m: OverlayModel) => void = () => {}
+    vi.mocked(api.overlayModel).mockReturnValueOnce(new Promise((r) => (answer = r)))
+    const w = mount(PillApp, { props: { api } })
+    await vi.advanceTimersByTimeAsync(0)
+    push({ confirm, rev: 2 })
+    answer({ ...emptyOverlay, rev: 1 })
+    await vi.advanceTimersByTimeAsync(0)
+    expect(w.text()).toContain('press return (send)')
+  })
+})
+
 describe('PillApp consent', () => {
   it('the first-frame consent of a real run uses Accept and its own title', async () => {
     const { api, push } = fakeApi()

@@ -692,6 +692,12 @@ fn main() {
                 blurred: Mutex::new(None),
             });
             tauri_app.manage(state.clone());
+            // Only now the windows (`"create": false` in tauri.conf.json): a
+            // window made before the state exists can load first, and every
+            // question it asks at its start then fails.
+            for config in tauri_app.config().app.windows.clone() {
+                tauri::WebviewWindowBuilder::from_config(&handle, &config)?.build()?;
+            }
             state.bridge.set_drive_consent(state.settings.get().drive_consent);
             extra::register_talk(&handle, &state);
 

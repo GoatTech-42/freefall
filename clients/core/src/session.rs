@@ -107,7 +107,7 @@ pub type UserMonitor = Box<dyn FnMut() -> Vec<UserEvent>>;
 /// process name a session binds (`--private`): the planner writes
 /// `open "Calculator"` for the `CalculatorApp` it sees. Only decides whether
 /// an `open` names the app already shared; it never widens what is shared.
-const APP_NAMES: [(&str, &[&str]); 24] = [
+const APP_NAMES: [(&str, &[&str]); 25] = [
     ("win32calc", &["calculator", "calc", "calculatorapp"]),
     ("winword", &["word", "microsoft word"]),
     ("excel", &["microsoft excel"]),
@@ -125,6 +125,18 @@ const APP_NAMES: [(&str, &[&str]); 24] = [
     ("firefox", &["mozilla firefox"]),
     ("whatsapp.root", &["whatsapp"]),
     ("vlc", &["vlc media player"]),
+    // LibreOffice's windows belong to soffice.bin, whichever part is open.
+    (
+        "soffice.bin",
+        &[
+            "libreoffice",
+            "libreoffice writer",
+            "libreoffice calc",
+            "libreoffice impress",
+            "libreoffice draw",
+            "soffice",
+        ],
+    ),
     ("calculatorapp", &["calculator", "calc", "calculatrice"]),
     (
         "systemsettings",
@@ -2011,6 +2023,9 @@ mod tests {
         assert!(names_app("calculatrice", "CalculatorApp"));
         assert!(names_app("Word", "WINWORD") && names_app("Microsoft Excel", "excel"));
         assert!(names_app("Calculator", "win32calc"));
+        for name in ["LibreOffice", "LibreOffice Writer", "soffice.exe", "soffice"] {
+            assert!(names_app(name, "soffice.bin"), "{name}");
+        }
         assert!(!names_app("Word", "wordpad"));
         assert!(names_app("the Settings", "SystemSettings"));
         assert!(names_app("File Explorer", "explorer"));

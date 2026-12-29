@@ -857,6 +857,7 @@ fn main() {
             for config in tauri_app.config().app.windows.clone() {
                 tauri::WebviewWindowBuilder::from_config(&handle, &config)?.build()?;
             }
+            state.bridge.hide_apps(&state.settings.get().hidden_apps);
             state.bridge.set_drive_consent(state.settings.get().drive_consent);
             extra::register_talk(&handle, &state);
 

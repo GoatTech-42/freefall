@@ -160,6 +160,9 @@ fn apply_change(handle: &AppHandle, app: &Arc<App>, before: &Settings, after: &S
         app.ptt.choose(&after.microphone);
         app.mic_check.choose(&after.microphone);
     }
+    if before.hidden_apps != after.hidden_apps {
+        app.bridge.hide_apps(&after.hidden_apps);
+    }
     if before.drive_consent != after.drive_consent {
         // Revoking stops a Drive task at once.
         app.bridge.set_drive_consent(after.drive_consent);

@@ -5,6 +5,7 @@ import { format, langFromLocale, setLang, t } from '../i18n'
 import type { SettingsTab, SettingsView } from '../types'
 import Icon from './Icon.vue'
 import ModelSettings from './ModelSettings.vue'
+import HiddenApps from './HiddenApps.vue'
 import MoreGroup from './MoreGroup.vue'
 import NotesPanel from './NotesPanel.vue'
 import SelectMenu from './SelectMenu.vue'
@@ -151,6 +152,9 @@ async function checkUpdate() {
         <h2 class="grph">{{ t('history.title') }}</h2>
         <p class="mute sm">{{ t('privacy.history.hint') }}</p>
         <button type="button" class="btn gap-tm" data-testid="open-history" @click="emit('history')">{{ t('privacy.history') }}</button>
+        <MoreGroup :active="!!view.settings.hidden_apps.length">
+          <HiddenApps :api="api" :apps="view.settings.hidden_apps" @set="(v) => set({ hidden_apps: v })" />
+        </MoreGroup>
       </template>
 
       <template v-else>

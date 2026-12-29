@@ -16,7 +16,7 @@ use std::time::Duration;
 use freefall_client_core::backend::{Input, TypedCheck};
 use freefall_client_core::consent;
 use freefall_client_core::plan::PlannedEvent;
-use freefall_client_core::privacy::TargetBinding;
+use freefall_client_core::privacy::{self, TargetBinding};
 use freefall_client_core::protocol::Mode;
 use freefall_client_core::runner::{self, Args, UiHooks};
 use freefall_client_core::safety::{UserEvent, UserEventKind};
@@ -237,7 +237,8 @@ impl Bridge {
 
     /// Running apps for the Private mode picker.
     pub fn list_apps(&self) -> Result<Vec<AppEntry>, AppError> {
-        self.factory.list_apps().map_err(|e| AppError::with("backend", e))
+        let apps = self.factory.list_apps().map_err(|e| AppError::with("backend", e))?;
+        Ok(shown(apps))
     }
 
     /// The user's answer from the confirm pill. Only an open confirmation
@@ -489,6 +490,30 @@ impl Bridge {
         self.sink.overlay_changed(&m);
     }
 
+    /// The apps the user never shows the model. A task in one of them ends.
+    pub fn hide_apps(&self, apps: &[String]) {
+        privacy::set_never_shown(apps);
+        let inside = |t: &TaskInfo| t.state == TaskState::Running && t.app.as_deref().is_some_and(privacy::never_shown);
+        if self.tasks().iter().any(inside) {
+            self.stop_running();
+        }
+    }
+
+    /// An app the user never shows the model is not one to share either: its
+    /// frames would be black, but its controls are read by name. When a list
+    /// exists and nothing tells which app this is, it is not shared.
+    fn may_share(&self, pid: u32) -> Result<(), String> {
+        if !privacy::any_never_shown() {
+            return Ok(());
+        }
+        let hidden = "Settings, Privacy says that the model never sees this app. Take it off the list to share it.";
+        let apps = self.factory.list_apps()?;
+        match apps.iter().find(|a| a.pid == pid) {
+            Some(a) if !privacy::never_shown(&a.name) => Ok(()),
+            _ => Err(hidden.into()),
+        }
+    }
+
     fn run_session(
         &self,
         id: u64,
@@ -498,6 +523,9 @@ impl Bridge {
         stop: &Arc<AtomicBool>,
     ) -> Result<(), String> {
         let mut prepared = self.factory.build(mode, private)?;
+        if private.is_some() {
+            self.may_share(prepared.hooks.target.pid)?;
+        }
         if mode == Mode::Drive {
             prepared.backends.input = Box::new(Aside {
                 inner: prepared.backends.input,
@@ -616,6 +644,11 @@ fn with_stop(mut inner: UserMonitor, stop: Arc<AtomicBool>) -> UserMonitor {
 
 /// How long the UI waits for a finished task in tests.
 pub const TEST_WAIT: Duration = Duration::from_secs(30);
+
+fn shown(mut apps: Vec<AppEntry>) -> Vec<AppEntry> {
+    apps.retain(|a| !privacy::never_shown(&a.name));
+    apps
+}
 
 #[cfg(test)]
 mod tests {
@@ -738,6 +771,22 @@ mod tests {
         assert!((1..=4).contains(&hours), "longer than five minutes, and still a limit");
         assert!(t(Lang::En, "result.failed.time.text").contains(&format!("after {hours} hour")));
         assert!(t(Lang::Nl, "result.failed.time.text").contains(&format!("na {hours} uur")));
+    }
+
+    #[test]
+    fn an_app_the_model_never_sees_is_neither_listed_nor_shared() {
+        // Another name than the other tests use: the list is one per process.
+        let app = |name: &str, pid| AppEntry { name: name.into(), pid };
+        let apps = vec![app("FixtureApp", 1), app("Some-Diary", 2)];
+        let (b, _) = bridge("ws://127.0.0.1:1/v1/session");
+        assert_eq!(b.may_share(99), Ok(()), "without a list nothing is asked");
+        b.hide_apps(&["some-diary".into()]);
+        assert_eq!(shown(apps), vec![app("FixtureApp", 1)]);
+        let known = b.factory.list_apps().unwrap()[0].pid;
+        let (yes, unknown) = (b.may_share(known), b.may_share(known + 1));
+        b.hide_apps(&[]);
+        assert_eq!(yes, Ok(()));
+        assert!(unknown.unwrap_err().contains("never sees this app"));
     }
 
     #[test]

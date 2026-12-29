@@ -12,6 +12,7 @@
 //! (UI Automation control types, AT-SPI roles) before calling in here.
 
 use std::rc::Rc;
+use std::sync::RwLock;
 
 use crate::protocol::{AxElement, DisplayInfo};
 
@@ -125,9 +126,39 @@ fn squash(s: &str) -> String {
         .collect()
 }
 
-/// Whether a window belongs to a password manager: `exe` is the owner's
-/// executable path or name, `title` the window's title.
+/// The apps the user never shows the model, by program name. One list per
+/// process, read at every frame, so a change counts during a run too.
+static NEVER_SHOWN: RwLock<Vec<String>> = RwLock::new(Vec::new());
+
+pub fn set_never_shown(apps: &[String]) {
+    *NEVER_SHOWN.write().unwrap_or_else(|e| e.into_inner()) =
+        apps.iter().map(|a| program(a)).filter(|a| !a.is_empty()).collect();
+}
+
+pub fn any_never_shown() -> bool {
+    !NEVER_SHOWN.read().unwrap_or_else(|e| e.into_inner()).is_empty()
+}
+
+/// Whether the user put this app (its path or program name) on that list.
+/// The whole name counts: "code" is not "codex".
+pub fn never_shown(exe: &str) -> bool {
+    let app = program(exe);
+    !app.is_empty() && NEVER_SHOWN.read().unwrap_or_else(|e| e.into_inner()).contains(&app)
+}
+
+/// The program of a path or name: lower case, no folder, no `.exe`.
+fn program(exe: &str) -> String {
+    let file = exe.trim().rsplit(['/', '\\']).next().unwrap_or_default().to_lowercase();
+    file.strip_suffix(".exe").unwrap_or(&file).to_string()
+}
+
+/// Whether a window belongs to a password manager, or to an app the user never
+/// shows the model: `exe` is the owner's executable path or name, `title` the
+/// window's title.
 pub fn is_password_manager(exe: &str, title: &str) -> bool {
+    if never_shown(exe) {
+        return true;
+    }
     let file = exe.rsplit(['/', '\\']).next().unwrap_or(exe);
     let stem = file
         .strip_suffix(".exe")
@@ -1423,6 +1454,18 @@ mod tests {
         ] {
             assert!(!is_password_manager(exe, title), "{exe} {title}");
         }
+    }
+
+    #[test]
+    fn an_app_the_user_never_shows_is_hidden_like_a_password_manager() {
+        let exe = r"C:\Program Files\Diary\MyDiary.EXE";
+        assert!(!is_password_manager(exe, "Monday"));
+        set_never_shown(&["mydiary".into(), " ".into()]);
+        assert!(is_password_manager(exe, "Monday") && never_shown("/usr/bin/mydiary"));
+        assert!(!is_password_manager(r"C:\apps\mydiary2.exe", "") && !is_password_manager("", ""));
+        assert!(is_password_manager("Bitwarden.exe", ""), "the built-in list stays");
+        set_never_shown(&[]);
+        assert!(!is_password_manager(exe, "Monday"));
     }
 
     #[test]

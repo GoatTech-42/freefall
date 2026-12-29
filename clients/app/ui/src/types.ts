@@ -111,6 +111,8 @@ export interface Settings {
   consent_recipients: string[]
   private_app: string
   drive_consent: boolean
+  /** Programs that are black in every picture. */
+  hidden_apps: string[]
   /** '' = as the system. */
   theme: '' | 'light' | 'dark'
   home_layout: HomeLayout

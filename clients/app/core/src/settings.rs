@@ -46,6 +46,8 @@ pub struct Settings {
     pub consent_recipients: Vec<String>,
     /// Private mode scope remembered from the last use.
     pub private_app: String,
+    /// Programs whose windows are black in every picture the model gets.
+    pub hidden_apps: Vec<String>,
     /// "Allow Drive mode": Drive uses the real pointer and keyboard. Off by
     /// default; only the user's explicit action in Settings turns it on.
     pub drive_consent: bool,
@@ -80,6 +82,7 @@ impl Default for Settings {
             consent_given: false,
             consent_recipients: Vec::new(),
             private_app: String::new(),
+            hidden_apps: Vec::new(),
             drive_consent: false,
             home_layout: "one-box".into(),
             theme: String::new(),
@@ -119,6 +122,14 @@ impl Settings {
             return Err("bad microphone name".into());
         }
         if self.private_app.chars().count() > 100 || self.private_app.chars().any(char::is_control) {
+            return Err("bad app name".into());
+        }
+        if self.hidden_apps.len() > 100
+            || self
+                .hidden_apps
+                .iter()
+                .any(|a| a.trim().is_empty() || a.chars().count() > 100 || a.chars().any(char::is_control))
+        {
             return Err("bad app name".into());
         }
         if !["one-box", "conversation"].contains(&self.home_layout.as_str()) {
@@ -412,6 +423,7 @@ mod tests {
             |s| s.home_layout = "three-boxes".into(),
             |s| s.microphone = "a\nb".into(),
             |s| s.theme = "sepia".into(),
+            |s| s.hidden_apps = vec![" ".into()],
         ] {
             assert!(store.update(f).is_err());
         }

@@ -7,7 +7,7 @@ import MicSettings from '../src/components/MicSettings.vue'
 import SettingsView from '../src/components/SettingsView.vue'
 import { setLang } from '../src/i18n'
 import type { HistoryEntry, Provider, SettingsTab } from '../src/types'
-import { mockApi, view } from './fixtures'
+import { mockApi, view, settings } from './fixtures'
 
 beforeEach(() => setLang('en'))
 
@@ -41,6 +41,20 @@ describe('SettingsView', () => {
     const none = mountIt('general', {}, { ...view(), logs: false })
     expect(none.w.find('[data-testid="more"]').exists()).toBe(false)
     none.w.unmount()
+  })
+  it('hides an app from the model, and shows it again', async () => {
+    const { api, w } = mountIt('privacy')
+    await w.get('[data-testid="more"]').trigger('click')
+    await w.get('[data-testid="hidden-add"]').trigger('click')
+    await flushPromises()
+    const app = w.get('[data-app]').attributes('data-app')!
+    await w.get('[data-app]').trigger('click')
+    expect(api.settingsSet).toHaveBeenLastCalledWith({ hidden_apps: [app] })
+    await w.setProps({ view: view({ settings: settings({ hidden_apps: [app, 'other'] }) }) })
+    expect(w.findAll('[data-hidden]')).toHaveLength(2)
+    await w.get(`[data-hidden="${app}"] button`).trigger('click')
+    expect(api.settingsSet).toHaveBeenLastCalledWith({ hidden_apps: ['other'] })
+    w.unmount()
   })
   it('the theme is the one of the system unless chosen', async () => {
     const { api, w } = mountIt('general')

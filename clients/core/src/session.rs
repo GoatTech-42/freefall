@@ -19,7 +19,7 @@ use crate::plan::{self, Mapping};
 use crate::privacy::{self, AxNode, CaptureScope, FrameGuard, TargetBinding};
 use crate::protocol::brain::AxFocus;
 use crate::protocol::*;
-use crate::safety::{self, ConfirmPolicy, Decision, InputArbiter, UserEvent};
+use crate::safety::{self, ConfirmPolicy, Decision, InputArbiter, UserEvent, UserEventKind};
 use crate::transport::{Incoming, Transport, deadline_after};
 use crate::typed::without_typed_text;
 use crate::ui::{AnswerSource, AudioMsg, AudioSource, ConfirmAnswer, DrawOp, UiEvent, UiObserver};
@@ -1081,7 +1081,14 @@ impl<T: Transport> Client<T> {
         if self.stopped {
             return Err("bad_command: stopped by the user".into());
         }
-        let line = lines::parse(&c.line).map_err(|e| format!("bad_command: {e}"))?;
+        let mut line = lines::parse(&c.line).map_err(|e| format!("bad_command: {e}"))?;
+        if lines::releases_any_button(&c.line)
+            && let Some(key) = self.b.input.held().into_iter().find(|h| h.starts_with("mouse_"))
+        {
+            // The parser reads it as the left button. The brain means the one
+            // it holds: letting go of another leaves the drag going.
+            line = Line::Release { key };
+        }
         if let Line::Draw(d) = &line {
             // Drawings are allowed in every mode and never post input.
             let op = self.draw_op(c, d).map_err(|e| {
@@ -1448,6 +1455,10 @@ impl<T: Transport> Client<T> {
     /// in every mode. Both let go of whatever the agent holds.
     pub fn on_user_event(&mut self, e: UserEvent) -> Result<Decision, String> {
         let interrupts = !matches!(self.cfg.mode, Mode::Background | Mode::Guide);
+        // A dry run posts nothing, so there is no pointer to fight over: moving
+        // the mouse to watch it must not cancel it. A click, a key or a scroll
+        // still does.
+        let interrupts = interrupts && !(self.cfg.mode == Mode::DryRun && e.kind == UserEventKind::MouseMove);
         let busy = interrupts && (!self.queue.is_empty() || !self.b.input.held().is_empty());
         let d = self.arbiter.observe(e, busy);
         let scope = match d {

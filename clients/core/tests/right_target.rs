@@ -1,0 +1,229 @@
+//! A line runs on what the model saw or not at all: the frame, the window, the
+//! list row, the dialog, the field and the focus it was planned on. And what
+//! only moves on by itself (a clock, a count, a caret, this client's own
+//! typing) never stops it. Fake OS backends; nothing on this machine is
+//! captured or touched.
+
+use std::time::Duration;
+
+use freefall_client_core::fakes::{self, FakeHandles};
+use freefall_client_core::plan::PlannedEvent;
+use freefall_client_core::privacy::{AxNode, CaptureScope, TargetBinding, WindowInfo};
+use freefall_client_core::protocol::*;
+use freefall_client_core::safety::{Decision, UserEvent, UserEventKind};
+use freefall_client_core::transport::{Incoming, MemTransport, Transport, mem_pair};
+use freefall_client_core::ui::UiEvent;
+use freefall_client_core::{Client, ClientConfig};
+use serde_json::{Value, json};
+
+const APP: TargetBinding = TargetBinding {
+    pid: 4242,
+    start_time: 1,
+};
+const T: Duration = Duration::from_millis(200);
+const STALE: &str = "stale_target";
+
+/// A session, the brain's end of it, and the fakes behind it.
+struct Rig {
+    c: Client<MemTransport>,
+    brain: MemTransport,
+    h: FakeHandles,
+    mode: Mode,
+}
+
+/// What the client sent since the last look, frames left out.
+type Sent = Vec<(String, Value)>;
+
+impl Rig {
+    fn new(mode: Mode, private: bool) -> Rig {
+        let (end, mut brain) = mem_pair();
+        let (backends, h) = fakes::backends(private.then_some(APP));
+        let mut cfg = ClientConfig::new("freefall-windows/0.1");
+        cfg.mode = mode;
+        cfg.drive_consent = mode == Mode::Drive;
+        if private {
+            cfg.scope = CaptureScope::Private {
+                display: 1,
+                binding: APP,
+                name: "FixtureApp".into(),
+            };
+        }
+        say(
+            &mut brain,
+            "session.created",
+            json!({"session": "s_1", "brain": "test"}),
+        );
+        let mut c = Client::new(cfg, end, backends);
+        c.start(Duration::from_secs(1)).unwrap();
+        let mut rig = Rig { c, brain, h, mode };
+        rig.sent();
+        rig
+    }
+
+    /// With this tree on screen, one frame and its table sent.
+    fn showing(mode: Mode, tree: Vec<AxNode>) -> Rig {
+        let mut rig = Rig::new(mode, true);
+        *rig.h.tree.borrow_mut() = tree;
+        rig.capture();
+        rig
+    }
+
+    fn sent(&mut self) -> Sent {
+        let mut out = Vec::new();
+        while let Some(m) = self.brain.recv(Duration::ZERO).unwrap() {
+            if let Incoming::Text(t) = m {
+                let v: Value = serde_json::from_str(&t).unwrap();
+                out.push((v["type"].as_str().unwrap().to_string(), v["data"].clone()));
+            }
+        }
+        out
+    }
+
+    fn capture(&mut self) -> Sent {
+        assert!(self.c.capture_once().unwrap());
+        self.sent()
+    }
+
+    /// Run lines planned on `frame` (numbered ones on `table`); the error of
+    /// each, or "ok".
+    fn run_on(&mut self, frame: u32, table: &str, lines: &[&str]) -> Vec<String> {
+        let cmds: Vec<Value> = lines
+            .iter()
+            .enumerate()
+            .map(|(i, line)| {
+                let mut c =
+                    json!({"cmd_id": format!("c{i}"), "line": line, "frame_seq": frame, "mode": self.mode.as_str()});
+                if let Some(n) = line.split('#').nth(1) {
+                    let n: u32 = n.split(' ').next().unwrap().parse().unwrap();
+                    c["element"] = json!({"table": table, "n": n});
+                }
+                c
+            })
+            .collect();
+        say(&mut self.brain, "computer.commands", json!({ "cmds": cmds }));
+        self.c.pump(T).unwrap();
+        self.sent()
+            .into_iter()
+            .filter(|(kind, _)| kind == "computer.command.results")
+            .flat_map(|(_, d)| d["results"].as_array().unwrap().clone())
+            .map(|r| r["error"].as_str().unwrap_or("ok").to_string())
+            .collect()
+    }
+
+    fn run(&mut self, line: &str) -> String {
+        self.run_on(1, "t1", &[line]).remove(0)
+    }
+
+    fn posted(&self) -> Vec<String> {
+        self.h.posted.borrow().iter().map(|(_, e)| e.to_string()).collect()
+    }
+}
+
+fn say(brain: &mut MemTransport, kind: &str, data: Value) {
+    let env = json!({"type": kind, "id": "evt_b", "session": "s_1", "ts": 1.0, "data": data});
+    brain.send_text(env.to_string()).unwrap();
+}
+
+fn node(role: &str, title: &str, rect: [i64; 4], children: Vec<AxNode>) -> AxNode {
+    AxNode {
+        role: role.into(),
+        title: (!title.is_empty()).then(|| title.into()),
+        enabled: true,
+        owner: Some(APP),
+        rect,
+        children,
+        ..Default::default()
+    }
+}
+
+fn button(title: &str, rect: [i64; 4]) -> AxNode {
+    node("button", title, rect, vec![])
+}
+
+fn field(title: &str, value: &str, rect: [i64; 4]) -> AxNode {
+    AxNode {
+        value: (!value.is_empty()).then(|| value.into()),
+        ..node("field", title, rect, vec![])
+    }
+}
+
+/// The `n` of the one element called `title` in the last table sent.
+fn n_of(sent: &Sent, title: &str) -> u64 {
+    let (_, d) = sent.iter().rfind(|(k, _)| k == "ax.elements").expect("no table");
+    let all = d["elements"].as_array().expect("an unchanged table");
+    let mut hit = all.iter().filter(|e| e["title"] == title);
+    let n = hit.next().expect(title)["n"].as_u64().unwrap();
+    assert!(hit.next().is_none(), "{title} twice");
+    n
+}
+
+// --------------------------------------------------------- what input means
+
+fn event(kind: UserEventKind, t: f64) -> UserEvent {
+    UserEvent { kind, tag: 0, t }
+}
+
+#[test]
+fn moving_the_mouse_to_watch_a_dry_run_does_not_cancel_it() {
+    let run = |mode, kind| {
+        let mut rig = Rig::new(mode, false);
+        rig.capture();
+        // A wait keeps the batch going.
+        rig.run_on(1, "t1", &["wait 5000", "press a"]);
+        let mut all = (0..5).map(|i| rig.c.on_user_event(event(kind, 1.0 + 0.01 * i as f64)).unwrap());
+        all.find(|d| *d != Decision::Ignore).unwrap_or(Decision::Ignore)
+    };
+    use UserEventKind::*;
+    assert_eq!(run(Mode::DryRun, MouseMove), Decision::Ignore);
+    assert_eq!(
+        run(Mode::Drive, MouseMove),
+        Decision::Interrupt,
+        "real input still yields"
+    );
+    let mut rig = Rig::new(Mode::DryRun, false);
+    rig.capture();
+    for kind in [MouseDown, Scroll, KeyDown { escape: false }, KeyDown { escape: true }] {
+        rig.run_on(1, "t1", &["wait 5000", "press a"]);
+        assert_eq!(rig.c.on_user_event(event(kind, 9.0)).unwrap(), Decision::Interrupt);
+    }
+}
+
+#[test]
+fn release_mouse_lets_go_of_the_button_that_is_held() {
+    for (hold, up) in [
+        ("hold mouse right", "mouse_up right"),
+        ("hold mouse middle", "mouse_up middle"),
+        ("hold mouse", "mouse_up left"),
+    ] {
+        let mut rig = Rig::new(Mode::Drive, false);
+        rig.capture();
+        assert_eq!(rig.run_on(1, "t1", &["move 9 9", hold, "release mouse"]), ["ok"; 3]);
+        assert_eq!(rig.posted().last().unwrap(), up);
+        assert!(rig.h.held.borrow().is_empty());
+    }
+    // A named button is that button.
+    let mut rig = Rig::new(Mode::Drive, false);
+    rig.capture();
+    rig.run_on(1, "t1", &["hold mouse right", "release mouse left"]);
+    assert_eq!(rig.h.held.borrow().names(), ["mouse_right"]);
+}
+
+#[test]
+fn a_stop_returns_to_where_the_button_still_held_went_down() {
+    let mut rig = Rig::new(Mode::Drive, false);
+    rig.capture();
+    let lines = [
+        "move 10 10",
+        "hold mouse",
+        "move 200 200",
+        "hold mouse right",
+        "release mouse left",
+        "move 400 300",
+    ];
+    assert_eq!(rig.run_on(1, "t1", &lines), ["ok"; 6]);
+    let down = rig.h.posted.borrow()[2].1.clone();
+    assert!(matches!(down, PlannedEvent::MouseMove { .. }));
+    rig.c.release_input();
+    let posted = rig.posted();
+    assert_eq!(posted[posted.len() - 2..], [down.to_string(), "mouse_up right".into()]);
+}

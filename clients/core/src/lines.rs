@@ -161,6 +161,12 @@ fn tokens(rest: &str) -> impl Iterator<Item = &str> {
         .filter(|t| !t.is_empty())
 }
 
+/// `release mouse` with no button named: whatever button is held.
+pub fn releases_any_button(line: &str) -> bool {
+    let mut t = tokens(line).map(str::to_ascii_lowercase);
+    t.next().as_deref() == Some("release") && t.next().as_deref() == Some("mouse") && t.next().is_none()
+}
+
 /// A whole or decimal number in the i32 range, rounded half to even like the
 /// Python and Swift parsers. No exponents.
 fn int(tok: Option<&str>) -> Result<i64, String> {

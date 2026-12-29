@@ -227,3 +227,60 @@ fn a_stop_returns_to_where_the_button_still_held_went_down() {
     let posted = rig.posted();
     assert_eq!(posted[posted.len() - 2..], [down.to_string(), "mouse_up right".into()]);
 }
+
+// ------------------------------------------- an answer only in the last note
+
+/// The notes the UI is handed for these brain events.
+fn notes(events: &[(&str, Value)]) -> Vec<Option<String>> {
+    let mut rig = Rig::new(Mode::DryRun, false);
+    let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let out = seen.clone();
+    rig.c.set_observer(Box::new(move |e| {
+        if let UiEvent::Task { note, .. } = e {
+            out.borrow_mut().push(note);
+        }
+    }));
+    for (kind, data) in events {
+        say(&mut rig.brain, kind, data.clone());
+        rig.c.pump(T).unwrap();
+    }
+    drop(rig);
+    seen.take()
+}
+
+fn task(id: u32, state: &str, notes: Value) -> (&'static str, Value) {
+    (
+        "task.updated",
+        json!({"task_id": id, "state": state, "title": "t", "notes": notes}),
+    )
+}
+
+#[test]
+fn an_answer_that_was_only_noted_reaches_the_user_once() {
+    let answer = || Some("It opens at 9.".to_string());
+    let done = |id| task(id, "done", json!(["looked it up", "It opens at 9."]));
+    let active = |id| task(id, "active", json!([]));
+    let said = || ("say", json!({"text": "It opens at 9."}));
+    assert_eq!(notes(&[active(1), done(1)]), [None, answer()]);
+    assert_eq!(notes(&[active(1), done(1), done(1)]), [None, answer(), None], "once");
+    assert_eq!(notes(&[active(1), said(), done(1)]), [None, None], "it was said");
+    assert_eq!(
+        notes(&[active(1), said(), done(1), active(2), done(2)]),
+        [None, None, None, answer()],
+        "what an earlier task said does not count"
+    );
+    assert_eq!(notes(&[done(7)]), [None], "never seen running");
+    assert_eq!(
+        notes(&[active(1), task(1, "stopped", json!(["Task failed: x"]))]),
+        [None, None]
+    );
+    // No answer in them: an instant step's record, the bare word the brain
+    // notes for an empty answer, a brain that sends none.
+    for none in [json!(["instant: open"]), json!(["done"]), json!([" "]), json!([])] {
+        assert_eq!(notes(&[active(1), task(1, "done", none)]), [None, None]);
+    }
+    let typed = notes(&[active(1), task(1, "done", json!(r#"wrote type "hunter2" there"#))]);
+    assert!(!typed[1].as_deref().unwrap().contains("hunter2"), "{typed:?}");
+    let old = ("task.updated", json!({"task_id": 1, "state": "done", "title": "t"}));
+    assert_eq!(notes(&[active(1), old]), [None, None]);
+}

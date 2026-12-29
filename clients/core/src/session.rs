@@ -219,6 +219,23 @@ fn typed_observed(mut observed: Value, check: Option<TypedCheck>) -> Value {
     observed
 }
 
+/// The last note of a task a person can read: not the record of an instant
+/// step, no typed text, and never one long enough to be a page.
+fn last_note(notes: &Value) -> Option<String> {
+    const LONGEST: usize = 64 * 1024;
+    let last = match notes {
+        Value::Array(all) => all
+            .iter()
+            .rev()
+            .find_map(|n| n.as_str().filter(|n| !n.trim().is_empty()))?,
+        Value::String(one) => one,
+        _ => return None,
+    };
+    let last = last.trim();
+    let readable = !last.is_empty() && !last.starts_with("instant:") && last.len() <= LONGEST;
+    readable.then(|| without_typed_text(last))
+}
+
 /// Only attribute refusals when the plan identifies exactly one input family.
 fn refusal_hint(events: &[plan::PlannedEvent]) -> Option<&'static str> {
     let (mut pointer, mut keys) = (false, false);
@@ -257,6 +274,9 @@ pub struct Client<T: Transport> {
     /// The last table sent, its gate-only rows (`privacy::gate_table`), and
     /// the frame size: the same again goes out as `unchanged`.
     last_table: Option<(Vec<AxElement>, Vec<AxElement>, [u32; 2])>,
+    /// The task running now, and whether anything was said since it started.
+    active_task: Option<Value>,
+    answered: bool,
     table_serial: u32,
     arbiter: InputArbiter,
     /// Successful Background actions not yet answered with a fresh frame (public #549).
@@ -346,6 +366,8 @@ impl<T: Transport> Client<T> {
             guard,
             tables: VecDeque::new(),
             last_table: None,
+            active_task: None,
+            answered: false,
             table_serial: 0,
             arbiter: InputArbiter::new(),
             background_actions: 0,
@@ -766,6 +788,7 @@ impl<T: Transport> Client<T> {
                 });
             }
             BrainEvent::Say(s) => {
+                self.answered |= !s.text.trim().is_empty();
                 self.said.push(s.text.clone());
                 self.notify(UiEvent::Say { text: s.text.clone() });
             }
@@ -841,13 +864,38 @@ impl<T: Transport> Client<T> {
                     },
                 )?;
             }
-            BrainEvent::TaskUpdated(t) => self.notify(UiEvent::Task {
-                state: t.state.clone(),
-                title: t.title.clone(),
-            }),
+            BrainEvent::TaskUpdated(t) => {
+                let note = self.closing_note(t);
+                self.notify(UiEvent::Task {
+                    state: t.state.clone(),
+                    title: t.title.clone(),
+                    note,
+                });
+            }
             BrainEvent::LiveState(_) | BrainEvent::LiveTranscript(_) | BrainEvent::Other(_) => {}
         }
         Ok(())
+    }
+
+    /// The answer of a task that ended without saying anything: a model can
+    /// put it in the note of its last step only, and the user would see "done"
+    /// and no answer. Once per task, and never when something was said.
+    fn closing_note(&mut self, t: &TaskUpdated) -> Option<String> {
+        if !matches!(t.state.as_str(), "done" | "stopped") {
+            if t.state == "active" && self.active_task.as_ref() != Some(&t.task_id) {
+                self.active_task = Some(t.task_id.clone());
+                self.answered = false;
+            }
+            return None;
+        }
+        // Only the task seen running: an old one is sent again when a note of
+        // it changes, and a queued one that never ran has no answer. A stopped
+        // one ends with the reason, which the brain says or reports itself.
+        self.active_task.take_if(|id| *id == t.task_id)?;
+        if self.answered || t.state != "done" {
+            return None;
+        }
+        last_note(&t.notes)
     }
 
     /// A UI's view of the session. Events are delivered on the session's thread.

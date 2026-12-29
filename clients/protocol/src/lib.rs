@@ -504,6 +504,9 @@ pub struct TaskUpdated {
     pub task_id: Value,
     pub state: String,
     pub title: String,
+    /// What the model noted about it: a list of texts, or one text.
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub notes: Value,
     /// "user" for a task the user started, "model" for one the model added.
     /// Missing from older brains.
     #[serde(default, skip_serializing_if = "Option::is_none")]

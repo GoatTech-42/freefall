@@ -326,3 +326,16 @@ button.opt:hover, label.opt:hover { background: var(--hover); }
 @media (prefers-reduced-motion: reduce) {
   * { transition: none !important; animation: none !important; }
 }
+
+/* High contrast: Windows replaces every background, so what a background alone
+   says (on, chosen, how loud) takes the colours the user picked for it. */
+@media (forced-colors: active) {
+  :is(button, input, textarea):focus-visible { outline-color: Highlight; }
+  button:disabled { color: GrayText; opacity: 1; }
+  .sw::after { forced-color-adjust: none; background: ButtonText; }
+  [aria-checked="true"] > .sw, .lvl i, .pulse { forced-color-adjust: none; background: Highlight; border-color: Highlight; }
+  [aria-checked="true"] > .sw::after { background: HighlightText; }
+  .opt input:checked ~ .rd { forced-color-adjust: none; border-color: Highlight; }
+  .tabs [aria-selected="true"], .mi:not(:disabled):is(:hover, :focus-visible), .btn.pri:not(:disabled) { forced-color-adjust: none; background: Highlight; color: HighlightText; }
+  .mi:not(:disabled):is(:hover, :focus-visible) :is(small, .mnote, .tick) { color: inherit; }
+}

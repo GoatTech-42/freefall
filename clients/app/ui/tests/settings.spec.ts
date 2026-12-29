@@ -42,6 +42,15 @@ describe('SettingsView', () => {
     expect(none.w.find('[data-testid="more"]').exists()).toBe(false)
     none.w.unmount()
   })
+  it('the theme is the one of the system unless chosen', async () => {
+    const { api, w } = mountIt('general')
+    const theme = w.get('[data-testid="theme"]')
+    expect(theme.text()).toBe('Same as Windows')
+    await theme.trigger('click')
+    await w.get('[data-option="dark"]').trigger('click')
+    expect(api.settingsSet).toHaveBeenCalledWith({ theme: 'dark' })
+    w.unmount()
+  })
   it('picks the home layout, One box unless changed', async () => {
     const { api, w } = mountIt('general')
     const radio = (l: string) => w.get(`[data-layout="${l}"] input`)

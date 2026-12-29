@@ -170,7 +170,7 @@ fn apply_change(handle: &AppHandle, app: &Arc<App>, before: &Settings, after: &S
     } else if after.own_server().is_some() && before.server_url != after.server_url {
         crate::restart_brain(handle, app);
     }
-    crate::system::apply(app, before, after);
+    crate::system::apply(handle, app, before, after);
 }
 
 /// The user accepted the disclosure for everyone who would receive data now.

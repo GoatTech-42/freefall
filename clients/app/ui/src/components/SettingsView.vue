@@ -170,6 +170,13 @@ async function checkUpdate() {
             :options="[{ id: '', label: t('general.language.os') }, { id: 'en', label: 'English' }, { id: 'nl', label: 'Nederlands' }]" @update:model-value="(v) => set({ language: v })"
           />
         </div>
+        <div class="fld">
+          <span class="lb">{{ t('theme.title') }}</span>
+          <SelectMenu
+            data-testid="theme" :name="t('theme.title')" :model-value="view.settings.theme"
+            :options="[{ id: '', label: t('theme.system') }, { id: 'light', label: t('theme.light') }, { id: 'dark', label: t('theme.dark') }]" @update:model-value="(v) => set({ theme: v })"
+          />
+        </div>
         <div class="grp panel">
           <SwitchRow data-testid="login" :on="view.settings.launch_at_login" :label="t('general.login')" @toggle="(v) => set({ launch_at_login: v })" />
           <SwitchRow data-testid="update-daily" :on="view.settings.update_daily" :label="t('general.update_daily')" @toggle="(v) => set({ update_daily: v })" />

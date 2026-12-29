@@ -218,3 +218,12 @@ body:has(.overlay) { background: transparent; }
 .pill-now:hover:not(:disabled) {
   background: var(--accent-soft);
 }
+
+/* High contrast (see app.css). The drawings on the screen keep their colour. */
+@media (forced-colors: active) {
+  button:focus-visible { outline-color: Highlight; }
+  .orb { forced-color-adjust: none; background: Highlight; }
+  .pill, .companion { border-color: CanvasText; }
+  .pill-now { forced-color-adjust: none; background: Highlight; color: HighlightText; }
+  .pill-now:disabled { background: Canvas; color: GrayText; opacity: 1; }
+}

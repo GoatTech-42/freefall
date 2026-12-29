@@ -817,6 +817,7 @@ fn main() {
                 another(),
                 another(),
             );
+            system::show_theme(&handle, &settings.get());
             let device = settings.get().microphone;
             ptt.choose(&device);
             mic_check.choose(&device);

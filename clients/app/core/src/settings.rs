@@ -52,6 +52,8 @@ pub struct Settings {
     /// Home: "one-box" (the request box on top, the last task under it) or
     /// "conversation" (requests and answers stack up, the box at the bottom).
     pub home_layout: String,
+    /// "" = as the system, else "light" or "dark".
+    pub theme: String,
 }
 
 impl Default for Settings {
@@ -80,6 +82,7 @@ impl Default for Settings {
             private_app: String::new(),
             drive_consent: false,
             home_layout: "one-box".into(),
+            theme: String::new(),
         }
     }
 }
@@ -120,6 +123,9 @@ impl Settings {
         }
         if !["one-box", "conversation"].contains(&self.home_layout.as_str()) {
             return Err("home layout is one-box or conversation".into());
+        }
+        if !["", "light", "dark"].contains(&self.theme.as_str()) {
+            return Err("theme is light, dark or empty".into());
         }
         self.onboarding_step = match self.onboarding_step.as_str() {
             s @ ("agent" | "share" | "ready") => s,
@@ -345,6 +351,7 @@ mod tests {
         assert!(!s.drive_consent, "Drive is off until the user allows it");
         assert_eq!(s.talk_shortcut, "ctrl+space");
         assert_eq!(s.home_layout, "one-box");
+        assert_eq!(s.theme, "", "as the system");
         assert_eq!(s.microphone, "", "the microphone the system uses");
     }
 
@@ -404,6 +411,7 @@ mod tests {
             |s| s.default_mode = "drive".into(),
             |s| s.home_layout = "three-boxes".into(),
             |s| s.microphone = "a\nb".into(),
+            |s| s.theme = "sepia".into(),
         ] {
             assert!(store.update(f).is_err());
         }

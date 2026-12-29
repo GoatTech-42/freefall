@@ -78,6 +78,8 @@ pub struct TaskInfo {
     pub state: TaskState,
     pub lines: Vec<String>,
     pub error: Option<String>,
+    /// The answer of a task that ended without saying it.
+    pub note: Option<String>,
 }
 
 /// Where task changes go (the Tauri shell emits them to the window).
@@ -318,6 +320,7 @@ impl Bridge {
                 state: TaskState::Running,
                 lines: Vec::new(),
                 error: None,
+                note: None,
             });
             if s.tasks.len() > MAX_TASKS {
                 s.tasks.remove(0);
@@ -464,6 +467,13 @@ impl Bridge {
         named
     }
 
+    /// A finished task that said nothing left its answer in a note.
+    fn answer_with(&self, id: u64, note: Option<&str>) {
+        if let Some(note) = note.map(str::trim).filter(|n| !n.is_empty()) {
+            self.update(id, |t| t.note = Some(note.to_string()));
+        }
+    }
+
     fn emit_overlay(&self) {
         let m = self.shared.lock().unwrap().overlay.clone();
         self.sink.overlay_changed(&m);
@@ -544,7 +554,8 @@ impl Bridge {
                     UiEvent::Say { text } => observer.sink.said(text),
                     UiEvent::Stopped => observer.sink.speech_stop(),
                     // A spoken request has no text until the brain has heard it.
-                    UiEvent::Task { title, .. } => {
+                    UiEvent::Task { title, note, .. } => {
+                        observer.answer_with(id, note.as_deref());
                         if observer.name_voice_task(id, title) && mode == Mode::Drive {
                             let _ = observer.sink.step_aside();
                         }
@@ -776,6 +787,20 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(b.ask("again", "dry-run", None).is_ok(), "the slot is free again");
+    }
+
+    #[test]
+    fn the_note_of_a_silent_task_becomes_its_answer() {
+        let (b, rec) = bridge("ws://127.0.0.1:1/v1/session");
+        let id = b.ask("how many files", "dry-run", None).unwrap();
+        wait_not_running(&b, id);
+        b.answer_with(id, None);
+        b.answer_with(id, Some("  "));
+        assert_eq!(b.tasks()[0].note, None);
+        b.answer_with(id, Some("There are 12 files."));
+        assert_eq!(b.tasks()[0].note.as_deref(), Some("There are 12 files."));
+        let sent = serde_json::to_value(rec.0.lock().unwrap().last().unwrap()).unwrap();
+        assert_eq!(sent["note"], "There are 12 files.", "the window gets it");
     }
 
     #[test]

@@ -42,7 +42,7 @@ export function thread(stored: HistoryEntry[], live: (TaskInfo & { started_ms: n
     const uid = `${run}-${x.id}`
     const i = all.findIndex((e) => e.uid === uid)
     const entry: HistoryEntry = {
-      uid, text: x.text, mode: x.mode, app: x.app ?? null, state: x.state, lines: x.lines, error: x.error,
+      uid, text: x.text, mode: x.mode, app: x.app ?? null, state: x.state, lines: x.lines, error: x.error, note: x.note,
       started_ms: i >= 0 ? all[i]!.started_ms : x.started_ms,
     }
     if (i >= 0) all[i] = entry

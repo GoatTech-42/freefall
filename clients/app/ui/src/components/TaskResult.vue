@@ -53,7 +53,7 @@ const text = computed(() => {
     const k = wrong.value.kind
     return k === 'no_window' ? format('result.no_window.text', { app: appLabel(wrong.value.app) }) : k === 'other' ? (e.error ?? '').replace(/^provider error: /, '') : t(`result.failed.${k}.text`)
   }
-  return o.value.say
+  return o.value.say || e.note || ''
 })
 const meta = computed(() => {
   const e = props.entry

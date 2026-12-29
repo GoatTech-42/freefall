@@ -10,6 +10,8 @@ export interface TaskInfo {
   state: TaskState
   lines: string[]
   error: string | null
+  /** The answer of a task that ended without saying it. */
+  note?: string | null
 }
 
 export type BrainStatus =
@@ -152,6 +154,7 @@ export interface HistoryEntry {
   started_ms: number
   lines: string[]
   error: string | null
+  note?: string | null
 }
 
 export interface NotesAnswer {

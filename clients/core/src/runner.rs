@@ -30,9 +30,11 @@ use crate::disclosure;
 use crate::fakes;
 use crate::owner;
 use crate::privacy::{CaptureScope, TargetBinding, WindowInfo, private_display};
-use crate::protocol::{BrainEvent, DEFAULT_BRAIN_URL, DisplayInfo, Mode};
+use crate::protocol::{BrainEvent, CommandResult, DEFAULT_BRAIN_URL, DisplayInfo, Mode};
+use crate::safety::MONITOR_LOST;
 use crate::session::{ANOTHER_FREEFALL, Client, ClientConfig, UserMonitor};
 use crate::transport::{Transport, WsTransport};
+use crate::typed::without_typed_text;
 use crate::ui::{AnswerSource, AudioSource, UiObserver};
 use crate::voice::{self, AudioSink, Control, OpenMic};
 use std::rc::Rc;
@@ -209,6 +211,29 @@ pub const FAKE_TARGET: TargetBinding = TargetBinding {
     start_time: 1,
 };
 const TASK_TIMEOUT: &str = "timed out before the task ended";
+/// How a run says the shared app is gone, often because the request closed it.
+pub const APP_CLOSED: &str = "The app you shared has closed.";
+pub const APP_HIDDEN: &str = "The window you shared is minimized or closed, so Freefall can no longer see it.";
+/// Once the app is gone the brain may still have an answer on the way. After
+/// this long without a word from it, there is none.
+const LAST_WORD: Duration = Duration::from_secs(30);
+/// Tries for the first picture of a shared app, and the time between two: its
+/// window may still be opening.
+const FIRST_FRAME_TRIES: usize = 4;
+const FIRST_FRAME_POLL: Duration = Duration::from_millis(250);
+/// Brain errors that end a task (its status, and the errors around one). A
+/// session's other errors, such as `audio`, say nothing about why it stopped.
+const TASK_FAILURE: [&str; 9] = [
+    "error",
+    "task",
+    "timeout",
+    "instant",
+    "max_turns",
+    "stuck",
+    "unverified",
+    "agent_acting",
+    "acting_lock",
+];
 /// Brain errors that refuse the request itself: the model has no key, a
 /// scripted demo model was asked to act outside dry-run, or the model spec
 /// can never work (a vendor with no model, public #2487), or every item of
@@ -491,17 +516,27 @@ pub fn run_with_ui(
     if let Some(open) = hooks.opener.take() {
         c.set_opener(open);
     }
-    let sent = c.capture_once()?;
+    let sent = first_frame(&mut c)?;
+    let why = c.log.last().cloned();
     for line in log_lines("capture", c.log.drain(..)) {
         output(line);
     }
-    if !sent {
+    if !sent && !c.stopped() {
         // A refused first capture (Private-mode plan or guard) used to leave
         // no trace: the run exited 0 with nothing on screen (#793).
         output("first capture sent no frame".into());
+        // A model asked about an app it cannot see only guesses. On X11 the
+        // app's window may still wait for its first repaint, so that run goes on.
+        if let Some(name) = &a.private
+            && c.cfg.platform.as_deref() == Some("windows")
+        {
+            return Err(no_first_frame(name, c.app_hidden(), why.as_deref()));
+        }
     }
     let start = Instant::now();
-    let outcome = if a.live {
+    let outcome = if c.stopped() {
+        Ok(())
+    } else if a.live {
         let mic: OpenMic = match &a.voice {
             Some(Voice::File(path)) => {
                 let path = path.clone();
@@ -551,8 +586,8 @@ pub fn run_with_ui(
     for s in &c.said {
         output(format!("say: {s}"));
     }
-    if c.stopped() {
-        output("stopped: Esc pressed twice".into());
+    if let Some(line) = stopped_line(&c) {
+        output(line);
     }
     if !released.is_empty() {
         output(format!("released: {}", released.join(", ")));
@@ -566,7 +601,72 @@ pub fn run_with_ui(
     for line in log_lines("log", c.log.drain(..)) {
         output(line);
     }
-    outcome
+    outcome.and_then(|()| lost_monitor(&c))
+}
+
+/// The first capture. One of a shared app is tried a few times.
+fn first_frame<T: Transport>(c: &mut Client<T>) -> Result<bool, String> {
+    let tries = match c.cfg.scope {
+        CaptureScope::Private { .. } if c.cfg.platform.as_deref() == Some("windows") => FIRST_FRAME_TRIES,
+        _ => 1,
+    };
+    for n in 1..=tries {
+        c.poll_user()?;
+        if c.stopped() {
+            return Ok(false);
+        }
+        if c.capture_once()? {
+            return Ok(true);
+        }
+        if n < tries && !c.stopped() {
+            std::thread::sleep(FIRST_FRAME_POLL);
+        }
+    }
+    Ok(false)
+}
+
+fn no_first_frame(name: &str, hidden: bool, why: Option<&str>) -> String {
+    if hidden {
+        return format!("no visible window of {name:?} to look at, so nothing was asked; open it and run this again");
+    }
+    let why = why.map_or("the capture failed", |w| w.strip_prefix("no frame: ").unwrap_or(w));
+    format!("Freefall could not take a picture of {name:?}, so nothing was asked: {why}")
+}
+
+/// The exit line for a run that Esc twice or a lost input monitor stopped.
+fn stopped_line<T: Transport>(c: &Client<T>) -> Option<String> {
+    c.stopped()
+        .then(|| format!("stopped: {}", c.stop_reason().unwrap_or("Esc pressed twice")))
+}
+
+/// A run that a lost input monitor stopped has failed. The user's own Esc
+/// twice has not.
+fn lost_monitor<T: Transport>(c: &Client<T>) -> Result<(), String> {
+    match c.stop_reason() {
+        Some(MONITOR_LOST) if c.stopped() => Err(MONITOR_LOST.into()),
+        _ => Ok(()),
+    }
+}
+
+/// The line reached the app; `say` and `wait` do not. An app that quits inside
+/// its own Exit button never answers the press, so that comes back as a failed act.
+fn reached_the_app(r: &CommandResult) -> bool {
+    let nothing = |o: &serde_json::Value| matches!(o["via"].as_str(), Some("noop" | "dry-run"));
+    match &r.error {
+        None => r.ok && !r.observed.as_ref().is_some_and(nothing),
+        Some(e) => e.starts_with("uia: act:"),
+    }
+}
+
+/// How a run ends once nothing of the shared app is left to see. "Close
+/// Notepad" did what was asked, so after a line that reached the app this is
+/// no error; it is said, and the result lines tell what was done.
+fn end_without_app<T: Transport>(c: &mut Client<T>, why: &str) -> Result<(), String> {
+    if c.results.iter().any(reached_the_app) {
+        c.said.push(why.into());
+        return Ok(());
+    }
+    Err(why.into())
 }
 
 /// One confirmation: the question on stdout, the answer from the launcher
@@ -619,7 +719,8 @@ fn talk<T: Transport>(
         }
         c.poll_user()?;
         if c.stopped() {
-            output("voice: cancelled with Esc twice; nothing was transcribed".into());
+            let why = c.stop_reason().unwrap_or("Esc pressed twice").to_string();
+            output(format!("voice: cancelled ({why}); nothing was transcribed"));
             return Ok(());
         }
         c.pump(Duration::from_millis(20))?;
@@ -693,7 +794,8 @@ fn live<T: Transport>(
         }
         c.poll_user()?;
         if c.stopped() {
-            output("live: stopped with Esc twice".into());
+            let why = c.stop_reason().unwrap_or("Esc pressed twice").to_string();
+            output(format!("live: stopped ({why})"));
             return Ok(());
         }
         match c.pump(Duration::from_millis(20))? {
@@ -851,7 +953,11 @@ impl OwnTasks {
 ///
 /// A request can be a task list (the brain's tasks/queue.py): the run ends
 /// when no task of the user's is left, each one gets the whole `budget`, and
-/// one that was stopped makes the run an error.
+/// one that was stopped makes the run an error, with the brain's own reason
+/// when it gave one.
+///
+/// Once the shared app has closed there are no more pictures, but the brain
+/// still gets to say what it found out and to end the task itself.
 fn wait_for_task<T: Transport>(
     c: &mut Client<T>,
     budget: Duration,
@@ -869,6 +975,10 @@ fn wait_for_task<T: Transport>(
     let mut label = String::new();
     let mut open = Vec::new(); // the user's tasks that have not ended
     let mut any_stopped = false;
+    let mut failure: Option<String> = None; // the brain's last error about a task
+    let mut why_stopped: Option<String> = None; // that of the first task stopped
+    // The app is gone, and when the brain last sent something since then.
+    let mut gone: Option<Duration> = None;
     let mut since = Duration::ZERO; // when the task running now could start
     let mut own = OwnTasks::default();
     loop {
@@ -898,6 +1008,10 @@ fn wait_for_task<T: Transport>(
         if c.stopped() {
             return Ok(()); // Esc twice while a batch ran
         }
+        let heard = event.is_some();
+        if matches!(&event, Some(BrainEvent::TaskUpdated(t)) if t.state == "active") {
+            failure = None;
+        }
         match event {
             Some(BrainEvent::Label(l)) if l.label != label => {
                 label = l.label.clone();
@@ -917,10 +1031,22 @@ fn wait_for_task<T: Transport>(
                 }
                 open.retain(|id| *id != t.task_id);
                 if matches!(t.state.as_str(), "done" | "stopped") {
-                    any_stopped |= t.state == "stopped";
+                    if t.state == "stopped" {
+                        any_stopped = true;
+                        why_stopped = why_stopped.or(failure.take());
+                    }
                     if !open.is_empty() {
                         since = elapsed();
                     } else if any_stopped {
+                        if c.app_closed() {
+                            return end_without_app(c, APP_CLOSED);
+                        }
+                        if let Some(why) = why_stopped {
+                            return Err(why);
+                        }
+                        if c.app_hidden() {
+                            return end_without_app(c, APP_HIDDEN);
+                        }
                         return Err("task stopped".into());
                     } else {
                         return Ok(());
@@ -933,12 +1059,22 @@ fn wait_for_task<T: Transport>(
             // will ever end, so stop now with its words instead of waiting
             // out --seconds and saying "timed out".
             Some(BrainEvent::Error(e)) if REFUSED_REQUEST.contains(&e.code.as_str()) => return Err(e.message),
+            Some(BrainEvent::Error(e)) if TASK_FAILURE.contains(&e.code.as_str()) && !e.message.trim().is_empty() => {
+                failure = Some(without_typed_text(&e.message));
+            }
             _ => {}
         }
         // A read can cross both the refresh interval and the task timeout.
         let now = elapsed();
         if now.saturating_sub(since) >= budget {
             break;
+        }
+        if let Some(last) = &mut gone {
+            if heard {
+                *last = now;
+            } else if now.saturating_sub(*last) >= LAST_WORD {
+                break;
+            }
         }
         let actions = c.take_background_actions();
         if actions != 0 {
@@ -956,7 +1092,17 @@ fn wait_for_task<T: Transport>(
             if c.stopped() {
                 return Ok(());
             }
-            c.capture_once()?;
+            if gone.is_none() {
+                let captured = c.capture_once();
+                if c.stopped() {
+                    return Ok(());
+                }
+                if c.app_closed() {
+                    gone = Some(now);
+                } else {
+                    captured?;
+                }
+            }
             // A regular capture may have preceded the last action's repaint.
             response = response.filter(|at| *at > now);
             last_frame = elapsed();
@@ -964,6 +1110,9 @@ fn wait_for_task<T: Transport>(
                 regular = last_frame.saturating_add(PERIOD);
             }
         }
+    }
+    if gone.is_some() {
+        return end_without_app(c, APP_CLOSED);
     }
     Err(TASK_TIMEOUT.into())
 }
@@ -2151,6 +2300,211 @@ mod tests {
             (a.text.as_deref(), a.private.as_deref()),
             (Some("Open Notepad"), Some("notepad"))
         );
+    }
+
+    /// A Background run on an app: the brain sends `cmds`, they run, `after`
+    /// happens to the app, and then the brain sends `later` (kind, data).
+    fn end_of_task(
+        cmds: &[&str],
+        later: &[(&str, serde_json::Value)],
+        after: fn(&fakes::FakeHandles),
+    ) -> (Result<(), String>, Vec<String>) {
+        use crate::protocol::{encode, ev};
+        use crate::transport::mem_pair;
+        use serde_json::json;
+
+        let (transport, mut brain) = mem_pair();
+        let (backends, h) = fakes::backends(Some(FAKE_TARGET));
+        let mut cfg = ClientConfig::new("test");
+        cfg.mode = Mode::Background;
+        cfg.scope = CaptureScope::Private {
+            display: 1,
+            binding: FAKE_TARGET,
+            name: "Fixture".into(),
+        };
+        let mut c = Client::new(cfg, transport, backends);
+        let mut id = 0;
+        let mut send = |kind: &str, data: &serde_json::Value| {
+            id += 1;
+            brain.send_text(encode(kind, Some("s_1"), 1.0, id, data)).unwrap();
+        };
+        send(ev::SESSION_CREATED, &json!({"session": "s_1", "brain": "test"}));
+        c.start(Duration::from_secs(1)).unwrap();
+        c.capture_once().unwrap();
+        for (i, line) in cmds.iter().enumerate() {
+            let cmd = json!({"cmd_id": format!("c_{i}"), "line": line, "mode": "background", "frame_seq": 1});
+            send(ev::COMMANDS, &json!({"cmds": [cmd]}));
+            while c.results.len() <= i {
+                c.pump(Duration::from_secs(2)).unwrap();
+            }
+        }
+        assert!(c.results.iter().all(|r| r.ok), "{:?}", c.results);
+        after(&h);
+        c.capture_once().unwrap();
+        for (kind, data) in later {
+            send(kind, data);
+        }
+        // Five seconds pass between two looks at the clock.
+        let mut now = Duration::ZERO;
+        let budget = Duration::from_secs(200);
+        let outcome = wait_for_task(
+            &mut c,
+            budget,
+            || {
+                now += Duration::from_secs(5);
+                now
+            },
+            &mut |_| {},
+            false,
+        );
+        (outcome, c.said.clone())
+    }
+
+    fn task(state: &str) -> (&'static str, serde_json::Value) {
+        let data = serde_json::json!({"task_id": 1, "state": state, "title": "test"});
+        (crate::protocol::ev::TASK_UPDATED, data)
+    }
+
+    fn brain_error(code: &str, message: &str) -> (&'static str, serde_json::Value) {
+        let data = serde_json::json!({"code": code, "message": message});
+        (crate::protocol::ev::ERROR, data)
+    }
+
+    #[test]
+    fn a_run_whose_app_closed_says_so_and_keeps_the_brains_last_words() {
+        let closed: fn(&fakes::FakeHandles) = |h| {
+            h.alive.borrow_mut().clear();
+            h.windows.borrow_mut().clear();
+        };
+        let say = |text: &str| ("say", serde_json::json!({"text": text}));
+        for end in [None, Some("stopped")] {
+            let later: Vec<_> = [task("active"), say("The total is 42.")]
+                .into_iter()
+                .chain(end.map(task))
+                .collect();
+            // A line reached it: "close the app" did what was asked.
+            assert_eq!(
+                end_of_task(&["click 200 200"], &later, closed),
+                (Ok(()), vec!["The total is 42.".to_string(), APP_CLOSED.to_string()]),
+                "{end:?}"
+            );
+            // Nothing was done yet: somebody else closed it.
+            assert_eq!(
+                end_of_task(&["wait 1"], &later, closed).0,
+                Err(APP_CLOSED.to_string()),
+                "{end:?}"
+            );
+        }
+        // The brain says the task is done: it is.
+        assert_eq!(
+            end_of_task(&[], &[task("active"), task("done")], closed),
+            (Ok(()), vec![])
+        );
+        // Its error about pictures that stopped is not the reason; the closed app is.
+        let stuck = [brain_error("stuck", "nothing changed"), task("stopped")];
+        assert_eq!(end_of_task(&[], &stuck, closed).0, Err(APP_CLOSED.to_string()));
+    }
+
+    #[test]
+    fn a_window_out_of_sight_is_named_when_the_task_stops() {
+        let hidden: fn(&fakes::FakeHandles) = |h| h.windows.borrow_mut().clear();
+        assert_eq!(end_of_task(&[], &[task("stopped")], hidden).0, Err(APP_HIDDEN.into()));
+        // It may come back, so only the brain ends the task.
+        assert_eq!(end_of_task(&[], &[task("active")], hidden).0, Err(TASK_TIMEOUT.into()));
+        // The brain's own reason comes first.
+        let refused = [brain_error("error", "no credit"), task("stopped")];
+        assert_eq!(end_of_task(&[], &refused, hidden).0, Err("no credit".into()));
+    }
+
+    #[test]
+    fn a_stopped_task_gives_the_brains_own_error() {
+        let ends = |later: &[(&str, serde_json::Value)]| end_of_task(&[], later, |_| {}).0;
+        let why = "Model call failed: no OpenRouter API key";
+        assert_eq!(ends(&[brain_error("error", why), task("stopped")]), Err(why.into()));
+        let stopped = || Err("task stopped".to_string());
+        assert_eq!(ends(&[task("stopped")]), stopped());
+        // An error of the session, or of an earlier turn, is not the reason.
+        assert_eq!(ends(&[brain_error("insert", "x"), task("stopped")]), stopped());
+        assert_eq!(
+            ends(&[brain_error("error", "old"), task("active"), task("stopped")]),
+            stopped()
+        );
+        // What was typed is not printed.
+        let typed = ends(&[brain_error("instant", "refused: type \"hunter2\""), task("stopped")]);
+        assert!(!typed.unwrap_err().contains("hunter2"));
+    }
+
+    #[test]
+    fn only_a_line_that_reached_the_app_counts() {
+        let result = |ok, via: &str, error: Option<&str>| CommandResult {
+            cmd_id: "c_1".into(),
+            ok,
+            at: 1.0,
+            error: error.map(String::from),
+            observed: ok.then(|| serde_json::json!({ "via": via })),
+        };
+        assert!(reached_the_app(&result(true, "pid-events", None)));
+        assert!(!reached_the_app(&result(true, "noop", None)));
+        assert!(!reached_the_app(&result(true, "dry-run", None)));
+        assert!(reached_the_app(&result(
+            false,
+            "",
+            Some("uia: act: Catastrophic failure")
+        )));
+        assert!(!reached_the_app(&result(false, "", Some("stale_target"))));
+    }
+
+    #[test]
+    fn a_windows_run_without_a_first_picture_sends_no_request() {
+        use crate::protocol::{encode, ev};
+        use serde_json::json;
+
+        // (client, the grab fails, the window is there) -> what the run says.
+        let run = |client: &str, grab_fail: Option<&str>, window: bool| {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("ws://{}/v1/session", listener.local_addr().unwrap());
+            let brain = std::thread::spawn(move || {
+                let mut ws = tungstenite::accept(listener.accept().unwrap().0).unwrap();
+                ws.read().unwrap();
+                let created = json!({"session": "s_1", "brain": "test"});
+                let text = encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created);
+                ws.send(tungstenite::Message::text(text)).unwrap();
+                let mut asked = false;
+                while let Ok(m) = ws.read() {
+                    asked |= m.is_text() && m.to_text().unwrap().contains(ev::INPUT_TEXT_APPEND);
+                }
+                asked
+            });
+            let args = [
+                "--fake",
+                "--brain",
+                &url,
+                "--private",
+                "Fix",
+                "--text",
+                "hi",
+                "--seconds",
+                "1",
+            ];
+            let args = parse_args(&s(&args)).unwrap();
+            let (backends, h) = fakes::backends(Some(FAKE_TARGET));
+            *h.grab_fail.borrow_mut() = grab_fail.map(String::from);
+            if !window {
+                h.windows.borrow_mut().clear();
+            }
+            let result = run_with_output(client, &args, backends, RunHooks::fake(), |_| {});
+            (result.unwrap_err(), brain.join().unwrap())
+        };
+        let (why, asked) = run("freefall-windows/0.2", Some("capture: device reset"), true);
+        assert_eq!(
+            why,
+            "Freefall could not take a picture of \"Fix\", so nothing was asked: capture: device reset"
+        );
+        assert!(!asked);
+        assert!(!run("freefall-windows/0.2", None, false).1);
+        assert!(no_first_frame("Fix", true, None).starts_with("no visible window of \"Fix\""));
+        // On X11 the first repaint can still come.
+        assert!(run("freefall-linux/0.2", None, false).1);
     }
 
     #[test]

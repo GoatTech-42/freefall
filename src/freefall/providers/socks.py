@@ -25,20 +25,44 @@ from ..config import socks_url
 LIMITS = httpx.Limits(max_connections=100, max_keepalive_connections=20)  # httpx's own
 
 
-def system_transport(limits: httpx.Limits = LIMITS, host: str = "") -> httpx.AsyncBaseTransport | None:
+def system_transport(limits: httpx.Limits = LIMITS) -> httpx.AsyncBaseTransport | None:
     """`transport=` for an httpx.AsyncClient when the system settings (or
-    HTTPS_PROXY, ALL_PROXY) name a SOCKS proxy, else None: httpx then reads
-    the settings itself, as before. `host`: the only one it will ask."""
+    HTTP_PROXY, HTTPS_PROXY, ALL_PROXY) name a SOCKS proxy, else None: httpx
+    then reads the settings itself, as before."""
     proxies = urllib.request.getproxies()
-    https = proxies.get("https") or proxies.get("all")
-    if url := socks_url(https, proxies):
-        return SocksTransport(url, limits)
-    if any(socks_url(proxies.get(name), proxies) for name in ("http", "all")):
-        # https has an ordinary proxy, but httpx would refuse to start over
-        # the SOCKS one next to it (HTTPS_PROXY with ALL_PROXY=socks5://...).
-        direct = bool(host) and bool(urllib.request.proxy_bypass(host))
-        return httpx.AsyncHTTPTransport(proxy=None if direct else https, limits=limits)
+    if any(socks_url(proxies.get(name), proxies) for name in ("http", "https", "all")):
+        return SystemTransport(proxies, limits)
     return None
+
+
+class SystemTransport(httpx.AsyncBaseTransport):
+    """The proxy of each request by its URL's scheme, as httpx picks it: a
+    plain http model on the local network does not go through HTTPS_PROXY."""
+
+    def __init__(self, proxies: dict[str, str], limits: httpx.Limits):
+        self._proxies, self._limits = proxies, limits
+        self._made: dict[str | None, httpx.AsyncBaseTransport] = {}
+
+    def proxy_for(self, url: httpx.URL) -> str | None:
+        proxy = self._proxies.get(url.scheme) or self._proxies.get("all")
+        if not proxy or urllib.request.proxy_bypass(url.netloc.decode("ascii")):
+            return None  # NO_PROXY, or the exceptions of the Windows settings
+        return socks_url(proxy, self._proxies) or (proxy if "://" in proxy else f"http://{proxy}")
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        proxy = self.proxy_for(request.url)
+        transport = self._made.get(proxy)
+        if transport is None:
+            if proxy and proxy.startswith("socks"):
+                transport = SocksTransport(proxy, self._limits)
+            else:
+                transport = httpx.AsyncHTTPTransport(proxy=proxy, limits=self._limits)
+            self._made[proxy] = transport
+        return await transport.handle_async_request(request)
+
+    async def aclose(self) -> None:
+        for transport in self._made.values():
+            await transport.aclose()
 
 
 class _Stream(httpcore.AsyncNetworkStream):
@@ -101,8 +125,6 @@ class _Backend(httpcore.AnyIOBackend):
         self._name = f"{scheme}://{parts.hostname}:{parts.port or 1080}"  # no user name or password
 
     async def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
-        if urllib.request.proxy_bypass(f"{host}:{port}"):  # NO_PROXY, or the exceptions of the Windows settings
-            return await super().connect_tcp(host, port, timeout, local_address, socket_options)
         from python_socks import ProxyError
         from python_socks.async_.asyncio import Proxy
 

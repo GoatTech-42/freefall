@@ -21,12 +21,46 @@ from freefall.server import dispatch
 from freefall.server.session import HEADER, Session, crash_site
 
 
+MAYBE = (
+    "app_not_responding: the app did not answer in time, so this may or may not have worked; look at a new "
+    "screenshot before doing it again"
+)
+NOT_DONE = "app_not_responding: the app did not answer in time, so nothing was done; look at a new screenshot"
+CUT_SHORT = "type_not_delivered: only a part of the text was typed (app_not_responding: the app does not answer)"
+
+
+@pytest.mark.parametrize(
+    ("line", "error", "sent"),
+    [
+        ("press return", MAYBE, True),
+        ("press return", NOT_DONE, False),
+        ('type "hi\\n"', CUT_SHORT, True),
+        ('type "hi\\n"', "type_not_delivered: the box took only the first 2 of 3 characters", True),
+        ('type "hi\\n"', NOT_DONE, False),
+        ('type "hi\\n"', "type_not_delivered: target window has multiple text fields; click one first", False),
+    ],
+)
+def test_a_send_that_may_have_gone_out_counts_as_sent(line, error, sent):
+    brain = dispatch.SessionBrain.__new__(dispatch.SessionBrain)
+    state = SimpleNamespace(mode="background", platform="windows", state={}, target_app="x", held=set())
+    brain.executor = SimpleNamespace(s=state)
+    assert bool(brain._may_have_sent(parse_line(line), error)) is sent
+
+
+def test_an_app_that_did_nothing_is_tried_again():
+    for mode in ("background", "drive"):
+        assert dispatch.recoverable(NOT_DONE, mode) == dispatch.RECOVERY_HINTS["app_busy"]
+    assert "did not run" in dispatch.refusal_reason(parse_line("press return"), NOT_DONE)
+
+
 @pytest.mark.usefixtures("unnamed_points_run")
 @pytest.mark.parametrize(
     ("error", "told"),
     [
         ("uia: Invoke: a server error", "it may have been done all the same"),
         ("elevated_target: runs as administrator", "runs as administrator"),
+        (MAYBE, "it may have been done all the same"),
+        (NOT_DONE, "the app is busy"),
         ("bad_command: element takes no text", "takes no text"),
     ],
 )

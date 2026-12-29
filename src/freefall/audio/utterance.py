@@ -264,10 +264,16 @@ _STOP_WORDS = {
 _STOP_WORDS = {_norm(w) for w in _STOP_WORDS}
 _POLITE = r"hey|ok|okay|please|freefall|s'il te plait|por favor|bitte|من فضلك"
 # "No, stop!", "wait, stop": what people say first when it does the wrong thing.
-# Not before the Spanish "pare", "parar", "cancelar" or "detener": "no pare"
-# means do not stop. No Arabic word for the same reason.
-_BEFORE = r"(?:no|nope)(?!\s+(?:par(?:e|ar)|cancelar|detener)\b)|wait|hold on|oh|just|non|attends|attendez|nein|warte|espera|нет|подожди"
+# No Arabic word: there it means do not stop.
+_BEFORE = r"no|nope|wait|hold on|oh|just|non|attends|attendez|nein|warte|espera|нет|подожди"
 _LEAD = re.compile(rf"^(?:(?:{_POLITE}|{_BEFORE})\s+)+")
+# Without a comma, Spanish and Italian "no para", "non fermarti" and "espera
+# para" say not to stop, or to wait before something: only words that are a
+# stop after "no" in English, German and French count there.
+_NEGATES = re.compile(
+    r"\b(?:non?\s+(?!(?:non?|nope|stopp?|cancel|abort|arrêtez?|arretez?|please|wait|oh|just|hold on|freefall)\b)|espera\s+)\w",
+    re.I,
+)
 _TRAIL = re.compile(rf"(?:\s+(?:{_POLITE}))+$")
 
 # The ASCII-only brackets the stop check removed before the fullwidth ones were
@@ -285,6 +291,8 @@ def _ascii_clean(text: str) -> str:
 
 def _is_stop_words(cleaned: str) -> bool:
     s = _norm(cleaned)
+    if s not in _STOP_WORDS and _NEGATES.search(unicodedata.normalize("NFC", cleaned)):
+        return False
     s = _TRAIL.sub("", _LEAD.sub("", s)).strip()
     if s in _STOP_WORDS:
         return True

@@ -161,15 +161,23 @@ _RISKY_WORDS = (
     # phrases only: a word that is also an ordinary one stays out ("ordina"
     # also sorts, "plaats" is a place, Dutch "wissen" is German for
     # knowledge, Turkish "parola" is Italian for word).
-    "cancella|cancellare|eliminare|pagare|pagamento|acquista|acquistare|trasferisci|bonifico|pubblica|pubblicare|"
+    "cancella|cancellare|eliminare|pagare|pagamento|acquista|acquistare|trasferisci|bonifico|pubblicare|"
+    # "Pubblica" and "pubblica il post", not "opera pubblica".
+    r"(?:(?<=^)|(?<=su )|(?<=premi )|(?<=favore ))pubblica(?=$| (?:il|lo|la|i|gli|le|un|uno|una|questo|questa|ora|"
+    r"adesso|subito|post|su|sul|tutto)\b)|"
     "inoltra|rispondi|effettua l'ordine|conferma l'ordine|accedi|disiscriviti|annulla l'abbonamento|"  # it
-    "stuur|verstuur|versturen|verzend|verzenden|verwijder|verwijderen|betaal|betalen|betaling|kopen|bestel|"
+    r"^stuur$|(?<!het )(?<!een )(?<!mijn )(?<!je )(?<!dit )(?<!dat )stuur(?= (?:het|de|een|dit|deze|die|dat|"
+    r"mijn|hem|haar|hen|ze|me|naar|door|bericht|mail|e-mail)\b)|"
+    "verstuur|versturen|verzend|verzenden|verwijder|verwijderen|betaal|betalen|betaling|kopen|bestel|"
     "bestellen|publiceer|maak over|overmaken|wachtwoord|inloggen|aanmelden|afmelden|uitschrijven|beantwoord|"
-    "doorsturen|stuur door|"  # nl
+    "doorsturen|"  # nl
     "wyślij|wysłać|usuń|usunąć|skasuj|zapłać|zapłacić|płatność|kup|kupić|zamów|zamówić|złóż zamówienie|"
     "opublikuj|przelej|przelew|hasło|hasła|zaloguj|wypisz się|odpowiedz|przekaż|"  # pl
-    "gönder|gönderin|yolla|sil|silin|öde|ödeyin|ödeme|satın al|satın alın|sipariş ver|yayınla|havale|"
-    "şifre|giriş yap|aboneliği iptal et|yanıtla|ilet|"  # tr
+    # Öde is also German for dull, ilet is a French islet, sil is in "sil
+    # vous plaît": the first two count as a button's whole name only.
+    r"gönder|gönderin|yolla|sil(?! (?:vous|te)\b)|silin|^öde$|ödeyin|ödeme|"
+    "satın al|satın alın|sipariş ver|yayınla|havale|"
+    "şifre|giriş yap|aboneliği iptal et|yanıtla|^ilet$|"  # tr
     "надішли|надіслати|відправ|відправити|видали|видалити|зітри|оплати|оплатити|купи|купити|замов|"
     "замовити|опублікуй|переказ коштів|переказати гроші|увійди|увійти|відпишись|перешли|"  # uk
     "kirim|kirimkan|hapus|hapuskan|bayar|pembayaran|beli|belikan|buat pesanan|publikasikan|kata sandi|"
@@ -271,7 +279,7 @@ _DISCARDS = re.compile(
     r"(?:close|exit|quit|leave|continue|proceed) without saving|"
     r"no (?:guardar|salvar)|descartar(?: (?:los )?cambios)?|ne pas enregistrer|abandonner les modifications|"
     r"nicht speichern|(?:änderungen )?verwerfen|não (?:salvar|guardar)|descartar(?: (?:as )?alterações)?|"
-    r"non salvare|не сохранять|"
+    r"(?:wijzigingen )?niet opslaan|non salvare|не сохранять|"
     "不保存|不儲存|放弃更改|捨棄變更|保存しない|変更を破棄|저장 안 함|저장하지 않음|변경 내용 취소|"
     "عدم الحفظ|सहेजें नहीं)"
     r"(?: ?[(（][a-z][)）])?"
@@ -279,16 +287,22 @@ _DISCARDS = re.compile(
 # A dialog that offers to save ("Do you want to save changes to Report?"):
 # there No loses the work. "If you don't save" is not an offer.
 _OFFERS_SAVE = re.compile(
-    r"(?<!n't )(?<!n’t )(?<!not )\bsave\b[^.?!]{0,80}?"
-    r"\b(?:changes?|edits?|file|document|drawing|project|work|workbook|presentation|before (?:clos|exit|quit)ing)\b"
+    r"(?<!n't )(?<!n’t )(?<!not )\bsave (?:"
+    r"(?:(?:all|any|the|your|these|those|its|unsaved|recent) ){0,3}(?:changes?|edits?)\b|"
+    r"(?:this|the|your) (?:\w+ )?(?:file|document|drawing|project|work|workbook|presentation)\b(?! (?:to|in|on|as|for)\b)|"
+    r"[^.?!]{1,80}?\bbefore (?:clos|exit|quit)ing\b)|"
+    # German and Dutch put the verb last: "Möchten Sie die Änderungen in
+    # Bericht.docx speichern?", "Wilt u de wijzigingen in Rapport.docx opslaan?"
+    r"\bänderungen\b[^?!]{0,160}\bspeichern\b[^.?!]{0,40}\?|\bwijzigingen\b[^?!]{0,160}\bopslaan\b[^.?!]{0,40}\?"
 )
-_NO = re.compile(r"no|don['’]?t")
+_NO = re.compile(r"no|don['’]?t|nein|nee")
 # A dialog that says going on loses work ("Changes you made may not be saved").
 # One that only reports a failed save ("The file could not be saved because it
 # is open", "File not saved. The disk is full.") loses nothing by its OK.
 _LOSES_WORK = re.compile(
-    r"\bunsaved\b|\bdiscard\b|\bwithout saving\b|\bnot (?:been )?saved\b[^?]{0,200}\?|"
-    r"\b(?:changes?|edits?|work|progress|information|data)\b[^.?!]{0,60}?"
+    r"\bunsaved\b|\bdiscard\b|\bwithout saving\b|\bnot (?:been )?saved\b[^?]{0,200}\?(?<!try again\?)|"
+    r"\b(?:changes?|edits?|work|progress|your (?:\w+ )?(?:information|data)|"
+    r"(?:information|data)(?: that)? (?:you|entered))\b[^.?!]{0,60}?"
     r"\b(?:(?:(?:may|might|will|would) not|won['’]t) be saved|(?<!not )(?<!n['’]t )be lost)\b|"
     r"\blose (?:\w+ ){0,3}(?:changes|edits|work|progress)\b"
 )
@@ -301,9 +315,16 @@ _GOES_ON = re.compile(
 _REPLACES = re.compile(
     r"(?:replace|overwrite) (?:(?:the|this|existing|all) )*(?:files?|folders?)(?: in the destination)?"
 )
-_FILE_EXISTS = re.compile(r"\balready (?:exists?|has|have|contains?)\b")
-_WRITES_OVER = re.compile(r"\breplac(?:e|es|ing)\b|\boverwrit(?:e|es|ing)\b")
-_GOES_OVER = re.compile(r"yes(?: to all)?|ok|okay|continue|(?:replace|overwrite)(?: all| anyway| it)?")
+_FILE_EXISTS = re.compile(
+    r"\balready (?:exists?|has|have|contains?)\b|\bbereits vorhanden\b|\bexistiert bereits\b|\bbestaat al\b"
+)
+_WRITES_OVER = re.compile(
+    r"\breplac(?:e|es|ing)\b|\boverwrit(?:e|es|ing)\b|\b(?:ersetz|überschreib)en\b|\b(?:vervang|overschrijv)en\b"
+)
+_GOES_OVER = re.compile(
+    r"yes(?: to all)?|ok|okay|continue|(?:replace|overwrite)(?: all| anyway| it)?|"
+    r"ja|(?:ersetz|überschreib|vervang|overschrijv)en"
+)
 # Task Manager's button, which closes an app with whatever it has open.
 _ENDS_TASK = re.compile(
     r"(?:end (?:task|process(?: tree)?)|finalizar tar(?:ea|efa)|terminar tarefa|(?:fin de|terminer la) tâche|"
@@ -554,7 +575,7 @@ def replaces_file(name: str, dialog: str) -> bool:
     n, d = _button(name), normalize(dialog)
     if _REPLACES.fullmatch(n):
         return True
-    return bool(_GOES_OVER.fullmatch(n) and _FILE_EXISTS.search(d) and _WRITES_OVER.search(d))
+    return bool(_GOES_OVER.fullmatch(n) and _FILE_EXISTS.search(d) and _WRITES_OVER.search(f"{n} {d}"))
 
 
 def ends_task(name: str) -> bool:

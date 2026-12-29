@@ -694,6 +694,9 @@ RECOVERY_HINTS = {
     "elevated_target": "that window runs as administrator, and Windows lets no ordinary app click or type in it, so "
     "nothing was sent. Do not try it again. Do the rest without that window if you can; otherwise use say to ask the "
     "user to do that step themselves.",
+    # Windows: the app gave no answer before anything was asked of it.
+    "app_busy": "the app is busy and did not answer in time, so nothing was done. Write wait 2000, look at the new "
+    "screenshot, then try that line once more; if the app still does not answer, say so with say.",
     "background_drag": "the mouse button cannot be held down in Background mode on Windows, so nothing was drawn, "
     "selected or moved. Use the listed elements, menus or single keys instead, or say so with say.",
     "background_click": "this app ignores mouse messages in Background mode and that place has no control that can be "
@@ -714,6 +717,7 @@ WINDOWS_REFUSALS = {
     "bad_command: element takes no text": "element_no_text",
     "bad_command: no point for the click": "background_drag",
     "type_not_delivered: target window has multiple text fields": "several_text_boxes",
+    "app_not_responding: the app did not answer in time, so nothing was done": "app_busy",
 }
 MAX_RECOVERIES = 2  # refusals in a row before the task stops
 STALE_NUMBERS = (
@@ -860,7 +864,7 @@ def refusal_reason(cmd, error, denied=None) -> str:
         why = why.split(":")[0].strip() or "denied"
     # The client sent the keys but the field does not show the text (public
     # #1368): the line ran and failed, so the task stops; it did not "not run".
-    did = "failed" if why.startswith(POSTED_BUT_FAILED) else "did not run"
+    did = "failed" if why.startswith(POSTED_BUT_FAILED) and error_code(why) != "app_busy" else "did not run"
     return redact(f"{line} {did}: {why}")[:280]
 
 
@@ -1019,21 +1023,41 @@ def recoverable(error, mode):
 # hint; DRIVE_RECOVERABLE is the open-not-found path with its own hint.
 # elevated_target: Windows would have dropped the input, so none was sent.
 DRIVE_RETRYABLE = frozenset(
-    {"input_not_focused", "read_only_field", "inside_control", "not_selected", "ambiguous_element", "elevated_target"}
+    {
+        "input_not_focused",
+        "read_only_field",
+        "inside_control",
+        "not_selected",
+        "ambiguous_element",
+        "elevated_target",
+        "app_busy",
+    }
 )
 
 
 def failed_partway(error) -> str | None:
     """The feedback for a Windows element line that failed while the app was
-    handling it ("uia: Invoke: ..."), else None. The control may have done it
-    before it failed (a dialog closed under the call), so it is never repeated
-    unseen and a send in it counts as sent."""
-    if error_code(error) != "uia":
+    handling it ("uia: Invoke: ..."), or that it did not answer in time
+    ("this may or may not have worked"), else None. The control may have done
+    it (a dialog closed under the call), so it is never repeated unseen and a
+    send in it counts as sent."""
+    if error_code(error) != "uia" and not ("may or may not have" in str(error) and "app_not_responding" in str(error)):
         return None
     return (
         "the app reported an error while it handled that line, and it may have been done all the same. Look at the "
         "new screenshot and element list first: go on if it worked, and only if it plainly did not, do it another way."
     )
+
+
+def typed_partway(error, cmd) -> bool:
+    """Whether a Windows type line that failed may have sent a Return all the
+    same: some of it went out, or the box shows none of a text with a line
+    break in it (a chat box is empty again after a send)."""
+    if not isinstance(error, str) or not error.startswith(POSTED_BUT_FAILED):
+        return False
+    if any(part in error for part in ("only a part of the text", "took only the first", "the rest was not typed")):
+        return True
+    return in_parts(cmd) and "did not change" in error
 
 
 def in_parts(cmd):
@@ -1346,7 +1370,7 @@ class SessionBrain(Brain):
         """A line the Windows app refused for another window in front, after
         it may have sent part of it (a Return in a typed text can have gone
         out): a send in it counts as sent, so the next send there asks."""
-        if super()._may_have_sent(cmd, error) or failed_partway(error):
+        if super()._may_have_sent(cmd, error) or failed_partway(error) or typed_partway(error, cmd):
             return True
         return bool(covered(error, cmd, self.executor.s)) and in_parts(cmd)
 

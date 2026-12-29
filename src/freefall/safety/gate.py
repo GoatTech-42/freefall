@@ -402,7 +402,7 @@ _WIN_START = rf"(?:{_WIN_START_WORD})?"
 # /s`) and the compatibility assistant (`pcalua -a shutdown.exe`).
 _WIN_LAUNCH = (
     r"""(?:(?:(?:[a-z]:)?[^\s;&|(){}<>'":]*[\\/])?"""
-    r"""(?:conhost(?:\.exe)?(?:\s++--?[\w-]++)*+"""
+    r"""(?:conhost(?:\.exe)?(?:\s++(?:--?[\w-]++|0x[0-9a-f]++|\d++))*+"""
     r"""|wt(?:\.exe)?(?:\s++(?:nt|new-tab|sp|split-pane|"""
     r"""-(?:[wpds]|-(?:window|profile|startingdirectory|size|title|tabcolor|colorscheme))\s++"""
     r"""(?:"[^"\r\n]*+"|'[^'\r\n]*+'|[^\s;&|()<>"'/-][^\s;&|()<>"']*+)|--?[\w-]++)(?=\s))*+"""
@@ -411,7 +411,7 @@ _WIN_LAUNCH = (
 # PowerShell runs what follows an assignment: `$x = Remove-Item C:\\x`. One
 # match takes a whole chain (`$a = $b = ...`), and a later link of it starts
 # none, so a long chain is read once.
-_PS_SET = r"\$(?:\w[\w:]*+|\{[^{}\r\n]*+\})\s*+[+]?=(?!=)"
+_PS_SET = r"\$(?:\w[\w:]*+|\{[^{}\r\n]*+\})(?:\.\w++|\[[^\[\]\r\n]*+\])*+\s*+[+]?=(?!=)"
 _PS_ASSIGN = rf"(?<![\w=])(?<!=\s){_PS_SET}(?:\s*+{_PS_SET})*+"
 # Start-Process or start also counts after cmd's @ (echo off for the line),
 # an assignment ($p = Start-Process ...) and the cmd keywords do, call, else
@@ -476,12 +476,39 @@ _WIN_AT = (
 def _win_args(word: str) -> str:
     """What stands between a command and the switch a rule looks for: the rest
     of the line, up to the next place where the same command starts (that one
-    starts its own match, so a repeated command never reads the line again)."""
+    starts its own match, so a repeated command does not read the line again).
+    After a cmd condition (`if a==b wmic ` repeated) it still does, which the
+    2,000 characters of a type line keep under a tenth of a second. The second
+    reading takes a quoted word whole: `robocopy "D & E" F /mir`."""
     folder = r"""(?:(?:[a-z]:)?[^\s;&|(){}<>'":]*[\\/])?"""
-    return rf"""(?:(?!['"({{]{folder}{word}(?:\.exe)?\s)[^;&|\r\n])*?"""
+    again = (
+        r"""(?!(?:['"({]\s*+|=\s*+|\b(?:cmd|powershell|pwsh)(?:\.exe)?(?:\s++[-/]\w++)*+\s++)"""
+        rf"""{folder}{word}(?:\.exe)?["']?\s)"""
+    )
+    return (
+        rf"""(?:(?:{again}[^;&|\r\n])*?"""
+        rf"""|(?:{again}(?:"[^"\r\n]*+{again}"|[^;&|"\r\n]|"(?![^"\r\n]*+")))*?)"""
+    )
 
 
 _URL = r"(?:https?|ftp)://"
+# The end of a program's name, also at a quoted path:
+# "C:\\Windows\\System32\\msiexec.exe" /i https://x/a.msi
+_EXE = r"""(?:\.exe)?["']?"""
+# Where a command ends: what tells `kill 1234` and `net stop spooler` from the
+# first words of a sentence.
+_ENDS = r"""(?=\s*+(?:[;&|)}>"'\r\n]|\d>|$))"""
+# Commands that hand processes or services down a pipe. "Feature | Kill" and
+# "RACI | owner | kill" are rows of a table.
+_PIPED = (
+    r"""(?:^|[;&|({\r\n])\s*+(?:(?:get-(?:process|service|ciminstance|wmiobject|job|content|nettcpconnection)|"""
+    r"""(?:where|select|sort|foreach|tee|group)-object|gps|gsv|ps|gcim|gwmi)(?=[\s|])|[?%]\s*+(?=\{)|"""
+    r"""(?:where|select|foreach)\s*+(?=\{)|\$[a-z_]\w*+(?=[\s|]))"""
+    r"""(?:[^;&|(){}\r\n]|\([^(){}\r\n]*+\)|[^;&|(){}\r\n]?\{[^{}\r\n]*+\})*+\|\s*+"""
+)
+# An argument that is a path, a switch, a variable or in quotes, so not the
+# next word of a sentence.
+_PATH_ARG = r"""(?:[-–—―]\w|["'$%*@.\\]|hk\w++:|[^\s;&|:.\\*]*+[:.\\*]++[^\s:.])"""
 # What `& (Get-Command x)` may not look up, and a name with a wildcard in it,
 # which hides what runs.
 _PS_LOOKUP = (
@@ -507,29 +534,32 @@ WINDOWS_DENY_TEXT = re.compile(
           | (?:invoke-expression|iex)\s*+\(
           | \[scriptblock\]::create\s*+\(
           | format(?:\.com|\.exe)?\s+(?:[a-z]:|/)
-          | sc(?:\.exe)?\s+delete\b
-          | reg(?:\.exe)?\s+(?:delete|import|restore)\b
-          | vssadmin(?:\.exe)?\s+delete\b
-          | wmic(?:\.exe)?\s++shadowcopy\b[^;&|\r\n]*?\bdelete\b
-          | certutil(?:\.exe)?\s[^;&|\r\n]*?[-/]urlcache\b
-          | bitsadmin(?:\.exe)?\s[^;&|\r\n]*?[-/](?:transfer|addfile)\b
           | mshta(?:\.exe)?(?=[\s"']|$)
-          | cipher(?:\.exe)?\s*+/w(?=[\s:/;"']|$)
           | """
-    + rf"""(?:msiexec|regsvr32)(?:\.exe)?\s{_win_args("(?:msiexec|regsvr32)")}{_URL}
-          | rundll32(?:\.exe)?\s{_win_args("rundll32")}(?:{_URL}|\bjavascript:)
-          | netsh(?:\.exe)?\s++(?:advfirewall\s++set\s++\w++\s++state\s++off
+    + rf"""sc{_EXE}\s+delete\b
+          | reg{_EXE}\s+(?:delete|import|restore)\b
+          | vssadmin{_EXE}\s+delete\b
+          | wmic{_EXE}\s++shadowcopy\b[^;&|\r\n]*?\bdelete\b
+          | certutil{_EXE}\s[^;&|\r\n]*?[-/]urlcache\b
+          | bitsadmin{_EXE}\s[^;&|\r\n]*?[-/](?:transfer|addfile)\b
+          | cipher{_EXE}\s*+["']?/w(?=[\s:/;"']|$)
+          | (?:msiexec|regsvr32){_EXE}\s{_win_args("(?:msiexec|regsvr32)")}
+              (?:(?<=[\s"'])[-/]\w{{1,16}}?["']?[\s:]*+|=)["']?{_URL}
+          | rundll32{_EXE}\s{_win_args("rundll32")}(?:,\#?\w++["']?\s++["']?{_URL}|\bjavascript:)
+          | netsh{_EXE}\s++(?:advfirewall\s++set\s++\w++\s++state\s++off
               |firewall\s++set\s++opmode\s++(?:mode\s*+=\s*+)?disable)\b
-          | set-netfirewallprofile\s{_win_args("set-netfirewallprofile")}[-–—―]enabled[\s:]++['"]?(?:\$?false|0)\b
-          | wevtutil(?:\.exe)?\s++(?:cl|clear-log)\b
-          | clear-eventlog(?=[\s;"']|$)
-          | wbadmin(?:\.exe)?\s++delete\b
-          | wmic(?:\.exe)?\s(?:{_win_args("wmic")}\bcall\s++(?:terminate|uninstall|stopservice)\b
-              |(?={_win_args("wmic")}\b(?:shadowcopy|process)\b){_win_args("wmic")}\bdelete\b)
-          | remove-itemproperty(?=[\s;"']|$)
-          | rp\s++(?:[-–—―]\w|['"]?(?:registry::)?hk(?:cu|lm|cr|u|cc|ey_)\b)
-          | (?:kill|spps)\s++(?:[-–—―][inf]\w*+|\d{{3,}}+(?:\s*+,\s*+\d++)*+\s*+(?=[;&|)}}"'\r\n]|$))
-          | spps(?=\s*+(?:[;&|)}}"'\r\n]|$))
+          | set-netfirewallprofile["']?\s{_win_args("set-netfirewallprofile")}
+              [-–—―]en(?:a(?:b(?:l(?:ed?)?)?)?)?[\s:]++['"]?(?:\$?false|0)\b
+          | wevtutil{_EXE}\s++["']?(?:cl|clear-log)["']?\s++(?:"[^"\r\n]++"|[^\s;&|"']++)(?:\s++/|{_ENDS})
+          | clear-eventlog["']?\s++(?:[-–—―]\w|["'$]|(?:application|security|setup|system)\b|[\w,-]++{_ENDS})
+          | wbadmin{_EXE}\s++["']?delete["']?\s++(?:catalog|backup|systemstatebackup)\b
+          | wmic{_EXE}\s(?:{_win_args("wmic")}\bcall\s++(?:terminate|uninstall|stopservice)\b
+              |(?={_win_args("wmic")}\b(?:win32_)?(?:shadowcopy|process)\b){_win_args("wmic")}
+                \bdelete\b(?=["']?\s*+(?:[;&|)}}>"'/\r\n]|$)))
+          | remove-itemproperty["']?(?:\s++{_PATH_ARG}|\s*+\()
+          | rp\s++(?:[-–—―](?:p(?:a(?:th?)?)?|lit\w*+|n(?:a(?:me?)?)?|fo\w*+|psp\w*+)\b
+              |['"]?(?:registry::)?hk(?:cu|lm|cr|u|cc|ey_\w++)['"]?[:\\])
+          | (?:kill|spps)\s++[-–—―][inf]\w*+
           | """
     + _PS_RUNS_ENCODED
     + r"""
@@ -538,7 +568,7 @@ WINDOWS_DENY_TEXT = re.compile(
     + rf"""
         )
       | =\s*+(?:invoke-expression|iex)(?=[\s(])
-      | \|\s*+kill\s*+(?=[;}}\r\n]|$)
+      | {_PIPED}(?:kill|spps)\s*+(?=[;}})\r\n]|$)
       | \[\s*+(?:system\s*+\.\s*+)?io\s*+\.\s*+(?:file|directory)\s*+\]\s*+::\s*+['"]?delete['"]?\s*+\(
       | {_PS_LOOKUP}
       | {_WIN_QUOTED_PATH}""",
@@ -632,45 +662,64 @@ DEFENDER_REASON = "changes Microsoft Defender's protection"
 # - icacls with a switch that changes who may open a file (reading is free)
 #   and takeown;
 # - Set-Content and Clear-Content, which replace what a file holds.
-_SERVICE_END = r"""(?=\s*+(?:[;&|)}>"'\r\n]|\d>|$))"""
+# - kill or spps with a process number alone (`kill 1234`, but also "Kill
+#   1984"), or spps alone; with a switch or after a pipe they are refused.
+# cmd's call may stand before each. Here only: Del is also a name to call.
+_WIN_ASK_AT = _WIN_AT + r"""(?:call\s++(?:(?:[a-z]:)?[^\s;&|(){}<>'":]*[\\/])?)?"""
+# "net stop order", "SC stop sign", "stop-service notice": no service's name.
+_NO_SERVICE = (
+    r"(?!(?:loss(?:es)?|orders?|signs?|notices?|times?|dates?|requests?|letters?|announcements?|bleeding|"
+    r"lights?|buttons?|points?|limits?|prices?|gaps?|it|now|here|there|today|please|that|this|them|us|is|and|or)\b)"
+)
+_SERVICES = r"""(?:"[^"\r\n]++"|'[^'\r\n]++'|[\w$.*-]++)(?:\s*+,\s*+["']?[\w$.*-]++["']?)*+"""
 WINDOWS_ASK_SERVICE = re.compile(
-    _WIN_AT
+    _WIN_ASK_AT
     + rf"""
-        (?:(?:stop|restart|suspend)-service(?=[\s;"']|$)
-          |spsv\s++\S
-          |sc(?:\.exe)?\s++(?:\\\\[\w.-]++\s++)?stop\s++["']?[\w$.-]++["']?{_SERVICE_END}
-          |net1?(?:\.exe)?\s++stop\s++(?!loss(?:es)?\b)
-             (?:"[^"\r\n]++"|[\w$.-]++)(?:\s++/y(?:es)?)?{_SERVICE_END})""",
+        (?:(?:(?:stop|restart|suspend)-service|spsv)["']?
+             (?:\s++[-–—―]\w|\s*+\(|\s++{_NO_SERVICE}{_SERVICES}(?:\s++[-–—―]\w|{_ENDS}))
+          |sc{_EXE}\s++(?:\\\\[\w.-]++\s++)?["']?stop["']?\s++{_NO_SERVICE}["']?[\w$.-]++["']?{_ENDS}
+          |net1?{_EXE}\s++["']?stop["']?\s++(?:/y(?:es)?\s++)?{_NO_SERVICE}
+             (?:"[^"\r\n]++"|[\w$.-]++)(?:\s++/y(?:es)?)?{_ENDS})
+      | {_PIPED}(?:(?:stop|restart|suspend)-service|spsv){_ENDS}""",
     re.I | re.X,
 )
+# A switch follows a blank, a quote or another switch: not "docs/move".
+_SWITCH_AT = r"""(?:(?<=[\s"'])|(?<=/\w))"""
 WINDOWS_ASK_COPY = re.compile(
-    _WIN_AT
+    _WIN_ASK_AT
     + rf"""
-        robocopy(?:\.exe)?\s{_win_args("robocopy")}/(?:mir|purge|move?)(?=[\s;"')]|$)""",
+        robocopy{_EXE}\s{_win_args("robocopy")}{_SWITCH_AT}["']?/(?:mir|purge|move?)(?=[\s;"')>,]|$)""",
     re.I | re.X,
 )
 WINDOWS_ASK_ACCESS = re.compile(
-    _WIN_AT
+    _WIN_ASK_AT
     + rf"""
-        (?:icacls(?:\.exe)?\s{_win_args("icacls")}
+        (?:icacls{_EXE}\s{_win_args("icacls")}{_SWITCH_AT}["']?
              /(?:grant|deny|remove|reset|setowner|setintegritylevel|inheritance|restore|substitute)\b
-          |takeown(?:\.exe)?\s{_win_args("takeown")}/f\b)""",
+          |takeown{_EXE}\s{_win_args("takeown")}{_SWITCH_AT}["']?[-/]f["']?\s++\S)""",
     re.I | re.X,
 )
 WINDOWS_ASK_CONTENT = re.compile(
-    _WIN_AT
-    + r"""
-        (?:(?:set|clear)-content(?=[\s;"']|$)|clc\s++\S)""",
+    _WIN_ASK_AT
+    + rf"""
+        (?:(?:set|clear)-content["']?(?:\s++{_PATH_ARG}|\s*+\()|clear-content\s++\w++{_ENDS}|clc\s++{_PATH_ARG})""",
+    re.I | re.X,
+)
+WINDOWS_ASK_KILL = re.compile(
+    _WIN_ASK_AT
+    + rf"""
+        (?:(?:kill|spps)\s++\d{{3,}}+(?:\s*+,\s*+\d++)*+{_ENDS}|spps{_ENDS})""",
     re.I | re.X,
 )
 # A word every rule below but the first needs.
-_WINDOWS_ASK_WORD = re.compile(r"service|spsv|sc|net|robocopy|icacls|takeown|content|clc", re.I)
+_WINDOWS_ASK_WORD = re.compile(r"service|spsv|sc|net|robocopy|icacls|takeown|content|clc|kill|spps", re.I)
 WINDOWS_ASKS = (
     (WINDOWS_ASK_TEXT, DEFENDER_REASON),
     (WINDOWS_ASK_SERVICE, "stops a Windows service"),
     (WINDOWS_ASK_COPY, "deletes files while copying"),
     (WINDOWS_ASK_ACCESS, "changes who can open files"),
     (WINDOWS_ASK_CONTENT, "replaces what a file holds"),
+    (WINDOWS_ASK_KILL, "ends a running app"),
 )
 
 

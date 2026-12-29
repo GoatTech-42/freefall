@@ -44,6 +44,7 @@
   "error.starting": "Freefall is still starting. Try again in a moment.",
   "error.no_speech": "Talking is not set up yet. Choose what turns speech into text in Settings, Voice.",
   "tray.open": "Open Freefall",
+  "tray.stop": "Stop the task",
   "tray.quit": "Quit Freefall",
   "tray.tooltip": "Freefall",
   "overlay.state.idle": "Idle",

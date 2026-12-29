@@ -44,6 +44,7 @@
   "error.starting": "Freefall is nog aan het starten. Probeer het zo opnieuw.",
   "error.no_speech": "Praten is nog niet ingesteld. Kies in Instellingen, Stem wat spraak omzet in tekst.",
   "tray.open": "Freefall openen",
+  "tray.stop": "Taak stoppen",
   "tray.quit": "Freefall afsluiten",
   "tray.tooltip": "Freefall",
   "overlay.state.idle": "Rustig",

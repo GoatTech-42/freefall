@@ -353,6 +353,16 @@ impl Bridge {
         }
     }
 
+    /// Stop whatever runs now (the tray menu names no task).
+    pub fn stop_running(&self) -> bool {
+        let running = self
+            .tasks()
+            .iter()
+            .find(|t| t.state == TaskState::Running)
+            .map(|t| t.id);
+        running.is_some_and(|id| self.stop(id))
+    }
+
     fn update(&self, id: u64, f: impl FnOnce(&mut TaskInfo)) {
         {
             let mut s = self.shared.lock().unwrap();
@@ -801,6 +811,30 @@ mod tests {
         assert_eq!(b.tasks()[0].note.as_deref(), Some("There are 12 files."));
         let sent = serde_json::to_value(rec.0.lock().unwrap().last().unwrap()).unwrap();
         assert_eq!(sent["note"], "There are 12 files.", "the window gets it");
+    }
+
+    #[test]
+    fn stop_without_a_task_id_stops_the_one_that_runs() {
+        let (b, _) = bridge("ws://127.0.0.1:1/v1/session");
+        assert!(!b.stop_running(), "nothing runs");
+        let stop = Arc::new(AtomicBool::new(false));
+        {
+            let mut s = b.shared.lock().unwrap();
+            s.stop = Some(stop.clone());
+            for (id, state) in [(1, TaskState::Done), (2, TaskState::Running)] {
+                s.tasks.push(TaskInfo {
+                    id,
+                    text: "t".into(),
+                    mode: "drive",
+                    app: None,
+                    state,
+                    lines: vec![],
+                    error: None,
+                    note: None,
+                });
+            }
+        }
+        assert!(b.stop_running() && stop.load(Ordering::SeqCst));
     }
 
     #[test]

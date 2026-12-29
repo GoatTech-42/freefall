@@ -14,7 +14,7 @@ mod extra;
 mod system;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use freefall_app_core::brain::{self, BrainManager, BrainStatus};
 use freefall_app_core::bridge::{AppError, Bridge, BridgeConfig, EventSink, MODES, TASK_SECONDS, TaskInfo, TaskState};
@@ -70,6 +70,8 @@ pub(crate) struct App {
     pub(crate) changing: Mutex<()>,
     /// A task runs: Freefall's windows are out of every screen capture.
     unseen: AtomicBool,
+    /// Stop in the tray menu, usable only while a task runs.
+    stop_item: OnceLock<MenuItem<tauri::Wry>>,
     /// The confirm pill is open, and the window it took the keyboard from.
     pill: Mutex<Option<Option<isize>>>,
     /// When the popover last lost the focus (a click on the tray icon takes it).
@@ -228,7 +230,8 @@ impl EventSink for Sink {
     }
 }
 
-/// While a task runs, Freefall's own windows stay out of the picture the model
+/// A task began or ended. While one runs the tray menu can stop it, and
+/// Freefall's own windows stay out of the picture the model
 /// gets. Only then: the user can record and capture them at any other time.
 /// Windows keeps them out of every other program's capture too, until the end.
 fn task_runs(app: &AppHandle, running: bool) {
@@ -238,6 +241,9 @@ fn task_runs(app: &AppHandle, running: bool) {
     }
     let handle = app.clone();
     on_main(app, move || {
+        if let Some(stop) = handle.state::<Arc<App>>().stop_item.get() {
+            let _ = stop.set_enabled(running);
+        }
         for label in [POPOVER, OVERLAY, PILL] {
             if let Some(w) = handle.get_webview_window(label) {
                 let _ = w.set_content_protected(running);
@@ -439,6 +445,14 @@ fn stop_task(app: State<'_, Arc<App>>, id: u64) -> bool {
     app.voice.stop();
     app.ptt.abort();
     app.bridge.stop(id)
+}
+
+/// The same stop for whatever runs now, from outside the window.
+pub(crate) fn stop_now(handle: &AppHandle) {
+    let app = handle.state::<Arc<App>>();
+    app.voice.stop();
+    app.ptt.abort();
+    app.bridge.stop_running();
 }
 
 /// Stop pressed while the request still waits for the brain (it has no id yet).
@@ -768,6 +782,7 @@ fn main() {
                 cancelled: AtomicU64::new(0),
                 changing: Mutex::new(()),
                 unseen: AtomicBool::new(false),
+                stop_item: OnceLock::new(),
                 pill: Mutex::new(None),
                 blurred: Mutex::new(None),
             });
@@ -783,13 +798,16 @@ fn main() {
 
             let open = MenuItem::with_id(&handle, "open", i18n::t(lang, "tray.open"), true, None::<&str>)?;
             let quit_item = MenuItem::with_id(&handle, "quit", i18n::t(lang, "tray.quit"), true, None::<&str>)?;
-            let menu = Menu::with_items(&handle, &[&open, &quit_item])?;
+            let stop_item = MenuItem::with_id(&handle, "stop", i18n::t(lang, "tray.stop"), false, None::<&str>)?;
+            let menu = Menu::with_items(&handle, &[&open, &stop_item, &quit_item])?;
+            let _ = state.stop_item.set(stop_item);
             let mut tray = TrayIconBuilder::new()
                 .tooltip(i18n::t(lang, "tray.tooltip"))
                 .menu(&menu)
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, event| match event.id().as_ref() {
                     "open" => show_popover(app),
+                    "stop" => stop_now(app),
                     "quit" => quit(app),
                     _ => {}
                 })

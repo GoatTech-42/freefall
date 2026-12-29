@@ -1752,7 +1752,7 @@ impl<T: Transport> Client<T> {
         if privacy::other_item(planned, current, &table.rows, &now) {
             return Err(STALE.into()); // the list moved: another row is there now
         }
-        if matches!(line, Line::PressElement { .. }) && privacy::other_question(&planned.question, &current.question) {
+        if matches!(line, Line::PressElement { .. }) && privacy::other_question(planned, current) {
             return Err(STALE.into()); // the same OK under another question
         }
         if matches!(line, Line::TypeElement { .. })

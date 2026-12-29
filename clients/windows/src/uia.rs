@@ -6,7 +6,7 @@
 use std::borrow::Cow;
 
 use freefall_client_core::backend::AxAction;
-use freefall_client_core::privacy::{AxNode, SECURE_BACKGROUND_FOCUS, SECURE_ROLE, TargetBinding};
+use freefall_client_core::privacy::{AxNode, PROGRESS_ROLE, SECURE_BACKGROUND_FOCUS, SECURE_ROLE, TargetBinding};
 use freefall_client_core::protocol::AxElement;
 
 /// How long UI Automation waits for the app each time it asks it something
@@ -55,6 +55,7 @@ pub mod control {
     pub const DATA_ITEM: i32 = 50029;
     pub const DOCUMENT: i32 = 50030;
     pub const SPLIT_BUTTON: i32 = 50031;
+    pub const PROGRESS_BAR: i32 = 50012;
     pub const WINDOW: i32 = 50032;
 }
 
@@ -80,6 +81,7 @@ pub fn role(control_type: i32) -> &'static str {
     }
 }
 
+        PROGRESS_BAR => PROGRESS_ROLE,
 /// UIA_*PropertyId values the backend's one cache request holds. The value
 /// (ValuePattern.Value) is deliberately not cached: it is read afterwards for
 /// text fields only, and never for a password field or anything under it.

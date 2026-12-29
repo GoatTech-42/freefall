@@ -493,6 +493,9 @@ fn dialog_pieces(d: &AxNode, binding: TargetBinding) -> Vec<String> {
     out
 }
 
+/// The role of a progress bar: never a row of the table, only what tells a
+/// dialog whose text runs on (`other_question`).
+pub const PROGRESS_ROLE: &str = "progress";
 pub const MAX_ELEMENTS: usize = 150;
 /// The role of a password field in the element table. The brain reads it as
 /// a text field that always asks (credentials) and keeps no text with it.
@@ -584,7 +587,7 @@ struct Hit<'a> {
     at: usize,
     end: usize,
     node: &'a AxNode,
-    dialog: Option<Rc<Vec<String>>>,
+    dialog: Option<Rc<Question>>,
     items: Vec<Rc<Item>>,
     window: Option<i64>,
 }
@@ -593,7 +596,7 @@ struct Hit<'a> {
 #[derive(Default, Clone)]
 struct Around {
     /// The text of the innermost dialog with any, in pieces.
-    dialog: Option<Rc<Vec<String>>>,
+    dialog: Option<Rc<Question>>,
     items: Vec<Rc<Item>>,
     window: Option<i64>,
 }
@@ -616,7 +619,7 @@ pub(crate) struct Row {
     pub el: AxElement,
     pub items: Vec<Rc<Item>>,
     /// The texts of the dialog it sits in, as in `el.dialog`.
-    pub question: Rc<Vec<String>>,
+    pub question: Rc<Question>,
     at: usize,
     end: usize,
 }
@@ -705,6 +708,67 @@ pub(crate) fn other_item(planned: &Row, live: &Row, before: &[Row], now: &[Row])
     })
 }
 
+/// What the dialog around a control says, kept with its row to tell whether
+/// the same button still answers the same question. Local only.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub(crate) struct Question {
+    /// Its title and texts, as `el.dialog` joins them.
+    texts: Vec<String>,
+    titled: bool,
+    /// The names of the buttons in it.
+    buttons: Vec<String>,
+    /// It shows a progress bar.
+    progress: bool,
+}
+
+impl Question {
+    fn of(d: &AxNode, binding: TargetBinding) -> Question {
+        let named = |t: &Option<String>| t.as_deref().is_some_and(|t| !t.trim().is_empty());
+        let mut out = Question {
+            texts: dialog_pieces(d, binding),
+            titled: named(&d.title) || named(&d.label),
+            ..Question::default()
+        };
+        let mut stack: Vec<&AxNode> = d.children.iter().rev().collect();
+        for _ in 0..DIALOG_NODES {
+            let Some(n) = stack.pop() else { break };
+            if n.secure || n.owner != Some(binding) {
+                continue; // and nothing under it
+            }
+            match n.role.as_str() {
+                PROGRESS_ROLE => out.progress |= !n.offscreen,
+                "button" => out
+                    .buttons
+                    .push(words(n.title.as_ref().or(n.label.as_ref()).map_or("", |t| t))),
+                _ => {}
+            }
+            stack.extend(n.children.iter().rev());
+        }
+        out
+    }
+}
+
+/// Backs out of a dialog, whatever it asks: these names only, and only a
+/// button's whole name.
+const BACK_OUT: [&str; 11] = [
+    "cancel",
+    "annuler",
+    "abbrechen",
+    "cancelar",
+    "annulla",
+    "annuleren",
+    "anuluj",
+    "скасувати",
+    "отмена",
+    "キャンセル",
+    "取消",
+];
+
+/// The text asks something, so every word and number in it counts.
+fn asks(piece: &str) -> bool {
+    piece.contains(['?', '？', '؟'])
+}
+
 /// Time and size words after a number that runs on by itself.
 const RUNNING_UNITS: [&str; 20] = [
     "sec", "min", "hour", "hr", "seg", "hora", "heur", "sek", "stun", "сек", "мин", "час", "хв", "秒", "分", "초",
@@ -713,7 +777,8 @@ const RUNNING_UNITS: [&str; 20] = [
 
 /// A dialog's text without the numbers that run on by themselves: a
 /// countdown ("in 30 seconds"), a clock, a percentage. "Report 12" keeps its
-/// number: another number there is another question.
+/// number: another number there is another question. A count at the start of a
+/// sentence that asks nothing ("312 items remaining") runs on too.
 fn still(piece: &str) -> String {
     let tokens: Vec<&str> = piece.split_whitespace().collect();
     let unit = |t: &str| {
@@ -734,7 +799,12 @@ fn still(piece: &str) -> String {
         .enumerate()
         .map(|(i, t)| {
             let next = tokens.get(i + 1).filter(|n| !digit(n));
-            if digit(t) && (clock(t) || unit(t) || next.is_some_and(|n| unit(n))) {
+            let first = i == 0 || tokens[i - 1].ends_with(['.', '…', '!']);
+            let count = first
+                && !asks(piece)
+                && !t.contains(char::is_alphabetic)
+                && next.is_some_and(|n| n.starts_with(char::is_alphabetic));
+            if digit(t) && (count || clock(t) || unit(t) || next.is_some_and(|n| unit(n))) {
                 t.chars().filter(|c| !c.is_ascii_digit()).collect()
             } else {
                 t.to_string()
@@ -747,14 +817,30 @@ fn still(piece: &str) -> String {
 /// Whether a dialog asks something else than when the model read it. Texts
 /// without a letter (a calculator's display) and numbers that run on by
 /// themselves do not count.
-pub(crate) fn other_question(planned: &[String], live: &[String]) -> bool {
-    let of = |q: &[String]| -> Vec<String> {
-        q.iter()
-            .filter(|p| p.contains(char::is_alphabetic))
-            .map(|p| still(p))
+///
+/// While a progress bar shows, its texts name the file or the step it is at.
+/// There only the title, the buttons and what asks something count. Cancel
+/// backs out of any of them.
+pub(crate) fn other_question(planned: &Row, live: &Row) -> bool {
+    let name = live.el.title.as_ref().or(live.el.label.as_ref());
+    // The accelerator mark of a classic button ("&Cancel") is no letter.
+    if live.el.role == "button"
+        && name.is_some_and(|n| BACK_OUT.contains(&n.replace('&', "").trim().to_lowercase().as_str()))
+    {
+        return false;
+    }
+    let (then, now) = (&*planned.question, &*live.question);
+    let running = then.progress && now.progress;
+    let of = |q: &Question| -> Vec<String> {
+        let title = q.titled as usize;
+        q.texts
+            .iter()
+            .enumerate()
+            .filter(|(i, p)| p.contains(char::is_alphabetic) && (!running || *i < title || asks(p)))
+            .map(|(_, p)| if running && !asks(p) { words(p) } else { still(p) })
             .collect()
     };
-    of(planned) != of(live)
+    of(then) != of(now) || (running && then.buttons != now.buttons)
 }
 
 /// The focused control, kept with a frame to tell whether keys planned on it
@@ -762,37 +848,56 @@ pub(crate) fn other_question(planned: &[String], live: &[String]) -> bool {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Focus {
     role: String,
-    name: String,
+    /// Its own name, never one borrowed from what is around it: a page title
+    /// that alternates ("(1) New message") is not another field.
+    name: Option<String>,
     rect: [i64; 4],
 }
 
-/// The bound target's focused control: role and name as [`focused_element`]
-/// reports them, and its box.
+/// The bound target's focused control: the innermost one, as
+/// [`focused_element`] picks it, with its own name and its box.
 pub(crate) fn focus_of(roots: &[AxNode], binding: TargetBinding) -> Option<Focus> {
-    fn rect(n: &AxNode, binding: TargetBinding) -> Option<[i64; 4]> {
+    fn walk(n: &AxNode, binding: TargetBinding) -> Option<Focus> {
         if n.owner != Some(binding) {
             return None;
         }
-        n.children
-            .iter()
-            .find_map(|c| rect(c, binding))
-            .or(n.focused.then_some(n.rect))
+        // Under a password field: its role and nothing else.
+        let inner = n.children.iter().find_map(|c| walk(c, binding));
+        let mut found = inner.or_else(|| {
+            n.focused.then(|| Focus {
+                role: n.role.clone(),
+                name: own_name(n),
+                rect: n.rect,
+            })
+        })?;
+        if n.secure {
+            found.role = SECURE_ROLE.to_string();
+            found.name = None;
+        }
+        Some(found)
     }
-    let (role, name) = focused_element(roots, binding)?;
-    let rect = roots.iter().find_map(|r| rect(r, binding))?;
-    Some(Focus { role, name, rect })
+    roots.iter().find_map(|r| walk(r, binding))
 }
 
 impl Focus {
     /// Whether this is another control than `then`. A name may count on or
-    /// lose a star (`words`), and a named control may move. `same_frame`:
-    /// both boxes were read against the same frame.
+    /// lose a star (`words`), and a named control may move. One without a name
+    /// of its own, then or now, is told by its place. `same_frame`: both boxes
+    /// were read against the same frame.
     pub fn is_other(&self, then: &Focus, same_frame: bool) -> bool {
-        if self.role != then.role || words(&self.name) != words(&then.name) {
+        if self.role != then.role {
             return true;
         }
+        if let (Some(now), Some(then)) = (&self.name, &then.name) {
+            return words(now) != words(then);
+        }
         let near = (0..4).all(|i| (self.rect[i] - then.rect[i]).abs() <= 2);
-        same_frame && self.name.trim().is_empty() && !near
+        same_frame && !near
+    }
+
+    /// A control, not only the window or a pane that holds it.
+    pub fn is_control(&self) -> bool {
+        !matches!(self.role.as_str(), "window" | "group")
     }
 }
 
@@ -880,8 +985,8 @@ fn rows<'a>(
         if n.dialog {
             // The text of the innermost dialog. One with no text keeps the
             // dialog around it: the field is never dropped.
-            let own = dialog_pieces(n, w.binding);
-            if !own.is_empty() {
+            let own = Question::of(n, w.binding);
+            if !own.texts.is_empty() {
                 around.dialog = Some(Rc::new(own));
             }
         }
@@ -922,8 +1027,8 @@ fn rows<'a>(
 /// The rows, numbered from 1.
 fn number(found: Vec<Hit>) -> Vec<Row> {
     // One string per dialog, however many controls it holds.
-    let mut said: Option<(Rc<Vec<String>>, String)> = None;
-    let nothing = Rc::new(Vec::new());
+    let mut said: Option<(Rc<Question>, String)> = None;
+    let nothing = Rc::new(Question::default());
     found
         .into_iter()
         .enumerate()
@@ -939,7 +1044,7 @@ fn number(found: Vec<Hit>) -> Vec<Row> {
                 let dialog = hit.dialog.as_ref().map(|d| match &said {
                     Some((of, text)) if Rc::ptr_eq(of, d) => text.clone(),
                     _ => {
-                        let text = join_dialog(d);
+                        let text = join_dialog(&d.texts);
                         said = Some((d.clone(), text.clone()));
                         text
                     }
@@ -993,6 +1098,15 @@ pub fn types_into_secure(roots: &[AxNode], binding: TargetBinding, clicked: Opti
     roots.iter().any(|r| walk(r, binding, clicked))
 }
 
+/// A node's own name: its title, label or placeholder.
+fn own_name(n: &AxNode) -> Option<String> {
+    [&n.title, &n.label, &n.placeholder]
+        .into_iter()
+        .flatten()
+        .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+        .find(|s| !s.is_empty())
+}
+
 /// Longest name `focused_element` reports, in characters.
 pub const FOCUS_NAME_LIMIT: usize = 120;
 
@@ -1003,13 +1117,6 @@ pub const FOCUS_NAME_LIMIT: usize = 120;
 /// when something under it has focus. Nodes of other processes and their
 /// subtrees are skipped. None when nothing of the target has focus.
 pub fn focused_element(roots: &[AxNode], binding: TargetBinding) -> Option<(String, String)> {
-    fn own_name(n: &AxNode) -> Option<String> {
-        [&n.title, &n.label, &n.placeholder]
-            .into_iter()
-            .flatten()
-            .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
-            .find(|s| !s.is_empty())
-    }
     fn any_focused(n: &AxNode) -> bool {
         n.focused || n.children.iter().any(any_focused)
     }

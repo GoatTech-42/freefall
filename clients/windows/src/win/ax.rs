@@ -267,6 +267,7 @@ impl Accessibility for WinAx {
             let root = CachedElement(root, focus);
             if let Some(mut e) = uia::read_subtree(&root, false, 0, None, &mut budget, &mut read) {
                 map_rects(&mut e, region, frame);
+                e.top_window = hwnd;
                 self.last.push(e);
             }
         }

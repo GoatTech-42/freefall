@@ -333,6 +333,10 @@ pub struct AxElement {
     /// safety gate; omitted outside a dialog.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dialog: Option<String>,
+    /// The top-level window it is in, known to the client that read it only:
+    /// a numbered line stays in the window it was planned for.
+    #[serde(skip)]
+    pub window: Option<i64>,
     pub x: i64,
     pub y: i64,
     pub w: i64,

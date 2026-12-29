@@ -117,6 +117,7 @@ pub fn to_ax(a: &Accessible, app: TargetBinding) -> AxNode {
         dialog: !secure && (a.dialog || is_dialog_name(&a.role_name)),
         offscreen: false,
         first_read: false,
+        window: None,
         children: if secure {
             Vec::new()
         } else {

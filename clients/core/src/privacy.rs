@@ -11,6 +11,8 @@
 //! everything under them are never listed. The OS crates normalize roles
 //! (UI Automation control types, AT-SPI roles) before calling in here.
 
+use std::rc::Rc;
+
 use crate::protocol::{AxElement, DisplayInfo};
 
 /// One app instance. A pid alone can be reused; the start time pins it.
@@ -284,6 +286,22 @@ pub(crate) fn private_display(binding: TargetBinding, displays: &[DisplayInfo], 
     None
 }
 
+/// Whether the target's windows under a point are the ones that were there:
+/// `then` and `now` are its windows in the frame and live, in any order (the
+/// backends list them from different ends).
+pub(crate) fn same_windows_at(then: &[[f64; 4]], now: &[[f64; 4]], (x, y): (f64, f64)) -> bool {
+    let at = |windows: &[[f64; 4]]| -> Vec<[i64; 4]> {
+        let mut hit: Vec<[i64; 4]> = windows
+            .iter()
+            .filter(|w| x >= w[0] && y >= w[1] && x < w[0] + w[2] && y < w[1] + w[3])
+            .map(|w| w.map(|v| v.round() as i64))
+            .collect();
+        hit.sort_unstable();
+        hit
+    };
+    at(then) == at(now)
+}
+
 /// Decide what one frame may show.
 pub fn plan_capture(
     scope: &CaptureScope,
@@ -411,6 +429,10 @@ pub struct AxNode {
     /// these as before, so the gate never reads fewer names than it did.
     /// Backends that keep everything they read leave it false.
     pub first_read: bool,
+    /// The top-level window it is in, set on the window's own node; what is
+    /// under it is in the same one. None: unknown. Compared before an element
+    /// line acts, never sent.
+    pub window: Option<i64>,
     pub children: Vec<AxNode>,
 }
 
@@ -424,6 +446,15 @@ const DIALOG_NODES: usize = 80;
 /// at DIALOG_LIMIT characters. A bounded walk that never reads under a
 /// secure field nor into another process's nodes.
 pub fn dialog_text(d: &AxNode, binding: TargetBinding) -> String {
+    join_dialog(&dialog_pieces(d, binding))
+}
+
+fn join_dialog(pieces: &[String]) -> String {
+    pieces.join(" ").chars().take(DIALOG_LIMIT).collect()
+}
+
+/// [`dialog_text`] before it is joined, up to the piece that passes the limit.
+fn dialog_pieces(d: &AxNode, binding: TargetBinding) -> Vec<String> {
     let own = d
         .title
         .as_deref()
@@ -448,13 +479,18 @@ pub fn dialog_text(d: &AxNode, binding: TargetBinding) -> String {
         stack.extend(n.children.iter().rev());
     }
     let mut out: Vec<String> = Vec::new();
+    let mut length = 0;
     for p in parts {
         let p = p.split_whitespace().collect::<Vec<_>>().join(" ");
+        if length > DIALOG_LIMIT {
+            break;
+        }
         if !p.is_empty() && !out.contains(&p) {
+            length += p.chars().count() + 1;
             out.push(p);
         }
     }
-    out.join(" ").chars().take(DIALOG_LIMIT).collect()
+    out
 }
 
 pub const MAX_ELEMENTS: usize = 150;
@@ -497,8 +533,9 @@ pub fn secure_rects(roots: &[AxNode], binding: TargetBinding) -> Vec<[i64; 4]> {
 }
 
 /// Build the numbered element table of the bound target: enabled controls,
-/// then disabled ones, then text and images, each in reading order; at most
-/// 150 (`truncated` when more). Nodes of other processes and their subtrees,
+/// then disabled ones, then text and images, each in reading order. Over the
+/// limit, what is in an open dialog or a menu stays before the page behind
+/// it, so a full page never costs a dialog its buttons. At most 150 (`truncated` when more). Nodes of other processes and their subtrees,
 /// everything under a password field, nodes whose centre is outside the
 /// frame, and nodes out of view (`AxNode::offscreen`, though not what is in
 /// view under them) are dropped. A password field itself is listed by role
@@ -507,8 +544,13 @@ pub fn secure_rects(roots: &[AxNode], binding: TargetBinding) -> Vec<[i64; 4]> {
 /// positive dimensions to be listed, but its children can qualify
 /// independently.
 pub fn element_table(roots: &[AxNode], binding: TargetBinding, frame: [u32; 2]) -> (Vec<AxElement>, bool) {
-    let found = rows(roots, binding, frame, &|n| !n.offscreen);
-    let truncated = found.len() > MAX_ELEMENTS;
+    let (rows, truncated) = table_rows(roots, binding, frame);
+    (rows.into_iter().map(|r| r.el).collect(), truncated)
+}
+
+/// The element table with what the session keeps of each row and never sends.
+pub(crate) fn table_rows(roots: &[AxNode], binding: TargetBinding, frame: [u32; 2]) -> (Vec<Row>, bool) {
+    let (found, truncated) = rows(roots, binding, frame, &|n| !n.offscreen);
     (number(found), truncated)
 }
 
@@ -519,95 +561,390 @@ pub fn element_table(roots: &[AxNode], binding: TargetBinding, frame: [u32; 2]) 
 /// field name ("Expiry date") asks when "Card number" is on the page, also
 /// scrolled out of view. Unnumbered, so no element line can name one.
 pub fn gate_table(roots: &[AxNode], binding: TargetBinding, frame: [u32; 2], table: &[AxElement]) -> Vec<AxElement> {
-    let before = number(rows(roots, binding, frame, &|n| n.first_read));
+    let before = number(rows(roots, binding, frame, &|n| n.first_read).0);
     let same = |a: &AxElement, b: &AxElement| {
         (&a.role, &a.title, &a.label, &a.placeholder, &a.id, a.x, a.y, a.w, a.h)
             == (&b.role, &b.title, &b.label, &b.placeholder, &b.id, b.x, b.y, b.w, b.h)
     };
     before
         .into_iter()
+        .map(|r| r.el)
         .filter(|e| !table.iter().any(|t| same(t, e)))
         .map(|e| AxElement { n: None, ..e })
         .collect()
 }
 
-type Found<'a> = Vec<(u8, &'a AxNode, Option<String>)>;
+/// One row before it is numbered.
+struct Hit<'a> {
+    group: u8,
+    /// In an open dialog, or a menu's item: kept before the page behind it.
+    on_top: bool,
+    /// The node's place in the walk, and the place of the first node after
+    /// everything under it.
+    at: usize,
+    end: usize,
+    node: &'a AxNode,
+    dialog: Option<Rc<Vec<String>>>,
+    items: Vec<Rc<Item>>,
+    window: Option<i64>,
+}
+
+/// What surrounds a node, handed down the walk.
+#[derive(Default, Clone)]
+struct Around {
+    /// The text of the innermost dialog with any, in pieces.
+    dialog: Option<Rc<Vec<String>>>,
+    items: Vec<Rc<Item>>,
+    window: Option<i64>,
+}
+
+/// A list row, table row or grid cell around a control (or the control
+/// itself): what tells a Delete button in one row from the same button in the
+/// row that took its place. Local only, never sent.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub(crate) struct Item {
+    row: bool,
+    id: Option<String>,
+    /// Its name and the texts in it, the first one its own name when it has one.
+    text: Vec<String>,
+}
+
+/// One row of the element table with what the session compares before it
+/// acts on it. Only `el` is ever sent.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Row {
+    pub el: AxElement,
+    pub items: Vec<Rc<Item>>,
+    /// The texts of the dialog it sits in, as in `el.dialog`.
+    pub question: Rc<Vec<String>>,
+    at: usize,
+    end: usize,
+}
+
+impl Row {
+    /// Whether `other` sits inside this row's node.
+    pub fn holds(&self, other: &Row) -> bool {
+        self.at < other.at && other.at < self.end
+    }
+
+    /// Nothing the model or a check before acting would see is different.
+    pub fn unchanged(&self, other: &Row) -> bool {
+        self.el == other.el && self.items == other.items
+    }
+}
+
+/// Nodes read in a row for its text, and the most texts kept of it.
+const ITEM_NODES: usize = 60;
+const ITEM_TEXTS: usize = 12;
+
+/// The texts of a list row or cell, less those of the rows nested in it (a
+/// tree's branches). Nothing of a password field, nor of another process.
+fn item(n: &AxNode, binding: TargetBinding) -> Item {
+    let mut text: Vec<String> = Vec::new();
+    let mut push = |t: Option<&String>| {
+        let t = t.map(|t| t.split_whitespace().collect::<Vec<_>>().join(" "));
+        if let Some(t) = t.filter(|t| !t.is_empty())
+            && text.len() < ITEM_TEXTS
+            && !text.contains(&t)
+        {
+            text.push(t);
+        }
+    };
+    push(n.title.as_ref().or(n.label.as_ref()));
+    let mut stack: Vec<&AxNode> = n.children.iter().rev().collect();
+    for _ in 0..ITEM_NODES {
+        let Some(c) = stack.pop() else { break };
+        if c.secure || c.offscreen || c.owner != Some(binding) || c.role == "row" {
+            continue;
+        }
+        if matches!(c.role.as_str(), "text" | "link" | "cell" | "image") {
+            push(c.title.as_ref().or(c.label.as_ref()));
+        }
+        stack.extend(c.children.iter().rev());
+    }
+    Item {
+        row: n.role == "row",
+        id: n.id.clone().filter(|i| !i.trim().is_empty()),
+        text,
+    }
+}
+
+/// The words of `s` without case, digits or punctuation: what stays when a
+/// count, a clock or an "unsaved" star in it moves on.
+fn words(s: &str) -> String {
+    s.split(|c: char| !c.is_alphabetic())
+        .filter(|w| !w.is_empty())
+        .map(str::to_lowercase)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Whether the row around a control is another one than when the model saw it:
+/// `planned` and `live` are the rows around the same control then and now,
+/// `before` and `now` the whole tables. A row whose own text moved on (a
+/// count, "2 min ago", Unpaid to Paid) is still that row. It is another one
+/// when its id differs, when either text is now or was then on another row
+/// (the list shifted), or when its name differs in more than numbers. A row
+/// that says nothing about itself proves nothing.
+pub(crate) fn other_item(planned: &Row, live: &Row, before: &[Row], now: &[Row]) -> bool {
+    // Cells count only when no row is around the control: a cell's text is
+    // often a value that changes in place.
+    let of = |r: &Row| -> Vec<Rc<Item>> {
+        let rows: Vec<_> = r.items.iter().filter(|i| i.row).cloned().collect();
+        if rows.is_empty() { r.items.clone() } else { rows }
+    };
+    let listed = |table: &[Row], i: &Item| table.iter().any(|r| r.items.iter().any(|o| o.text == i.text));
+    of(planned).iter().zip(of(live).iter()).any(|(p, l)| {
+        if p.id.is_some() && l.id.is_some() && p.id != l.id {
+            return true;
+        }
+        let (Some(was), Some(is)) = (p.text.first(), l.text.first()) else {
+            return false;
+        };
+        p.text != l.text && (listed(now, p) || listed(before, l) || words(was) != words(is))
+    })
+}
+
+/// Time and size words after a number that runs on by itself.
+const RUNNING_UNITS: [&str; 20] = [
+    "sec", "min", "hour", "hr", "seg", "hora", "heur", "sek", "stun", "сек", "мин", "час", "хв", "秒", "分", "초",
+    "kb", "mb", "gb", "%",
+];
+
+/// A dialog's text without the numbers that run on by themselves: a
+/// countdown ("in 30 seconds"), a clock, a percentage. "Report 12" keeps its
+/// number: another number there is another question.
+fn still(piece: &str) -> String {
+    let tokens: Vec<&str> = piece.split_whitespace().collect();
+    let unit = |t: &str| {
+        let t = t
+            .trim_start_matches(|c: char| !c.is_alphabetic() && c != '%')
+            .to_lowercase();
+        RUNNING_UNITS.iter().any(|u| t.starts_with(u))
+            || matches!(t.trim_end_matches(|c: char| !c.is_alphabetic()), "s" | "m" | "h")
+    };
+    let digit = |t: &str| t.contains(|c: char| c.is_ascii_digit());
+    let clock = |t: &str| {
+        let c: Vec<char> = t.chars().collect();
+        c.windows(3)
+            .any(|w| w[0].is_ascii_digit() && w[1] == ':' && w[2].is_ascii_digit())
+    };
+    tokens
+        .iter()
+        .enumerate()
+        .map(|(i, t)| {
+            let next = tokens.get(i + 1).filter(|n| !digit(n));
+            if digit(t) && (clock(t) || unit(t) || next.is_some_and(|n| unit(n))) {
+                t.chars().filter(|c| !c.is_ascii_digit()).collect()
+            } else {
+                t.to_string()
+            }
+        })
+        .collect::<Vec<String>>()
+        .join(" ")
+}
+
+/// Whether a dialog asks something else than when the model read it. Texts
+/// without a letter (a calculator's display) and numbers that run on by
+/// themselves do not count.
+pub(crate) fn other_question(planned: &[String], live: &[String]) -> bool {
+    let of = |q: &[String]| -> Vec<String> {
+        q.iter()
+            .filter(|p| p.contains(char::is_alphabetic))
+            .map(|p| still(p))
+            .collect()
+    };
+    of(planned) != of(live)
+}
+
+/// The focused control, kept with a frame to tell whether keys planned on it
+/// would now land somewhere else. Local only.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Focus {
+    role: String,
+    name: String,
+    rect: [i64; 4],
+}
+
+/// The bound target's focused control: role and name as [`focused_element`]
+/// reports them, and its box.
+pub(crate) fn focus_of(roots: &[AxNode], binding: TargetBinding) -> Option<Focus> {
+    fn rect(n: &AxNode, binding: TargetBinding) -> Option<[i64; 4]> {
+        if n.owner != Some(binding) {
+            return None;
+        }
+        n.children
+            .iter()
+            .find_map(|c| rect(c, binding))
+            .or(n.focused.then_some(n.rect))
+    }
+    let (role, name) = focused_element(roots, binding)?;
+    let rect = roots.iter().find_map(|r| rect(r, binding))?;
+    Some(Focus { role, name, rect })
+}
+
+impl Focus {
+    /// Whether this is another control than `then`. A name may count on or
+    /// lose a star (`words`), and a named control may move. `same_frame`:
+    /// both boxes were read against the same frame.
+    pub fn is_other(&self, then: &Focus, same_frame: bool) -> bool {
+        if self.role != then.role || words(&self.name) != words(&then.name) {
+            return true;
+        }
+        let near = (0..4).all(|i| (self.rect[i] - then.rect[i]).abs() <= 2);
+        same_frame && self.name.trim().is_empty() && !near
+    }
+}
 
 /// The nodes of the bound target that make a row (`listed`: which may),
-/// sorted as the table lists them.
+/// sorted as the table lists them, `MAX_ELEMENTS` at most, and whether there
+/// were more.
 fn rows<'a>(
     roots: &'a [AxNode],
     binding: TargetBinding,
     frame: [u32; 2],
     listed: &dyn Fn(&AxNode) -> bool,
-) -> Found<'a> {
-    let mut found: Found = Vec::new();
-    /// `dialog`: the text of the innermost dialog `n` sits in. A dialog with
-    /// no text keeps the one around it: the field is never dropped.
-    fn walk<'a>(
-        n: &'a AxNode,
+) -> (Vec<Hit<'a>>, bool) {
+    struct Walk<'a, 'b> {
         binding: TargetBinding,
         frame: [u32; 2],
-        listed: &dyn Fn(&AxNode) -> bool,
-        dialog: Option<&str>,
-        out: &mut Found<'a>,
-    ) {
-        if n.owner != Some(binding) {
+        listed: &'b dyn Fn(&AxNode) -> bool,
+        seen: usize,
+        out: Vec<Hit<'a>>,
+    }
+    fn walk<'a>(n: &'a AxNode, around: &Around, w: &mut Walk<'a, '_>) {
+        if n.owner != Some(w.binding) {
             return; // the whole subtree
         }
-        let [x, y, w, h] = n.rect;
-        let (cx, cy) = (x + w / 2, y + h / 2);
-        let inside = w > 0 && h > 0 && cx >= 0 && cy >= 0 && cx < frame[0] as i64 && cy < frame[1] as i64 && listed(n);
+        let at = w.seen;
+        w.seen += 1;
+        let [x, y, width, h] = n.rect;
+        let (cx, cy) = (x + width / 2, y + h / 2);
+        let inside = width > 0
+            && h > 0
+            && cx >= 0
+            && cy >= 0
+            && cx < w.frame[0] as i64
+            && cy < w.frame[1] as i64
+            && (w.listed)(n);
+        let control = if n.enabled { 0 } else { 1 };
+        let hit = |group, around: &Around| Hit {
+            group,
+            on_top: around.dialog.is_some() || n.role == "menuitem",
+            at,
+            end: at + 1,
+            node: n,
+            dialog: around.dialog.clone(),
+            items: around.items.clone(),
+            window: around.window,
+        };
+        let window = n.window.or(around.window);
         if n.secure {
-            if inside && w > 1 && h > 1 {
-                out.push((if n.enabled { 0 } else { 1 }, n, None));
+            if inside && width > 1 && h > 1 {
+                // Role and frame only: no dialog text, nor the row it is in.
+                let on_top = around.dialog.is_some();
+                w.out.push(Hit {
+                    on_top,
+                    ..hit(
+                        control,
+                        &Around {
+                            window,
+                            ..Around::default()
+                        },
+                    )
+                });
             }
             return; // nothing under it
         }
+        let mut around = Around {
+            window,
+            ..around.clone()
+        };
+        if matches!(n.role.as_str(), "row" | "cell") {
+            around.items.push(Rc::new(item(n, w.binding)));
+        }
         let group = if CONTROLS.contains(&n.role.as_str()) {
-            Some(if n.enabled { 0 } else { 1 })
+            Some(control)
         } else if CONTENT.contains(&n.role.as_str()) {
             Some(2)
         } else {
             None
         };
-        if let (Some(g), true) = (group, inside) {
-            out.push((g, n, dialog.map(str::to_string)));
+        let row = match group {
+            Some(g) if inside => {
+                w.out.push(hit(g, &around));
+                Some(w.out.len() - 1)
+            }
+            _ => None,
+        };
+        if n.dialog {
+            // The text of the innermost dialog. One with no text keeps the
+            // dialog around it: the field is never dropped.
+            let own = dialog_pieces(n, w.binding);
+            if !own.is_empty() {
+                around.dialog = Some(Rc::new(own));
+            }
         }
-        let own = n.dialog.then(|| dialog_text(n, binding)).filter(|t| !t.is_empty());
-        let inner = own.as_deref().or(dialog);
         for c in &n.children {
-            walk(c, binding, frame, listed, inner, out);
+            walk(c, &around, w);
+        }
+        if let Some(i) = row {
+            w.out[i].end = w.seen;
         }
     }
+    let mut w = Walk {
+        binding,
+        frame,
+        listed,
+        seen: 0,
+        out: Vec::new(),
+    };
     for r in roots {
-        walk(r, binding, frame, listed, None, &mut found);
+        walk(r, &Around::default(), &mut w);
     }
-    found.sort_by_key(|(g, n, _)| (*g, n.rect[1], n.rect[0]));
-    found
+    let mut found = w.out;
+    // The place in the walk settles ties, so the order never depends on the sort.
+    let key = |h: &Hit| (h.group, h.node.rect[1], h.node.rect[0], h.at);
+    let more = found.len() > MAX_ELEMENTS;
+    if more {
+        // A huge page. What is open on top of it is kept first, and only the
+        // rows that are kept get sorted.
+        found.select_nth_unstable_by_key(MAX_ELEMENTS, |h| {
+            let (group, y, x, at) = key(h);
+            (group, !h.on_top, y, x, at)
+        });
+        found.truncate(MAX_ELEMENTS);
+    }
+    found.sort_unstable_by_key(key);
+    (found, more)
 }
 
-/// The first MAX_ELEMENTS rows, numbered from 1.
-fn number(found: Found) -> Vec<AxElement> {
+/// The rows, numbered from 1.
+fn number(found: Vec<Hit>) -> Vec<Row> {
+    // One string per dialog, however many controls it holds.
+    let mut said: Option<(Rc<Vec<String>>, String)> = None;
+    let nothing = Rc::new(Vec::new());
     found
         .into_iter()
-        .take(MAX_ELEMENTS)
         .enumerate()
-        .map(|(i, (_, n, dialog))| {
-            if n.secure {
+        .map(|(i, hit)| {
+            let n = hit.node;
+            let el = if n.secure {
                 // Role and frame only: no name, value or dialog text.
                 AxElement {
-                    n: Some(i as u32 + 1),
                     role: SECURE_ROLE.to_string(),
-                    x: n.rect[0],
-                    y: n.rect[1],
-                    w: n.rect[2],
-                    h: n.rect[3],
                     ..Default::default()
                 }
             } else {
+                let dialog = hit.dialog.as_ref().map(|d| match &said {
+                    Some((of, text)) if Rc::ptr_eq(of, d) => text.clone(),
+                    _ => {
+                        let text = join_dialog(d);
+                        said = Some((d.clone(), text.clone()));
+                        text
+                    }
+                });
                 AxElement {
-                    n: Some(i as u32 + 1),
                     role: n.role.clone(),
                     title: n.title.clone(),
                     label: n.label.clone(),
@@ -616,11 +953,23 @@ fn number(found: Found) -> Vec<AxElement> {
                     value: n.value.clone(),
                     enabled: (!n.enabled).then_some(false),
                     dialog,
+                    ..Default::default()
+                }
+            };
+            Row {
+                el: AxElement {
+                    n: Some(i as u32 + 1),
+                    window: hit.window,
                     x: n.rect[0],
                     y: n.rect[1],
                     w: n.rect[2],
                     h: n.rect[3],
-                }
+                    ..el
+                },
+                items: hit.items,
+                question: hit.dialog.unwrap_or_else(|| nothing.clone()),
+                at: hit.at,
+                end: hit.end,
             }
         })
         .collect()

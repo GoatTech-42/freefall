@@ -16,7 +16,7 @@ use crate::lines::{self, Line};
 use crate::media::{self, MediaKind};
 use crate::owner;
 use crate::plan::{self, Mapping};
-use crate::privacy::{self, AxNode, CaptureScope, FrameGuard, TargetBinding};
+use crate::privacy::{self, AxNode, CaptureScope, Focus, FrameGuard, Row, TargetBinding};
 use crate::protocol::brain::AxFocus;
 use crate::protocol::*;
 use crate::safety::{self, ConfirmPolicy, Decision, InputArbiter, UserEvent, UserEventKind};
@@ -186,8 +186,19 @@ fn leaves_field_then_types(line: &Line) -> bool {
     }
 }
 
-const KEEP_FRAMES: usize = 16;
-const KEEP_TABLES: usize = 8;
+/// Frames go out up to 4 times a second and a model can think for a minute:
+/// a click planned on any of these still maps. Whether it is still right is
+/// checked on its own (`Client::in_place`), so keeping more is safe.
+const KEEP_FRAMES: usize = 256;
+/// Tables, kept as long: one goes out only when it changed.
+const KEEP_TABLES: usize = 128;
+/// The frame or table a line was planned on no longer matches the screen. The
+/// brain waits for a new frame and plans again, in every mode; exactly this
+/// text, so nothing is ever added to it.
+const STALE: &str = "stale_target";
+/// More than one control matches a numbered line. The brain has the model
+/// click by position instead.
+const AMBIGUOUS: &str = "ambiguous_element: more than one control here has this role, name and place";
 /// How long after a command a focus read is sent again: the brain counts a
 /// `client.state` focus only once it arrives 1.2 s after a line that may
 /// have moved focus (`FOCUS_REPORT_LAG_S` in server/dispatch.py), plus room
@@ -220,7 +231,7 @@ fn typed_observed(mut observed: Value, check: Option<TypedCheck>) -> Value {
 }
 
 /// The last note of a task a person can read: not the record of an instant
-/// step, no typed text, and never one long enough to be a page.
+/// step nor the bare word the brain notes for an empty answer, no typed text, and never one long enough to be a page.
 fn last_note(notes: &Value) -> Option<String> {
     const LONGEST: usize = 64 * 1024;
     let last = match notes {
@@ -232,8 +243,18 @@ fn last_note(notes: &Value) -> Option<String> {
         _ => return None,
     };
     let last = last.trim();
-    let readable = !last.is_empty() && !last.starts_with("instant:") && last.len() <= LONGEST;
+    let readable =
+        !last.is_empty() && !last.starts_with("instant:") && last != "done" && last != "asked" && last.len() <= LONGEST;
     readable.then(|| without_typed_text(last))
+}
+
+/// Where the keys of a line would land (`Client::keys_land`).
+#[derive(Default)]
+struct KeysLand {
+    /// In a password field, or that could not be ruled out.
+    in_secret: bool,
+    /// In another control than the one that had focus in the line's frame.
+    elsewhere: bool,
 }
 
 /// When a frame's pixels were last on screen, on the session clock: `age`
@@ -241,6 +262,50 @@ fn last_note(notes: &Value) -> Option<String> {
 /// over now. It may be from before an input that was already acknowledged.
 fn captured_at(grabbed: f64, age: Option<Duration>) -> f64 {
     age.map_or(grabbed, |a| (grabbed - a.as_secs_f64()).max(0.0))
+}
+
+/// Same role, names and place, within a pixel; and the same window when both
+/// are known.
+fn same_control(a: &AxElement, b: &AxElement) -> bool {
+    let near = |a: i64, b: i64| (a - b).abs() <= 1;
+    (&a.role, &a.title, &a.label, &a.placeholder, &a.id) == (&b.role, &b.title, &b.label, &b.placeholder, &b.id)
+        && near(a.x, b.x)
+        && near(a.y, b.y)
+        && near(a.w, b.w)
+        && near(a.h, b.h)
+        && (a.window.is_none() || b.window.is_none() || a.window == b.window)
+}
+
+/// The live row a numbered line means. More than one match, now or in the
+/// table it was planned on, is refused: nothing tells which was meant. A
+/// control drawn as one inside the other counts once.
+fn pick<'a>(planned: &Row, table: &[Row], now: &'a [Row]) -> Result<&'a Row, String> {
+    fn matches<'a>(rows: &'a [Row], el: &AxElement) -> Vec<&'a Row> {
+        let all: Vec<&Row> = rows.iter().filter(|r| same_control(&r.el, el)).collect();
+        let inner = |r: &Row| all.iter().any(|o| o.holds(r));
+        all.iter().copied().filter(|r| !inner(r)).collect()
+    }
+    match matches(now, &planned.el)[..] {
+        [] => Err(STALE.into()),
+        [row] if matches(table, &planned.el).len() <= 1 => Ok(row),
+        _ => Err(AMBIGUOUS.into()),
+    }
+}
+
+/// Whether a text field still holds what the table said. Line ends are
+/// written in more than one way; a field that no longer says what it holds
+/// proves nothing.
+fn same_text(planned: &AxElement, live: &AxElement) -> bool {
+    let text = |e: &AxElement| {
+        let v = e
+            .value
+            .as_deref()
+            .unwrap_or_default()
+            .replace("\r\n", "\n")
+            .replace('\r', "\n");
+        v.trim_end_matches('\n').to_string()
+    };
+    live.value.is_none() || text(planned) == text(live)
 }
 
 /// Only attribute refusals when the plan identifies exactly one input family.
@@ -265,6 +330,30 @@ fn refusal_hint(events: &[plan::PlannedEvent]) -> Option<&'static str> {
     }
 }
 
+/// What is kept of a frame that was sent.
+struct Sent {
+    seq: u32,
+    map: Mapping,
+    /// Where its display was, and the target's windows in it (Private mode),
+    /// both in global points.
+    bounds: [f64; 4],
+    keep: Vec<[f64; 4]>,
+    /// What had keyboard focus in it, once that had settled. None: unknown.
+    focus: Option<Focus>,
+}
+
+/// What is kept of an element table that was sent.
+struct Table {
+    id: String,
+    /// The last frame it was right for.
+    seq: u32,
+    rows: Vec<Row>,
+    /// Rows this client typed into since, and whether other input of its own
+    /// went out: a field that changed then was not changed by the user.
+    typed: Vec<u32>,
+    acted: bool,
+}
+
 pub struct Client<T: Transport> {
     pub cfg: ClientConfig,
     t: T,
@@ -273,17 +362,23 @@ pub struct Client<T: Transport> {
     ids: u64,
     pub session: Option<String>,
     seq: u32,
-    frames: VecDeque<(u32, Mapping)>,
+    frames: VecDeque<Sent>,
     /// Only ax.query needs the mask, and it always uses the newest frame.
     last_keep: Option<Vec<[f64; 4]>>,
     guard: FrameGuard,
-    tables: VecDeque<(String, Vec<AxElement>)>,
-    /// The last table sent, its gate-only rows (`privacy::gate_table`), and
-    /// the frame size and `truncated`: the same again goes out as `unchanged`.
-    last_table: Option<(Vec<AxElement>, Vec<AxElement>, [u32; 2], bool)>,
+    tables: VecDeque<Table>,
+    /// The gate-only rows (`privacy::gate_table`), the frame size and
+    /// `truncated` of the last table sent: the same again, with the same
+    /// rows, goes out as `unchanged`.
+    last_table: Option<(Vec<AxElement>, [u32; 2], bool)>,
+    /// Frames up to this one are from before the target's window went away:
+    /// nothing planned on them runs any more.
+    stale_through: u32,
     /// The task running now, and whether anything was said since it started.
     active_task: Option<Value>,
     answered: bool,
+    /// The newest frame when this client last posted input or acted.
+    acted_seq: u32,
     table_serial: u32,
     arbiter: InputArbiter,
     /// Successful Background actions not yet answered with a fresh frame (public #549).
@@ -375,8 +470,10 @@ impl<T: Transport> Client<T> {
             guard,
             tables: VecDeque::new(),
             last_table: None,
+            stale_through: 0,
             active_task: None,
             answered: false,
+            acted_seq: 0,
             table_serial: 0,
             arbiter: InputArbiter::new(),
             background_actions: 0,
@@ -668,6 +765,8 @@ impl<T: Transport> Client<T> {
         if !self.guard.allow(frame.owner, self.b.probe.as_ref()) {
             self.log
                 .push(format!("capture stopped: {}", self.guard.tripped().unwrap_or("guard")));
+            self.stale_through = self.seq;
+            self.release_input();
             return Ok(false);
         }
         if self.frames_held.take().is_some() {
@@ -694,13 +793,16 @@ impl<T: Transport> Client<T> {
             captured: Some(captured),
         };
         self.send(ev::FRAME_META, &meta)?;
-        self.frames.push_back((
+        self.frames.push_back(Sent {
             seq,
-            Mapping {
+            map: Mapping {
                 region: plan.region,
                 frame: size,
             },
-        ));
+            bounds,
+            keep: plan.keep.clone().unwrap_or_default(),
+            focus: None,
+        });
         self.last_keep = plan.keep;
         while self.frames.len() > KEEP_FRAMES {
             self.frames.pop_front();
@@ -711,12 +813,14 @@ impl<T: Transport> Client<T> {
         Ok(true)
     }
 
-    /// No frame can be sent for now. The brain hears it once, and nothing stays
-    /// held down with no picture to watch it on.
+    /// No frame can be sent for now. The brain hears it once; what it planned
+    /// so far was for a screen that is gone, and nothing stays held down with
+    /// no picture to watch it on.
     fn hold_frames(&mut self, why: &str) -> Result<(), String> {
         if self.frames_held.as_ref().is_some_and(|(w, _)| w == why) {
             return Ok(());
         }
+        self.stale_through = self.seq;
         self.release_input();
         self.frames_held = Some((why.into(), self.now()));
         let held = self.b.input.held();
@@ -739,14 +843,27 @@ impl<T: Transport> Client<T> {
         let tree = self.b.ax.tree(target, region, size)?;
         self.secure = privacy::secure_rects(&tree, target);
         self.report_focus(&tree, target)?;
-        let (elements, more) = privacy::element_table(&tree, target, size);
+        // Focus can still be on its way after a line of this client: only a
+        // settled one is worth comparing with later.
+        if self.last_ran_at.is_none_or(|t| t.elapsed() >= FOCUS_SETTLE)
+            && let Some(sent) = self.frames.back_mut()
+        {
+            sent.focus = privacy::focus_of(&tree, target);
+        }
+        let (rows, more) = privacy::table_rows(&tree, target, size);
         // Cut short either way: by the table's limit or by the read's own.
         let truncated = more || self.b.ax.cut_short();
+        let elements: Vec<AxElement> = rows.iter().map(|r| r.el.clone()).collect();
         let offscreen = privacy::gate_table(&tree, target, size, &elements);
-        if self.last_table.as_ref() == Some(&(elements.clone(), offscreen.clone(), size, truncated))
-            && let Some((table, _)) = self.tables.back()
+        let gate = (offscreen.clone(), size, truncated);
+        if self.last_table.as_ref() == Some(&gate)
+            && let Some(last) = self.tables.back_mut()
+            && last.rows.len() == rows.len()
+            && last.rows.iter().zip(&rows).all(|(a, b)| a.unchanged(b))
         {
-            let table = table.clone();
+            (last.seq, last.rows, last.acted) = (seq, rows, false);
+            last.typed.clear();
+            let table = last.id.clone();
             return self.send(
                 ev::AX_ELEMENTS,
                 &AxElements {
@@ -765,11 +882,17 @@ impl<T: Transport> Client<T> {
         }
         self.table_serial += 1;
         let table = format!("t{}", self.table_serial);
-        self.tables.push_back((table.clone(), elements.clone()));
+        self.tables.push_back(Table {
+            id: table.clone(),
+            seq,
+            rows,
+            typed: Vec::new(),
+            acted: false,
+        });
         while self.tables.len() > KEEP_TABLES {
             self.tables.pop_front();
         }
-        self.last_table = Some((elements.clone(), offscreen.clone(), size, truncated));
+        self.last_table = Some(gate);
         self.send(
             ev::AX_ELEMENTS,
             &AxElements {
@@ -889,7 +1012,7 @@ impl<T: Transport> Client<T> {
             BrainEvent::AxQuery(q) => {
                 // Only the bound target's elements; without one, nothing (no other app is read).
                 let (elements, frame, windows) = match (self.binding(), self.frames.back()) {
-                    (Some(target), Some((_, m))) => {
+                    (Some(target), Some(Sent { map: m, .. })) => {
                         let tree = self.b.ax.tree(target, m.region, m.frame)?;
                         let windows = self
                             .last_keep
@@ -1047,12 +1170,7 @@ impl<T: Transport> Client<T> {
             return Ok(DrawOp::Clear);
         }
         let seq = c.frame_seq.or(c.seq).ok_or("no_frame_mapping")?;
-        let m = self
-            .frames
-            .iter()
-            .find(|(s, _)| *s == seq)
-            .map(|(_, m)| *m)
-            .ok_or("no_frame_mapping")?;
+        let m = self.sent(seq).ok_or("no_frame_mapping")?.map;
         // Never draw over a password field (the model must not mark it, and a
         // mark must not cover what the user types there).
         let [bx, by, bw, bh] = draw_bounds(d);
@@ -1204,6 +1322,18 @@ impl<T: Transport> Client<T> {
         }
         let target = self.binding();
         safety::check_mode(self.cfg.mode, c.mode, self.cfg.drive_consent, target.is_some())?;
+        let named = c.frame_seq.or(c.seq);
+        let lets_go = matches!(&line, Line::Release { .. });
+        if self.cfg.mode != Mode::DryRun
+            && !lets_go
+            && !line.is_element()
+            && !matches!(line, Line::Open { .. })
+            && named.is_some_and(|seq| seq <= self.stale_through)
+        {
+            // Planned before the window (or the display) went away. It may be
+            // back in the same place with something else in it.
+            return Err(STALE.into());
+        }
         if line.is_element() {
             return self.run_element(c, &line);
         }
@@ -1219,14 +1349,8 @@ impl<T: Transport> Client<T> {
             return self.open(target);
         }
         let mapping = if plan::needs_mapping(&line) {
-            let seq = c.frame_seq.or(c.seq).ok_or("no_frame_mapping")?;
-            let mapping = self
-                .frames
-                .iter()
-                .find(|(s, _)| *s == seq)
-                .map(|(_, m)| *m)
-                .ok_or("no_frame_mapping")?;
-            Some(mapping)
+            let seq = named.ok_or("no_frame_mapping")?;
+            Some(self.sent(seq).ok_or("no_frame_mapping")?.map)
         } else {
             None
         };
@@ -1237,6 +1361,12 @@ impl<T: Transport> Client<T> {
         if self.cfg.mode == Mode::DryRun {
             let planned: Vec<String> = events.iter().map(ToString::to_string).collect();
             return Ok(json!({ "via": "dry-run", "planned": planned }));
+        }
+        if mapping.is_some()
+            && let Some(seq) = named
+            && !self.in_place(seq, &events)
+        {
+            return Err(STALE.into());
         }
         // Fail closed: typing into a password field needs the user's yes on
         // this very line, whatever the brain could name. Nothing is typed;
@@ -1249,19 +1379,28 @@ impl<T: Transport> Client<T> {
         // lines stay refused even with the yes, as before keys and text ran
         // without their frame: credentials are only typed against the frame
         // the user saw. Keys and text into any other field still run.
-        let frame_retained = c
-            .frame_seq
-            .or(c.seq)
-            .is_some_and(|seq| self.frames.iter().any(|(s, _)| *s == seq));
-        if mapping.is_none()
-            && !frame_retained
-            && (leaves_field_then_types(&line) || (into_focused_field(&line) && self.types_into_secure()))
-        {
+        let retained = named.and_then(|seq| self.sent(seq));
+        let frame_retained = retained.is_some();
+        // What had focus when the line was planned, unless this client did
+        // something since: then focus is expected to have moved.
+        let planned = retained
+            .filter(|s| s.seq > self.acted_seq)
+            .and_then(|s| Some((s.focus.clone()?, s.map)));
+        let ask = c.confirmed != Some(true);
+        let lands = if into_focused_field(&line) && (ask || !frame_retained || planned.is_some()) {
+            self.keys_land(planned)
+        } else {
+            KeysLand::default()
+        };
+        if lands.elsewhere {
+            // The user (or the app) moved focus since: another field.
+            return Err(STALE.into());
+        }
+        let secret = leaves_field_then_types(&line) || lands.in_secret;
+        if mapping.is_none() && !frame_retained && secret {
             return Err("no_frame_mapping".into());
         }
-        if c.confirmed != Some(true)
-            && (leaves_field_then_types(&line) || (into_focused_field(&line) && self.types_into_secure()))
-        {
+        if ask && secret {
             return Err(privacy::SECURE_FIELD.into());
         }
         let via = self.post(&c.cmd_id, &events, target)?;
@@ -1287,6 +1426,7 @@ impl<T: Transport> Client<T> {
         events: &[plan::PlannedEvent],
         target: Option<TargetBinding>,
     ) -> Result<&'static str, String> {
+        self.note_own_input(None);
         self.b.input.post(events, self.cfg.mode, target).inspect_err(|e| {
             // Part of the events may have gone out: let go of anything
             // the agent still holds before reporting the failure.
@@ -1307,6 +1447,52 @@ impl<T: Transport> Client<T> {
         })
     }
 
+    fn sent(&self, seq: u32) -> Option<&Sent> {
+        self.frames.iter().find(|s| s.seq == seq)
+    }
+
+    /// Input of this client goes out now: into `field`, or anywhere. What
+    /// changes after it is not taken for the user's doing.
+    fn note_own_input(&mut self, field: Option<&AxElement>) {
+        self.acted_seq = self.seq;
+        for t in &mut self.tables {
+            match field {
+                None => t.acted = true,
+                Some(el) => t
+                    .typed
+                    .extend(t.rows.iter().filter(|r| same_control(&r.el, el)).filter_map(|r| r.el.n)),
+            }
+        }
+    }
+
+    /// Whether the screen under a pointer line is still laid out as in frame
+    /// `seq`: the display where it was, and in Private mode the same windows
+    /// of the target under each point it goes to. Otherwise the click would
+    /// land on whatever is there now. While the agent holds a button the
+    /// windows may move: it is dragging one.
+    fn in_place(&mut self, seq: u32, events: &[plan::PlannedEvent]) -> bool {
+        self.b.capture.refresh();
+        let Some(bounds) = self.b.capture.display_bounds(self.cfg.scope.display()) else {
+            return false;
+        };
+        let Some(sent) = self.sent(seq) else { return false };
+        if bounds != sent.bounds {
+            return false;
+        }
+        let dragging = self.b.input.held().iter().any(|h| h.starts_with("mouse_"));
+        if dragging || !matches!(self.cfg.scope, CaptureScope::Private { .. }) {
+            return true;
+        }
+        let Ok(now) = privacy::plan_capture(&self.cfg.scope, bounds, &self.b.capture.windows()) else {
+            return false;
+        };
+        let now = now.keep.unwrap_or_default();
+        events.iter().all(|e| match e {
+            plan::PlannedEvent::MouseMove { x, y } => privacy::same_windows_at(&sent.keep, &now, (*x, *y)),
+            _ => true,
+        })
+    }
+
     /// Whether keys would land in a password field of the bound target: the
     /// last element line focused one, it has keyboard focus, or the last
     /// click landed in one. Reads roles, frames and focus only (no value).
@@ -1314,26 +1500,40 @@ impl<T: Transport> Client<T> {
     /// to read it for counts as a password field. Without a target nothing
     /// is read (no other app's tree): Background needs a target, and this
     /// client refuses Drive, so it counts as one too.
-    fn types_into_secure(&mut self) -> bool {
+    ///
+    /// The same read tells whether focus is on another control than `planned`,
+    /// what had it in the frame the line was planned on (with that frame's
+    /// mapping). A read that shows no focus proves nothing: not every app
+    /// says what has it, and none does while it is behind another.
+    fn keys_land(&mut self, planned: Option<(Focus, Mapping)>) -> KeysLand {
+        let secret = KeysLand {
+            in_secret: true,
+            elsewhere: false,
+        };
         if self.secure_focus {
-            return true;
+            return secret;
         }
         let Some(target) = self.binding() else {
-            return true;
+            return secret;
         };
         let (clicked, m) = match self.clicked {
             Some((p, m)) => (Some(p), m),
             None => match self.frames.back() {
-                Some((_, m)) => (None, *m),
-                None => return true,
+                Some(s) => (None, s.map),
+                None => return secret,
             },
         };
         match self.b.ax.tree(target, m.region, m.frame) {
-            Ok(tree) => privacy::types_into_secure(&tree, target, clicked),
+            Ok(tree) => KeysLand {
+                in_secret: privacy::types_into_secure(&tree, target, clicked),
+                elsewhere: planned.is_some_and(|(then, map)| {
+                    privacy::focus_of(&tree, target).is_some_and(|now| now.is_other(&then, map == m))
+                }),
+            },
             Err(e) => {
                 self.log
                     .push(format!("focus read failed, counted as a password field: {e}"));
-                true
+                secret
             }
         }
     }
@@ -1447,31 +1647,31 @@ impl<T: Transport> Client<T> {
         if n != r.n {
             return Err("bad_command: element id differs from the table reference".into());
         }
-        let (_, table) = self.tables.iter().find(|(t, _)| *t == r.table).ok_or("stale_target")?;
-        let el = table.iter().find(|e| e.n == Some(n)).cloned().ok_or("stale_target")?;
-        // Re-read: the element must still be there with the same role, name and frame.
-        let m = self.frames.back().map(|(_, m)| *m).ok_or("no_frame_mapping")?;
+        // Re-read: the element must still be there with the same role, name
+        // and frame, in the same window, list row and dialog, and only once.
+        let m = self.frames.back().map(|s| s.map).ok_or("no_frame_mapping")?;
         let tree = self.b.ax.tree(target, m.region, m.frame)?;
-        let (now, _) = privacy::element_table(&tree, target, m.frame);
-        let same = |e: &AxElement| {
-            e.role == el.role
-                && (
-                    e.title.as_ref(),
-                    e.label.as_ref(),
-                    e.placeholder.as_ref(),
-                    e.id.as_ref(),
-                ) == (
-                    el.title.as_ref(),
-                    el.label.as_ref(),
-                    el.placeholder.as_ref(),
-                    el.id.as_ref(),
-                )
-                && (e.x - el.x).abs() <= 1
-                && (e.y - el.y).abs() <= 1
-                && (e.w - el.w).abs() <= 1
-                && (e.h - el.h).abs() <= 1
-        };
-        let current = now.into_iter().find(same).ok_or("stale_target")?;
+        let (now, _) = privacy::table_rows(&tree, target, m.frame);
+        let table = self.tables.iter().find(|t| t.id == r.table).ok_or(STALE)?;
+        if table.seq <= self.stale_through {
+            return Err(STALE.into()); // read before the window went away
+        }
+        let planned = table.rows.iter().find(|r| r.el.n == Some(n)).ok_or(STALE)?;
+        let current = pick(planned, &table.rows, &now)?;
+        if privacy::other_item(planned, current, &table.rows, &now) {
+            return Err(STALE.into()); // the list moved: another row is there now
+        }
+        if matches!(line, Line::PressElement { .. }) && privacy::other_question(&planned.question, &current.question) {
+            return Err(STALE.into()); // the same OK under another question
+        }
+        if matches!(line, Line::TypeElement { .. })
+            && !table.acted
+            && !table.typed.contains(&n)
+            && !same_text(&planned.el, &current.el)
+        {
+            return Err(STALE.into()); // the user is typing in it
+        }
+        let current = current.el.clone();
         let action = match line {
             Line::PressElement { .. } => AxAction::Press,
             Line::FocusElement { .. } => AxAction::Focus,
@@ -1523,11 +1723,14 @@ impl<T: Transport> Client<T> {
             self.b.ax.act(target, &current, &AxAction::Focus)?;
             self.clicked = None;
             self.secure_focus = true;
+            self.note_own_input(Some(&current));
             let events = plan::plan(&Line::Type { text: text.clone() }, &m)?;
             let via = self.post(&c.cmd_id, &events, Some(target))?;
             self.record_action();
             return Ok(json!({ "via": via, "element": read_back }));
         }
+        // Typing changes that field; a press can change any of them.
+        self.note_own_input(matches!(action, AxAction::Insert(_)).then_some(&current));
         let via = self.b.ax.act(target, &current, &action)?;
         // Only an action that actually focuses an element moves keyboard focus.
         // ValuePattern.SetValue (`ax-value`), AT-SPI EditableText (`ax-insert`)

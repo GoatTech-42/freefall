@@ -1584,12 +1584,17 @@ fn dry_run_types_nothing_so_it_is_never_refused() {
     assert!(h.posted.borrow().is_empty());
 }
 
+/// How many frames the client can still map (public PRs 935, 1979 and 2944);
+/// after this many more, the newest is one past it.
+const FRAMES_KEPT: u32 = 256;
+const NEWEST: u32 = FRAMES_KEPT + 1;
+
 /// Capture until frame 1 has left the client's frame history, draining what
 /// each capture sends, so a line that names frame 1 names an expired frame.
 fn expire_frame_one(c: &mut Client<MemTransport>, brain: &mut Brain) {
-    for _ in 0..16 {
+    for _ in 0..FRAMES_KEPT {
         assert!(c.capture_once().unwrap());
-        while !brain.idle() {}
+        while brain.0.recv(Duration::ZERO).unwrap().is_some() {}
     }
     let r = command(brain, c, json!([bg("probe", "move 1 1")]));
     assert_eq!(r[0]["error"], json!("no_frame_mapping"), "frame 1 expired: {r:?}");
@@ -1652,7 +1657,7 @@ fn keys_on_an_expired_frame_never_reach_a_password_field_even_with_a_yes() {
     assert_eq!(h.posted.borrow().len(), before, "nothing posted, not even with the yes");
 
     // On the live frame the yes still types.
-    let live = |id: &str, line: &str| json!({"cmd_id": id, "line": line, "frame_seq": 17, "mode": "background", "confirmed": true});
+    let live = |id: &str, line: &str| json!({"cmd_id": id, "line": line, "frame_seq": NEWEST, "mode": "background", "confirmed": true});
     let r = command(&mut brain, &mut c, json!([live("l1", "press return")]));
     assert_eq!(r[0]["ok"], json!(true), "{r:?}");
     let after_return = h.posted.borrow().len();
@@ -1699,7 +1704,7 @@ fn keys_on_an_expired_frame_never_reach_a_password_field_even_with_a_yes() {
     let r = command(
         &mut brain,
         &mut c,
-        json!([{"cmd_id": "t3", "line": "type \"ada\\thunter2\"", "frame_seq": 17, "mode": "background"}]),
+        json!([{"cmd_id": "t3", "line": "type \"ada\\thunter2\"", "frame_seq": NEWEST, "mode": "background"}]),
     );
     assert_eq!(r[0]["error"], json!("secure_field"), "{r:?}");
     let r = command(&mut brain, &mut c, json!([live("t4", "type \"ada\\thunter2\"")]));
@@ -1764,7 +1769,7 @@ fn pointer_lines_on_an_expired_frame_fail_closed() {
     let r = command(
         &mut brain,
         &mut c,
-        json!([{"cmd_id": "ok", "line": "move 10 20", "frame_seq": 17, "mode": "background"}]),
+        json!([{"cmd_id": "ok", "line": "move 10 20", "frame_seq": NEWEST, "mode": "background"}]),
     );
     assert_eq!(r[0]["ok"], json!(true), "{r:?}");
 }

@@ -91,15 +91,18 @@ h2 { font-size: 14px; line-height: 20px; font-weight: 600; }
 .either > * { grid-area: 1 / 1; }
 .either > .off { visibility: hidden; }
 .more { margin-top: 18px; }
-.more > button { display: flex; align-items: center; gap: 6px; width: 100%; min-height: 32px; padding: 0 8px; border-radius: 6px; font-weight: 500; text-align: left; }
+.more > button { display: flex; align-items: center; gap: 6px; width: calc(100% + 8px); margin-left: -8px; min-height: 32px; padding: 0 8px; border-radius: 6px; font-weight: 500; text-align: left; }
 .more > button:hover { background: var(--hover); }
 .more > button[aria-expanded="true"] svg { transform: rotate(90deg); }
 .more > div { margin-top: 8px; }
-.short { flex-wrap: wrap; }
+.more .grph:first-child { margin-top: 0; }
+.short { flex-wrap: wrap; row-gap: 4px; }
 .short > .grow { flex: 1 1 180px; }
+.short .acts { display: flex; align-items: center; gap: 8px; margin-left: auto; }
+.short .acts.on { flex: 1 0 100%; }
 .short > .err { flex: 1 0 100%; margin-top: 0; }
 .lvl { display: grid; gap: 4px; flex: 1; min-width: 80px; }
-.lvl .bar { height: 6px; border-radius: 3px; overflow: hidden; background: var(--hover); border: 1px solid var(--line2); }
+.lvl .gauge { height: 6px; border-radius: 3px; overflow: hidden; background: var(--hover); border: 1px solid var(--line2); }
 .lvl i { display: block; height: 100%; background: var(--ok); transform-origin: left; }
 .lvl small { font-size: 12.5px; line-height: 17px; color: var(--mute); }
 .menu .lvl { padding: 9px 10px 7px; margin-top: 4px; border-top: 1px solid var(--line); }
@@ -277,6 +280,7 @@ button.opt:hover, label.opt:hover { background: var(--hover); }
 .saved:has([data-act="yes"]) > .sure { flex: 1; }
 .sure:has([data-act="yes"]) { flex-wrap: nowrap; }
 .sure > .sm { margin-right: auto; }
+.hd .sure:has([data-act="yes"]) { display: flex; flex-wrap: wrap; }
 /* In a list the question goes under the name of what it is about. */
 .opt:has([data-act="yes"]) { flex-wrap: wrap; gap: 8px; }
 .opt:has([data-act="yes"]) > .grow { flex: 1 0 100%; }
@@ -335,6 +339,8 @@ button.opt:hover, label.opt:hover { background: var(--hover); }
   .sw::after { forced-color-adjust: none; background: ButtonText; }
   [aria-checked="true"] > .sw, .lvl i, .pulse { forced-color-adjust: none; background: Highlight; border-color: Highlight; }
   [aria-checked="true"] > .sw::after { background: HighlightText; }
+  .bigmic { border: 2px solid ButtonText; }
+  :is(.bigmic, .ib.mic).live { forced-color-adjust: none; background: Highlight; color: HighlightText; }
   .opt input:checked ~ .rd { forced-color-adjust: none; border-color: Highlight; }
   .tabs [aria-selected="true"], .mi:not(:disabled):is(:hover, :focus-visible), .btn.pri:not(:disabled) { forced-color-adjust: none; background: Highlight; color: HighlightText; }
   .mi:not(:disabled):is(:hover, :focus-visible) :is(small, .mnote, .tick) { color: inherit; }

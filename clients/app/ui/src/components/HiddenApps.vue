@@ -24,7 +24,7 @@ function remove(name: string) {
 
 <template>
   <div ref="box">
-    <h2>{{ t('privacy.hidden') }}</h2>
+    <h2 class="grph">{{ t('privacy.hidden') }}</h2>
     <p class="mute sm">{{ t('privacy.hidden.hint') }}</p>
     <ul v-if="apps.length" class="grp panel gap-tm" data-testid="hidden-apps">
       <li v-for="a in apps" :key="a" class="opt" :data-hidden="a">

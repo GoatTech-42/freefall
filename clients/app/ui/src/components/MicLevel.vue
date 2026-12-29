@@ -33,7 +33,7 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="lvl">
-    <span class="bar" role="meter" :aria-label="t('mic.level')" aria-valuemin="0" aria-valuemax="100" :aria-valuenow="Math.round(level * 100)"><i :style="{ transform: `scaleX(${level})` }"></i></span>
+    <span class="gauge" role="meter" :aria-label="t('mic.level')" aria-valuemin="0" aria-valuemax="100" :aria-valuenow="Math.round(level * 100)"><i :style="{ transform: `scaleX(${level})` }"></i></span>
     <small v-if="problem">{{ t('error.mic') }}</small>
   </div>
 </template>

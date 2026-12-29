@@ -21,9 +21,11 @@ async function off() {
 <template>
   <div class="opt short" role="group" :aria-label="label">
     <span class="grow">{{ label }}<small>{{ hint }}</small></span>
-    <Kbd v-if="combo && !recording" :keys="displayCombo(combo)" />
-    <button ref="button" type="button" class="btn" data-act="record" :aria-pressed="recording" @click="recording = !recording" @blur="recording = false">{{ t(recording ? 'voice.recording' : combo ? 'shortcut.change' : 'shortcut.set') }}</button>
-    <button v-if="combo && !recording" type="button" class="btn quiet" data-act="off" @click="off">{{ t('shortcut.off') }}</button>
+    <span class="acts" :class="{ on: combo }">
+      <Kbd v-if="combo" :keys="displayCombo(combo)" />
+      <button ref="button" type="button" class="btn" data-act="record" :aria-pressed="recording" @click="recording = !recording" @blur="recording = false">{{ t(recording ? 'voice.recording' : combo ? 'shortcut.change' : 'shortcut.set') }}</button>
+      <button v-if="combo" type="button" class="btn quiet" data-act="off" @click="off">{{ t('shortcut.off') }}</button>
+    </span>
     <p v-if="combo && failed" class="err" role="alert">{{ format('shortcut.failed', { detail: failed }) }}</p>
   </div>
 </template>

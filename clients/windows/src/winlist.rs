@@ -567,6 +567,9 @@ pub fn find_target_in(
         .cloned()
         .collect();
     find_target(&window_infos(&may_bind, start_time), name, image).map_err(|missing| {
+        if missing.starts_with("Private mode cannot share") {
+            return missing; // refused, not missed: nothing to look for in a list
+        }
         // An app inside Windows Terminal has no window here to restore or name.
         let hint = missing.ends_with("start it first");
         let missing = if exe_matches(name, EXPLORER) || names::is_called(EXPLORER, name) {
@@ -1230,9 +1233,10 @@ mod tests {
         assert!(find("pid:99").unwrap_err().contains("choose the app again"));
         // The refusals hold for a process number too.
         for name in ["pid:7", r#""WindowsTerminal""#] {
+            let e = find(name).unwrap_err();
             assert!(
-                find(name).unwrap_err().contains("cannot share Windows Terminal"),
-                "{name}"
+                e.contains("cannot share Windows Terminal") && !e.contains("considered"),
+                "{name}: {e}"
             );
         }
         for name in ["Word", "Microsoft Word", " word ", "winword"] {

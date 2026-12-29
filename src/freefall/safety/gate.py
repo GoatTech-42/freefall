@@ -103,9 +103,12 @@ from ..decide.local import (
     LocalDecider,
     empties_bin,
     empty_label,
+    ends_task,
+    loses_work,
     names_bin,
     normalize,
     readings,
+    replaces_file,
     risky,
     strip_marks,
     unread_words,
@@ -3570,6 +3573,19 @@ def always_ask_target(el: object, screen: Sequence[dict] = (), context: str = ""
     return ""
 
 
+def _loses_open_work(el: dict, dialog: str) -> str:
+    """What pressing `el` does to work that is open, or "": only a button,
+    link or menu item, never a cell, a label or a field with such a name."""
+    if _kind(el) in ("field", "cell", "text"):
+        return ""
+    name = element_name(el)
+    if loses_work(name, dialog):
+        return "loses unsaved work"
+    if replaces_file(name, dialog):
+        return "replaces an existing file"
+    return "closes an app without saving" if ends_task(name) else ""
+
+
 def _described(under: str) -> dict | None:
     """`button "Pay now"` (element_describe) as an element: role and title."""
     m = re.fullmatch(r'(\S+) "(.*)"', under.strip())
@@ -4886,16 +4902,25 @@ class SafetyGate:
         names are a risky word (button "Delete selected", an icon button with
         help "Move to Trash", a Submit button); or a button in a dialog whose
         title or text is risky (OK under "Delete Report 12?"), unless the
-        button backs out (Cancel, No)."""
+        button backs out (Cancel, No); or a button that throws unsaved work
+        away (Don't Save, or No under "Save changes to Report 12?"), writes
+        over a file (Yes under "Report 12 already exists. Replace it?") or
+        ends an app (Task Manager's End task)."""
         if under and risky(under):
             return f"target is {under}"
-        for el in SafetyGate._elements(cmd, targets):
+        els = SafetyGate._elements(cmd, targets)
+        if not els and under and (d := _described(under)) is not None:
+            els = [d]
+        for el in els:
             names = element_names(el)
             if any(risky(n) for n in names):
                 return f"target is {element_describe(el)}"
             dialog = element_dialog(el)
             if dialog and risky(dialog) and not BACKS_OUT.match(element_name(el)):
                 return f"target is {element_describe(el)} in dialog {quote(dialog[:80])}"
+            if why := _loses_open_work(el, dialog):
+                where = f" in dialog {quote(dialog[:80])}" if dialog else ""
+                return f"target is {element_describe(el)}{where}, which {why}"
         return ""
 
     @staticmethod

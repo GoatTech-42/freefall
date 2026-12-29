@@ -107,6 +107,7 @@ BACKS_OUT = re.compile(
     r"^(cancel|no|not now|don['’]?t\b.*|keep\b.*|close|back|dismiss|never mind|"
     r"cancelar|cerrar|no|annuler|fermer|non|abbrechen|schließen|nein|fechar|não|"
     r"отмена|отменить|закрыть|нет|إلغاء|الغاء|إغلاق|اغلاق|لا|रद्द करें|रद्द|बंद करें|नहीं|"
+    r"ביטול|בטל|לא|לא עכשיו|סגור|סגירה|חזור|חזרה|বাতিল|বাতিল করুন|না|বন্ধ করুন|"
     r"取消|关闭|關閉|否|キャンセル|閉じる|いいえ|취소|닫기|아니요|아니오)$",
     re.I,
 )
@@ -150,7 +151,31 @@ _RISKY_WORDS = (
     "отправь|отправить|удали|удалить|купи|купить|оплати|оплатить|опубликуй|опубликовать|переведи|перевести|"
     "отправка|удаление|стереть|оплата|пароль|войти|вход|отписаться|заказать|оформить заказ|"
     "отправки|отправляю|отправлять|отправляет|отправьте|удаления|удаляю|удалять|удаляет|удалите|оплаты|"
-    "оплачиваю|оплатите|покупка|покупки|купите|пароли|пароля|паролем|войдите|отпишитесь|отписка"  # ru
+    "оплачиваю|оплатите|покупка|покупки|купите|пароли|пароля|паролем|войдите|отпишитесь|отписка|"  # ru
+    # Buttons that order, uninstall or cancel a plan, in the languages above.
+    "desinstalar?|(?:tramitar|hacer|confirmar) (?:el )?pedido|"  # es, pt
+    "désinstalle[rz]?|(?:passer|confirmer|valider|finaliser) (?:la |ma |une )?commande|résili(?:er|ez)|"  # fr
+    "deinstallieren?|kündigen|zur kasse|melden sie sich an|cancelar (?:o )?plano|iniciar sessão|"  # de, pt
+    "отменить подписку|(?:сделать|подтвердить) заказ|оформление заказа|"  # ru
+    # Languages speech-to-text hears that the docs do not list. Verbs and
+    # phrases only: a word that is also an ordinary one stays out ("ordina"
+    # also sorts, "plaats" is a place, Dutch "wissen" is German for
+    # knowledge, Turkish "parola" is Italian for word).
+    "cancella|cancellare|eliminare|pagare|pagamento|acquista|acquistare|trasferisci|bonifico|pubblica|pubblicare|"
+    "inoltra|rispondi|effettua l'ordine|conferma l'ordine|accedi|disiscriviti|annulla l'abbonamento|"  # it
+    "stuur|verstuur|versturen|verzend|verzenden|verwijder|verwijderen|betaal|betalen|betaling|kopen|bestel|"
+    "bestellen|publiceer|maak over|overmaken|wachtwoord|inloggen|aanmelden|afmelden|uitschrijven|beantwoord|"
+    "doorsturen|stuur door|"  # nl
+    "wyślij|wysłać|usuń|usunąć|skasuj|zapłać|zapłacić|płatność|kup|kupić|zamów|zamówić|złóż zamówienie|"
+    "opublikuj|przelej|przelew|hasło|hasła|zaloguj|wypisz się|odpowiedz|przekaż|"  # pl
+    "gönder|gönderin|yolla|sil|silin|öde|ödeyin|ödeme|satın al|satın alın|sipariş ver|yayınla|havale|"
+    "şifre|giriş yap|aboneliği iptal et|yanıtla|ilet|"  # tr
+    "надішли|надіслати|відправ|відправити|видали|видалити|зітри|оплати|оплатити|купи|купити|замов|"
+    "замовити|опублікуй|переказ коштів|переказати гроші|увійди|увійти|відпишись|перешли|"  # uk
+    "kirim|kirimkan|hapus|hapuskan|bayar|pembayaran|beli|belikan|buat pesanan|publikasikan|kata sandi|"
+    "berhenti berlangganan|"  # id
+    "gửi|xóa|xoá|thanh toán|trả tiền|mua|đặt hàng|đăng bài|chuyển khoản|chuyển tiền|mật khẩu|"
+    "đăng nhập|hủy đăng ký|huỷ đăng ký|trả lời|chuyển tiếp"  # vi
 )
 RISKY_I18N = re.compile(rf"\b({_RISKY_WORDS})\b", re.I)
 # Hindi typed in Latin script (Hinglish): send, delete or remove, buy, pay,
@@ -180,6 +205,20 @@ _HINGLISH_VERBS = (
     r"jama\s+(?:karo|kardo|karein|karen|kijiye|kar\s+(?:do|dijiye|dein|den))"
 )
 RISKY_HINGLISH = re.compile(rf"\b(?:{_HINGLISH_VERBS})\b", re.I)
+# Bangla. The verbs take their endings after the stem ("মুছুন", "মুছে দাও"), so
+# stems are listed where nothing safe starts the same way; the rest are exact:
+# "পাঠাগার" (library), "পাঠানো হয়েছে" (Sent), "পাঠিয়েছে" (has sent), "কিন্তু"
+# (but), "বিক্রয়" (sale) and "অর্ডার করা" (ordered) do not ask. NFKC splits
+# "য়" in two, as `normalize` does to the text.
+_BANGLA_WORDS = unicodedata.normalize(
+    "NFKC",
+    "পাঠান(?!ো|নি)|পাঠাও|পাঠিয়ে(?!ছ)|পাঠাতে|পাঠাবে|সেন্ড কর|"
+    "মুছ(?!ে ফেলা (?:হয়েছে|আইটেম))|ডিলিট|সরিয়ে (?:ফেল|দিন|দাও)|(?:ট্র্যাশ|বিন) খালি|আনইনস্টল|"
+    "কিনুন|কিনে (?:দিন|দাও|ফেল)|কিনতে|কিনব|(?<!বি)ক্রয় কর|অর্ডার (?:কর(?!া)|দিন|দাও|নিশ্চিত|কনফার্ম|প্লেস)|"
+    "পেমেন্ট|পরিশোধ(?!ন)|টাকা (?:দিন|দাও|ট্রান্সফার|স্থানান্তর)|"
+    "জমা (?:দিন|দাও|কর)|সাবমিট|প্রকাশ কর|"
+    "লগ[ -]?ইন|সাইন[ -]?ইন|পাসওয়ার্ড|আনসাবস্ক্রাইব|সাবস্ক্রিপশন বাতিল",
+)
 RISKY_I18N_PLAIN = re.compile(
     "أرسل|ارسل|احذف|امسح|اشتر|ادفع|انشر|حذف|إرسال|ارسال|دفع|شراء|نشر|إزالة|ازالة|حوالة|"
     "تحويل الأموال|تحويل الاموال|تحويل المبلغ|تحويل مالي|"
@@ -187,11 +226,90 @@ RISKY_I18N_PLAIN = re.compile(
     "भेज|हटा|मिटा|डिलीट|खरीद|भुगतान|सबमिट|जमा करें|पासवर्ड|"
     "लॉग इन|लॉगिन|साइन इन|सदस्यता रद्द|अनसब्सक्राइब|ऑर्डर करें|ऑर्डर कर|चुका दो|चुकाओ|जमा कर|"  # hi
     "发送|删除|购买|付款|支付|发布|转账|提交|登录|登入|密码|退订|取消订阅|下单|移除|清空回收站|清空废纸篓|"
-    "發送|刪除|購買|轉帳|密碼|取消訂閱|"  # zh (simplified, traditional)
+    "發送|刪除|購買|轉帳|密碼|取消訂閱|傳送|结算|结账|結賬|清空資源回收筒|"  # zh (simplified, traditional)
+    # Format, reply (Outlook says 答复), post, wire and transfer, cancel an
+    # order or a membership, and close an account: these ask in English too.
+    # States stay out, as in English: 未格式化 (unformatted), 正在格式化
+    # (formatting), 已答复 (replied), 发表于 (posted on). So does 注销 alone,
+    # which is Windows' Sign out. Each lookbehind sits after the first
+    # character: a choice that starts with one makes the whole search slower.
+    "格(?<![未已]格)(?<!正在格)式化|答(?<!已答)复|发(?<!已发)表(?![于於])|發(?<!已發)表(?![于於])|汇款|匯款|转帐|轉賬|"
+    "取(?<!已取)消(?:我的|这个|這個|此|该|該)?(?:订单|訂單|会员|會員)|"
+    "注销(?:我的|这个|此|该)?(?:账户|账号|帐户|帐号)|註銷(?:我的|這個|此|該)?(?:帳戶|帳號|賬戶|賬號)|"
     "送信|送って|削除|購入|支払|投稿|送金|提出|ログイン|サインイン|パスワード|配信停止|購読解除|登録解除|"
     "注文する|注文を確定|注文確定|消去|"  # ja
     "보내|전송|삭제|구매|결제|게시|송금|제출|로그인|비밀번호|암호(?!화)|구독 취소|구독취소|수신 거부|수신거부|"
-    "주문하|주문 확정|지우기|제거|탈퇴|보냈|보낼|삭제하|구입|송신"  # ko
+    "주문하|주문 확정|지우기|제거|탈퇴|보냈|보낼|삭제하|구입|송신|" + _BANGLA_WORDS  # ko, bn
+)
+# Hebrew. Its short words for "and", "the", "to" and "in" are written onto the
+# next word ("לתשלום", to payment), so the nouns take them; the verbs are
+# spelled out. "Sent" stays out ("פריטים שנשלחו" is the Sent Items folder), and
+# so do words that say something else more often ("העבר" also moves a file). The
+# lookarounds leave out everyday names that hold a risky word: "free of charge"
+# (payment), "scale" (buy), "all day" (pay), "go into the settings" (sign in).
+RISKY_HEBREW = re.compile(
+    r"\b(?:ו?(?:שלח|שלחי|שלחו|תשלח|תשלחי|לשלוח|שולח|שולחת|הגש|הגישי|הגישו|להגיש|השב|להשיב|"
+    r"פרסם|פרסמי|פרסמו|תפרסם|תפרסמי|לפרסם|מחק|מחקי|מחקו|תמחק|תמחקי|למחוק|מוחק|מוחקת|"
+    r"הסר|הסירי|הסירו|תסיר|תסירי|להסיר|רוקן|לרוקן|קנה(?! מידה)|קני|קנו|תקנה|לקנות|רכוש עכשיו|רכשו|לרכוש|"
+    r"(?<!יום )(?<!מספר )שלם|שלמי|שלמו|תשלם|תשלמי|לשלם|"
+    r"התחבר|התחברי|התחברו|להתחבר|הזמן עכשיו|הזמינו עכשיו|בצע הזמנה|לביצוע הזמנה|לקופה|העבר כסף|להעביר כסף|"
+    r"(?:היכנס|היכנסי|היכנסו|להיכנס|כניסה)(?! ל(?:הגדרות|תיקי|תפריט|דף|מצב|מסך))|"
+    r"(?:בטל|לבטל) (?:את )?ה?(?:מנוי|הרשמה|רישום|הזמנה))|"
+    r"(?<!ללא )(?<!בלי )[והלבמש]{0,3}(?:שליחה|שליחת|הגשת|מחיקה|מחיקת|הסרה|הסרת|ריקון|"
+    r"תשלום|תשלומים|קנייה|קניה|קניית|רכישה|רכישת|התחברות|הכניסה|"
+    r"סיסמה|סיסמא|סיסמת|סיסמאות|ססמה|ססמת|ססמאות|קוד גישה|העברה בנקאית|"
+    r"ביטול (?:ה|של )?(?:מנוי|הרשמה|רישום|הזמנה)))\b"
+)
+# What a dialog button does to work that is open, by its name as Windows and
+# its apps write it. Read by the safety gate on buttons only (loses_work,
+# replaces_file, ends_task), never on a whole text: "replace" and "discard" are
+# everyday words. First the buttons that throw changes away: "Don't Save",
+# "Discard changes", "Close without saving".
+_DISCARDS = re.compile(
+    r"(?:(?:don['’]?t|do not) save(?: (?:the |my |your |these |any )?(?:changes?|file|document))?|"
+    r"discard(?: (?:all|my|the|your|these|unsaved))*(?: (?:changes?|edits?|drafts?|file|document|message|post))?|"
+    r"(?:close|exit|quit|leave|continue|proceed) without saving|"
+    r"no (?:guardar|salvar)|descartar(?: (?:los )?cambios)?|ne pas enregistrer|abandonner les modifications|"
+    r"nicht speichern|(?:änderungen )?verwerfen|não (?:salvar|guardar)|descartar(?: (?:as )?alterações)?|"
+    r"non salvare|не сохранять|"
+    "不保存|不儲存|放弃更改|捨棄變更|保存しない|変更を破棄|저장 안 함|저장하지 않음|변경 내용 취소|"
+    "عدم الحفظ|सहेजें नहीं)"
+    r"(?: ?[(（][a-z][)）])?"
+)
+# A dialog that offers to save ("Do you want to save changes to Report?"):
+# there No loses the work. "If you don't save" is not an offer.
+_OFFERS_SAVE = re.compile(
+    r"(?<!n't )(?<!n’t )(?<!not )\bsave\b[^.?!]{0,80}?"
+    r"\b(?:changes?|edits?|file|document|drawing|project|work|workbook|presentation|before (?:clos|exit|quit)ing)\b"
+)
+_NO = re.compile(r"no|don['’]?t")
+# A dialog that says going on loses work ("Changes you made may not be saved").
+# One that only reports a failed save ("The file could not be saved because it
+# is open", "File not saved. The disk is full.") loses nothing by its OK.
+_LOSES_WORK = re.compile(
+    r"\bunsaved\b|\bdiscard\b|\bwithout saving\b|\bnot (?:been )?saved\b[^?]{0,200}\?|"
+    r"\b(?:changes?|edits?|work|progress|information|data)\b[^.?!]{0,60}?"
+    r"\b(?:(?:(?:may|might|will|would) not|won['’]t) be saved|(?<!not )(?<!n['’]t )be lost)\b|"
+    r"\blose (?:\w+ ){0,3}(?:changes|edits|work|progress)\b"
+)
+_GOES_ON = re.compile(
+    r"yes|ok|okay|continue|proceed|reload|leave(?: (?:page|site|anyway))?|(?:close|exit|quit) anyway|exit|quit"
+)
+# Writing over a file that is already there: it does not go to the bin.
+# "Replace" or "Replace All" alone is also a button of every find-and-replace
+# window, so those count only where the dialog says the file exists.
+_REPLACES = re.compile(
+    r"(?:replace|overwrite) (?:(?:the|this|existing|all) )*(?:files?|folders?)(?: in the destination)?"
+)
+_FILE_EXISTS = re.compile(r"\balready (?:exists?|has|have|contains?)\b")
+_WRITES_OVER = re.compile(r"\breplac(?:e|es|ing)\b|\boverwrit(?:e|es|ing)\b")
+_GOES_OVER = re.compile(r"yes(?: to all)?|ok|okay|continue|(?:replace|overwrite)(?: all| anyway| it)?")
+# Task Manager's button, which closes an app with whatever it has open.
+_ENDS_TASK = re.compile(
+    r"(?:end (?:task|process(?: tree)?)|finalizar tar(?:ea|efa)|terminar tarefa|(?:fin de|terminer la) tâche|"
+    r"task beenden|termina attività|(?:снять|завершить) задачу|"
+    "结束任务|結束工作|タスクの終了|タスクを終了する|작업 끝내기|إنهاء المهمة|कार्य समाप्त करें)"
+    r"(?: ?[(（][a-z][)）])?"
 )
 _IMPERATIVE_WORDS = (
     "abre|abrir|busca|buscar|haz clic|pulsa|escribe|muestra|cierra|encuentra|"  # es
@@ -278,9 +396,10 @@ def strip_marks(text: str) -> str:
 
 
 # Accented words that say something safe but read as a risk word once their
-# marks are stripped: "pagó" (paid) is not "pago" (payment). Left out of the
-# stripped copy only.
-_MARKED_SAFE = re.compile(r"\bpagó\b")
+# marks are stripped: "pagó" (paid) is not "pago" (payment), nor is Italian
+# "pagò", and Vietnamese "mùa" (season), "múa" (dance) and "mưa" (rain) are not
+# "mua" (buy). Left out of the stripped copy only.
+_MARKED_SAFE = re.compile(r"\b(?:pagó|pagò|mùa|múa|mưa)\b")
 
 
 def readings(text: str) -> list[str]:
@@ -296,6 +415,7 @@ def _match(text: str, hinglish: bool = True) -> bool:
         RISKY.search(text)
         or RISKY_I18N.search(text)
         or RISKY_I18N_PLAIN.search(text)
+        or RISKY_HEBREW.search(text)
         or (hinglish and RISKY_HINGLISH.search(text))
     )
 
@@ -407,6 +527,39 @@ _NEGATED = re.compile(
 def without_negations(text: str) -> str:
     """`text` without its Hinglish "don't" phrases (`_NEGATED`)."""
     return _NEGATED.sub(" ", normalize(text))
+
+
+def _button(name: str) -> str:
+    return normalize(name).strip(" .…")
+
+
+def loses_work(name: str, dialog: str) -> bool:
+    """A button that throws unsaved work away: by its own name, or No, Yes,
+    OK or Leave where the dialog's text says that this is what it does."""
+    n, d = _button(name), normalize(dialog)
+    offers = bool(_OFFERS_SAVE.search(d))
+    loses = bool(_LOSES_WORK.search(d))
+    if _DISCARDS.fullmatch(n):
+        # "Don't Save" in a dialog about something else (a password, a
+        # delete) backs out of that.
+        return offers or loses or not risky(dialog)
+    if offers:
+        return bool(_NO.fullmatch(n))
+    return loses and bool(_GOES_ON.fullmatch(n))
+
+
+def replaces_file(name: str, dialog: str) -> bool:
+    """A button that writes over an existing file: by its own name, or Yes,
+    OK or Replace where the dialog says the file is already there."""
+    n, d = _button(name), normalize(dialog)
+    if _REPLACES.fullmatch(n):
+        return True
+    return bool(_GOES_OVER.fullmatch(n) and _FILE_EXISTS.search(d) and _WRITES_OVER.search(d))
+
+
+def ends_task(name: str) -> bool:
+    """Task Manager's End task, which closes an app without saving."""
+    return bool(_ENDS_TASK.fullmatch(_button(name)))
 
 
 def imperative(text: str) -> bool:

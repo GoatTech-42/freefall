@@ -5,6 +5,7 @@ import { format, langFromLocale, setLang, t } from '../i18n'
 import type { SettingsTab, SettingsView } from '../types'
 import Icon from './Icon.vue'
 import ModelSettings from './ModelSettings.vue'
+import DisplaySettings from './DisplaySettings.vue'
 import HiddenApps from './HiddenApps.vue'
 import MoreGroup from './MoreGroup.vue'
 import NotesPanel from './NotesPanel.vue'
@@ -128,6 +129,7 @@ async function checkUpdate() {
         <div class="grp panel">
           <SwitchRow data-testid="brain-auto" :on="view.settings.auto_start_brain" :label="t('brain.auto')" :hint="t('brain.auto.hint')" @toggle="(v) => set({ auto_start_brain: v })" />
         </div>
+        <DisplaySettings :api="api" :display="view.settings.display" @set="(v) => set({ display: v })" />
         <!-- Wayland has no shortcuts for apps. -->
         <MoreGroup v-if="view.hotkey.state !== 'wayland'" :active="!!(view.settings.open_shortcut || view.settings.stop_shortcut)">
           <div class="grp panel">

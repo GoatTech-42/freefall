@@ -37,6 +37,14 @@ export interface AppError {
   detail: string | null
 }
 
+export interface DisplayEntry {
+  id: number
+  name: string
+  primary: boolean
+  bounds: [number, number, number, number]
+  key: string
+}
+
 export interface AppEntry {
   name: string
   pid: number
@@ -111,6 +119,8 @@ export interface Settings {
   consent_recipients: string[]
   private_app: string
   drive_consent: boolean
+  /** The key of the display to share; '' = the main one. */
+  display: string
   /** Programs that are black in every picture. */
   hidden_apps: string[]
   /** '' = as the system. */

@@ -6,7 +6,7 @@ export const settings = (over: Partial<Settings> = {}): Settings => ({
   language: '', onboarded: true, onboarding_step: 'agent', provider: 'openai', model: '', server_url: '', default_mode: 'dry-run',
   talk_shortcut: 'ctrl+space', open_shortcut: '', stop_shortcut: '', voice_on: false, voice_rate: 0.5, stt: '', stt_language: '', microphone: '', auto_start_brain: true,
   launch_at_login: false, update_daily: false, consent_given: true, consent_recipients: ['OpenAI'], private_app: '', drive_consent: false,
-  home_layout: 'one-box', theme: '', hidden_apps: [], ...over,
+  home_layout: 'one-box', theme: '', hidden_apps: [], display: '', ...over,
 })
 
 export const providers = [
@@ -43,6 +43,7 @@ export function mockApi(over: Record<string, unknown> = {}) {
     openKeyPage: vi.fn(async () => {}),
     hideWindow: vi.fn(async () => {}),
     listApps: vi.fn(async () => [{ name: 'firefox', pid: 11 }, { name: 'gedit', pid: 12 }]),
+    listDisplays: vi.fn(async () => [{ id: 1, name: 'DELL U2720Q', primary: true, bounds: [0, 0, 1920, 1080], key: 'a' }]),
     confirmAnswer: vi.fn(async () => {}),
     overlayModel: vi.fn(async () => ({ state: 'idle', say: null, drawings: [], confirm: null, error: null, rev: 0 })),
     settingsGet: vi.fn(async () => view()),

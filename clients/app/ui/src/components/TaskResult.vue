@@ -3,7 +3,7 @@ import { computed } from 'vue'
 import { appLabel } from '../apps'
 import { clock } from '../history'
 import { format, t } from '../i18n'
-import { failure, readLines } from '../outcome'
+import { failure, plain, readLines } from '../outcome'
 import type { HistoryEntry, OverlayModel, SettingsTab } from '../types'
 import Icon from './Icon.vue'
 import TechDetails from './TechDetails.vue'
@@ -51,7 +51,7 @@ const text = computed(() => {
   if (e.state === 'running') return props.live?.say || t('result.live.' + (props.live?.state === 'listening' ? 'listening' : e.mode))
   if (e.state === 'failed') {
     const k = wrong.value.kind
-    return k === 'no_window' ? format('result.no_window.text', { app: appLabel(wrong.value.app) }) : k === 'other' ? (e.error ?? '').replace(/^provider error: /, '') : t(`result.failed.${k}.text`)
+    return k === 'no_window' ? format('result.no_window.text', { app: appLabel(wrong.value.app) }) : k === 'other' ? plain(e.error) : t(`result.failed.${k}.text`)
   }
   // The client adds this last line itself, in English.
   const gone = failure(o.value.say).kind

@@ -37,7 +37,10 @@ export function readLines(lines: string[]): Outcome {
   return o
 }
 
-export type FailureKind = 'no_window' | 'closed' | 'hidden' | 'monitor' | 'brain' | 'time' | 'unheard' | 'declined' | 'speech' | 'key' | 'limit' | 'other'
+export type FailureKind = 'no_window' | 'closed' | 'hidden' | 'monitor' | 'brain' | 'time' | 'display' | 'unheard' | 'declined' | 'speech' | 'key' | 'limit' | 'other'
+
+/** An error in the backend's own words, without the code in front. */
+export const plain = (error: string | null) => (error ?? '').replace(/^(provider error|elevated_target): /, '')
 
 /** What went wrong, from the reason the backend gives. */
 export function failure(error: string | null): { kind: FailureKind; app: string } {
@@ -48,6 +51,7 @@ export function failure(error: string | null): { kind: FailureKind; app: string 
   if (e.startsWith('The window you shared is minimized or closed')) return { kind: 'hidden', app: '' }
   if (e.startsWith('the input monitor stopped')) return { kind: 'monitor', app: '' }
   if (/cannot reach the brain|brain closed|brain stopped reading|connection (refused|reset)/i.test(e)) return { kind: 'brain', app: '' }
+  if (e.startsWith('the display you chose is not connected')) return { kind: 'display', app: '' }
   if (/timed out before the task ended/i.test(e)) return { kind: 'time', app: '' }
   if (e.startsWith('no screen sent')) return { kind: 'declined', app: '' }
   if (/^no (audio|speech heard)/i.test(e)) return { kind: 'unheard', app: '' }

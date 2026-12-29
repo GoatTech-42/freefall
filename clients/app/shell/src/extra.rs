@@ -147,6 +147,22 @@ pub fn server_set(
     Ok(view(&app))
 }
 
+/// "" is no choice.
+pub fn some(value: &str) -> Option<&str> {
+    Some(value).filter(|v| !v.is_empty())
+}
+
+#[tauri::command]
+pub async fn list_displays(app: State<'_, Arc<App>>) -> Result<Vec<freefall_app_core::os::DisplayEntry>, AppError> {
+    let bridge = app.bridge.clone();
+    tauri::async_runtime::spawn_blocking(move || bridge.list_displays())
+        .await
+        .map_err(|_| AppError {
+            code: "generic",
+            detail: None,
+        })?
+}
+
 /// Side effects of a settings change.
 fn apply_change(handle: &AppHandle, app: &Arc<App>, before: &Settings, after: &Settings) {
     let shortcuts = |s: &Settings| [&s.talk_shortcut, &s.open_shortcut, &s.stop_shortcut].map(String::clone);
@@ -159,6 +175,9 @@ fn apply_change(handle: &AppHandle, app: &Arc<App>, before: &Settings, after: &S
     if before.microphone != after.microphone {
         app.ptt.choose(&after.microphone);
         app.mic_check.choose(&after.microphone);
+    }
+    if before.display != after.display {
+        app.bridge.set_display(some(&after.display));
     }
     if before.hidden_apps != after.hidden_apps {
         app.bridge.hide_apps(&after.hidden_apps);

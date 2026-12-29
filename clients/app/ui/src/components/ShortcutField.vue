@@ -21,7 +21,7 @@ async function off() {
 <template>
   <div class="opt short" role="group" :aria-label="label">
     <span class="grow">{{ label }}<small>{{ hint }}</small></span>
-    <span class="acts" :class="{ on: combo }">
+    <span class="keyset" :class="{ on: combo }">
       <Kbd v-if="combo" :keys="displayCombo(combo)" />
       <button ref="button" type="button" class="btn" data-act="record" :aria-pressed="recording" @click="recording = !recording" @blur="recording = false">{{ t(recording ? 'voice.recording' : combo ? 'shortcut.change' : 'shortcut.set') }}</button>
       <button v-if="combo" type="button" class="btn quiet" data-act="off" @click="off">{{ t('shortcut.off') }}</button>

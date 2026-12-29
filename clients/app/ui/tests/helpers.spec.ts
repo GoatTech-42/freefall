@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it } from 'vitest'
 import { appChoices, appLabel, filterApps } from '../src/apps'
 import { dayLabel, filterEntries, groupEntries, thread } from '../src/history'
 import { setLang } from '../src/i18n'
-import { failure, nothingSent, readLines } from '../src/outcome'
+import { failure, nothingSent, plain, readLines } from '../src/outcome'
 import { bare, grouped, keyTypo } from '../src/providers'
 import { comboFromEvent, displayCombo } from '../src/shortcut'
 import type { HistoryEntry, TaskInfo } from '../src/types'
@@ -74,6 +74,8 @@ describe('what a task did, read from its lines', () => {
     expect(failure('no visible window of an app named "Mail"; start it first')).toEqual({ kind: 'no_window', app: 'Mail' })
     expect(failure('cannot reach the brain: refused').kind).toBe('brain')
     expect(failure('timed out before the task ended').kind).toBe('time')
+    expect(failure('the display you chose is not connected, so nothing was shared.').kind).toBe('display')
+    expect(plain('elevated_target: regedit runs as administrator')).toBe('regedit runs as administrator')
     expect(failure('timed out before the task ended (it had 180 s)').kind).toBe('time')
     expect(failure('The app you shared has closed.').kind).toBe('closed')
     expect(failure('The window you shared is minimized or closed, so Freefall can no longer see it.').kind).toBe('hidden')

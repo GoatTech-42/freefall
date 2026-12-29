@@ -96,10 +96,10 @@ h2 { font-size: 14px; line-height: 20px; font-weight: 600; }
 .more > button[aria-expanded="true"] svg { transform: rotate(90deg); }
 .more > div { margin-top: 8px; }
 .more .grph:first-child { margin-top: 0; }
-.short { flex-wrap: wrap; row-gap: 4px; }
+.short { flex-wrap: wrap; row-gap: 8px; }
 .short > .grow { flex: 1 1 180px; }
-.short .acts { display: flex; align-items: center; gap: 8px; margin-left: auto; }
-.short .acts.on { flex: 1 0 100%; }
+.short .keyset { display: flex; align-items: center; gap: 8px; margin-left: auto; }
+.short .keyset.on { flex: 1 0 100%; }
 .short > .err { flex: 1 0 100%; margin-top: 0; }
 .lvl { display: grid; gap: 4px; flex: 1; min-width: 80px; }
 .lvl .gauge { height: 6px; border-radius: 3px; overflow: hidden; background: var(--hover); border: 1px solid var(--line2); }

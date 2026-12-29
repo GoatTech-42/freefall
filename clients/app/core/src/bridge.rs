@@ -164,6 +164,9 @@ struct Shared {
     brain_url: Option<String>,
     /// The display full screen tasks share, by its key. None: display 1.
     display: Option<String>,
+    /// Where the display of the running full screen task begins: the drawings
+    /// belong there. None: the main display.
+    drawn_at: Option<[f64; 2]>,
 }
 
 #[derive(Clone)]
@@ -192,6 +195,7 @@ impl Bridge {
                 owner: None,
                 brain_url: None,
                 display: None,
+                drawn_at: None,
             })),
         }
     }
@@ -262,9 +266,16 @@ impl Bridge {
             return Ok(None);
         };
         let there = self.factory.list_displays()?;
-        there.iter().find(|d| d.key == key).map(|d| Some(d.id)).ok_or_else(|| {
-            "the display you chose is not connected, so nothing was shared. Connect it or choose another one".into()
-        })
+        let found = there
+            .iter()
+            .find(|d| d.key == key)
+            .ok_or("the display you chose is not connected, so nothing was shared. Connect it or choose another one")?;
+        self.shared.lock().unwrap().drawn_at = Some([found.bounds[0], found.bounds[1]]);
+        Ok(Some(found.id))
+    }
+
+    pub fn drawn_at(&self) -> Option<[f64; 2]> {
+        self.shared.lock().unwrap().drawn_at
     }
 
     /// The user's answer from the confirm pill. Only an open confirmation
@@ -548,6 +559,7 @@ impl Bridge {
         private: Option<&str>,
         stop: &Arc<AtomicBool>,
     ) -> Result<(), String> {
+        self.shared.lock().unwrap().drawn_at = None;
         let display = if private.is_none() { self.display_now()? } else { None };
         let mut prepared = self.factory.build(mode, private)?;
         if private.is_some() {
@@ -831,7 +843,9 @@ mod tests {
             (1, "Display 1", true)
         );
         b.set_display(Some(&there[0].key));
+        assert_eq!(b.drawn_at(), None);
         assert_eq!(b.display_now(), Ok(Some(1)));
+        assert_eq!(b.drawn_at(), Some([there[0].bounds[0], there[0].bounds[1]]));
         b.set_display(Some("unplugged"));
         let t = wait_not_running(&b, b.ask("look", "dry-run", None).unwrap());
         assert_eq!(t.state, TaskState::Failed);
@@ -839,6 +853,7 @@ mod tests {
         // An app has its own display.
         let t = wait_not_running(&b, b.ask("look", "dry-run", Some("FixtureApp")).unwrap());
         assert!(!t.error.unwrap().contains("the display you chose"));
+        assert_eq!(b.drawn_at(), None, "the last task was in an app");
         b.set_display(None);
         assert_eq!(b.display_now(), Ok(None));
     }

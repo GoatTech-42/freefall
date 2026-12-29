@@ -42,6 +42,27 @@ describe('SettingsView', () => {
     expect(none.w.find('[data-testid="more"]').exists()).toBe(false)
     none.w.unmount()
   })
+  it('offers the display to share only when there is a choice', async () => {
+    const one = { id: 1, name: 'DELL', primary: true, bounds: [0, 0, 1, 1], key: 'a' }
+    const two = { id: 2, name: 'LG TV', primary: false, bounds: [1, 0, 1, 1], key: 'b' }
+    const show = async (list: unknown[], display = '') => {
+      const m = mountIt('control', { listDisplays: vi.fn(async () => list) }, view({}, { display }))
+      await flushPromises()
+      return m
+    }
+    const alone = await show([one])
+    expect(alone.w.find('[data-testid="display"]').exists()).toBe(false)
+    alone.w.unmount()
+    const { api, w } = await show([one, two])
+    expect(w.get('[data-testid="display"]').text()).toBe('Main display')
+    await w.get('[data-testid="display"]').trigger('click')
+    await w.get('[data-option="b"]').trigger('click')
+    expect(api.settingsSet).toHaveBeenCalledWith({ display: 'b' })
+    w.unmount()
+    const away = await show([one], 'b')
+    expect(away.w.get('[data-testid="display"]').text()).toBe('A display that is not connected')
+    away.w.unmount()
+  })
   it('hides an app from the model, and shows it again', async () => {
     const { api, w } = mountIt('privacy')
     await w.get('[data-testid="more"]').trigger('click')

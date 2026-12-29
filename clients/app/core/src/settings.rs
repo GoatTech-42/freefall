@@ -46,6 +46,8 @@ pub struct Settings {
     pub consent_recipients: Vec<String>,
     /// Private mode scope remembered from the last use.
     pub private_app: String,
+    /// The display to share, by its `DisplayEntry::key`; "" = the main one.
+    pub display: String,
     /// Programs whose windows are black in every picture the model gets.
     pub hidden_apps: Vec<String>,
     /// "Allow Drive mode": Drive uses the real pointer and keyboard. Off by
@@ -82,6 +84,7 @@ impl Default for Settings {
             consent_given: false,
             consent_recipients: Vec::new(),
             private_app: String::new(),
+            display: String::new(),
             hidden_apps: Vec::new(),
             drive_consent: false,
             home_layout: "one-box".into(),
@@ -123,6 +126,9 @@ impl Settings {
         }
         if self.private_app.chars().count() > 100 || self.private_app.chars().any(char::is_control) {
             return Err("bad app name".into());
+        }
+        if self.display.chars().count() > 300 || self.display.chars().any(char::is_control) {
+            return Err("bad display".into());
         }
         if self.hidden_apps.len() > 100
             || self
@@ -424,6 +430,7 @@ mod tests {
             |s| s.microphone = "a\nb".into(),
             |s| s.theme = "sepia".into(),
             |s| s.hidden_apps = vec![" ".into()],
+            |s| s.display = "a\nb".into(),
         ] {
             assert!(store.update(f).is_err());
         }

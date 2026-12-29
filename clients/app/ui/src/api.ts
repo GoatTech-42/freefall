@@ -3,7 +3,7 @@
 import { invoke } from '@tauri-apps/api/core'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import type {
-  AppEntry, AppError, Boot, BrainStatus, ChatgptSignIn, HistoryEntry, KeyVerdict, Mics, NotesAnswer, OnboardingView, OverlayModel,
+  AppEntry, AppError, Boot, BrainStatus, ChatgptSignIn, DisplayEntry, HistoryEntry, KeyVerdict, Mics, NotesAnswer, OnboardingView, OverlayModel,
   PermissionRow, SettingsView, SpeechProgress, SpeechStatus, TaskInfo,
 } from './types'
 
@@ -12,6 +12,7 @@ export const api = {
   ask: (text: string, mode: string, appName?: string | null) =>
     invoke<number>('ask', { text, mode, appName: appName ?? null }),
   listApps: () => invoke<AppEntry[]>('list_apps'),
+  listDisplays: () => invoke<DisplayEntry[]>('list_displays'),
   confirmAnswer: (confirmId: string, approved: boolean) => invoke<void>('confirm_answer', { confirmId, approved }),
   overlayModel: () => invoke<OverlayModel>('overlay_model'),
   stopTask: (id: number) => invoke<boolean>('stop_task', { id }),

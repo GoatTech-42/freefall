@@ -313,7 +313,13 @@ fn apply_overlay_windows(app: &AppHandle, m: &OverlayModel) {
         if m.state == CompanionState::Idle && m.drawings.is_empty() {
             let _ = w.hide();
         } else {
-            if let Ok(Some(mon)) = w.primary_monitor() {
+            // Over the display the task shares: a drawing belongs to its place there.
+            let at = app.state::<Arc<App>>().bridge.drawn_at();
+            let shared = at.and_then(|[x, y]| {
+                let there = |m: &tauri::Monitor| (m.position().x, m.position().y) == (x as i32, y as i32);
+                w.available_monitors().ok()?.into_iter().find(there)
+            });
+            if let Some(mon) = shared.or_else(|| w.primary_monitor().ok().flatten()) {
                 let _ = w.set_position(*mon.position());
                 let _ = w.set_size(*mon.size());
             }
@@ -753,6 +759,7 @@ fn main() {
             extra::provider_models,
             extra::server_set,
             extra::history_remove,
+            extra::list_displays,
             extra::onboarding
         ])
         .setup(move |tauri_app| {
@@ -857,6 +864,7 @@ fn main() {
             for config in tauri_app.config().app.windows.clone() {
                 tauri::WebviewWindowBuilder::from_config(&handle, &config)?.build()?;
             }
+            state.bridge.set_display(extra::some(&state.settings.get().display));
             state.bridge.hide_apps(&state.settings.get().hidden_apps);
             state.bridge.set_drive_consent(state.settings.get().drive_consent);
             extra::register_talk(&handle, &state);

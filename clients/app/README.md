@@ -145,11 +145,14 @@ headless binaries set none of it and behave as before.
   without consent (`drive_gated`); the bare CLIs still refuse it.
 - Owner proof: the brain grants Drive only to the app that started it. This is the client core's own owner
   handshake (`clients/core/src/owner.rs`, `ClientConfig::owner_token`, 0.3.0): the app starts its brain with a
-  random owner token in its environment only, every session sends a nonce and an HMAC-SHA256 proof, and the
+  random owner token on its stdin only, every session sends a nonce and an HMAC-SHA256 proof, and the
   client sends and acts on nothing until the brain's session.created carries the brain's proof. Without the
   brain the app started (a brain you run yourself, auto-start off) Drive is refused with an explanation
   (`drive_owner`). The launcher also probes the port as the command-line clients do: a Freefall brain there is
-  used, another program is never talked to and the app's brain moves to the next free port.
+  used, another program is never talked to and the app's brain moves to the next free port. It moves too when the
+  brain there serves another Freefall, and when Windows keeps the port for itself. The app passes
+  `--only-named-hosted`, so a key that was only in the environment it was started from never sends voice or the
+  safety check to that company; a key saved in the app does name its company.
 - Consent before the first frame: also the client core's (`consent.rs`, `disclosure.rs`, 0.3.0). Real runs
   name who receives the screen from the brain's own session.created (planner, safety check, speech service) and
   ask before any frame; the question appears on the confirm pill (Accept or Cancel, no answer in two minutes is

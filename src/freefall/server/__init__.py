@@ -75,9 +75,11 @@ def _write_private(path: Path, text: str) -> None:
         raise
 
 
-# The app that starts this brain puts a fresh random token here (public
-# #958). Read once and removed from the environment, so programs the brain
-# starts never inherit it; never logged, never written anywhere.
+# The app that starts this brain gives it a fresh random token (public #958),
+# never logged and never written anywhere. On stdin (`serve
+# --owner-token-stdin`), or in this variable by the launchers that cannot write
+# to stdin: read once and removed, so programs the brain starts never inherit
+# it, but other programs of the user can read a process's first environment.
 OWNER_TOKEN_ENV = "FREEFALL_OWNER_TOKEN"
 
 # The token itself never crosses the socket. The app sends a fresh nonce and
@@ -91,6 +93,23 @@ OWNER_BRAIN_ROLE = b"freefall owner brain\n"
 def take_owner_token() -> str | None:
     token = os.environ.pop(OWNER_TOKEN_ENV, None)
     return token if token and len(token) >= 32 else None
+
+
+OWNER_TOKEN_LINE = 4096  # the longest line read from stdin for a token
+
+
+def read_owner_token(read) -> str:
+    """The owner token, the first line `read` (bytes for a count) gives. One
+    byte at a time: what follows the line is for the watcher of the same pipe
+    (`exit_with_app`), and no buffer may keep it. Raises ValueError, never
+    with what was read."""
+    line = b""
+    while len(line) < OWNER_TOKEN_LINE and (byte := read(1)) and byte != b"\n":
+        line += byte
+    token = line.removesuffix(b"\r")
+    if len(token) < 32 or not all(33 <= c <= 126 for c in token):
+        raise ValueError("no owner token (32 or more printable ASCII characters) came on stdin")
+    return token.decode("ascii")
 
 
 def owner_proof(token: str, role: bytes, nonce: str) -> str:
@@ -162,7 +181,10 @@ class Hub:
 
     async def websocket(self, ws):
         if ws.request.path != "/v1/session":
-            await ws.close(1008, "expected /v1/session")
+            # Another launcher asks who holds the port (owner.rs `listener`):
+            # a brain started for one app would refuse it, so it says that now.
+            only = self.owner_only and ws.request.path == "/v1/freefall-probe"
+            await ws.close(1008, "owner-only" if only else "expected /v1/session")
             return
         # The task path loads once session.created is out (Session.create).
         s = Session(self.cfg, ws, task_ids=self.task_ids, defer_task_path=True)
@@ -471,12 +493,13 @@ def _all_interfaces(host: str | None) -> bool:
 CLOSE_HANDSHAKE_S = 1.0  # see serve(): fits the shutdown in cli.SHUTDOWN_GRACE_S
 
 
-async def serve(host, port, cfg, on_listening=None, allow_remote=False):
+async def serve(host, port, cfg, on_listening=None, allow_remote=False, owner_token=None):
     check_serve_host(host, port, allow_remote)
     # Off loopback, every connection proves the token (check_serve_host
     # refused to get here without one).
     auth = {} if _is_loopback(host) else {"process_request": require_bearer(bearer_token())}
-    hub = Hub(cfg, owner_token=take_owner_token())
+    from_env = take_owner_token()  # also when stdin gave one: it must not stay there
+    hub = Hub(cfg, owner_token=owner_token or from_env)
     path = socket_path(port)
     # close_timeout: an app that stops reading never answers the close frame;
     # waiting 10 s (the default) for it ran the shutdown into its hard stop.

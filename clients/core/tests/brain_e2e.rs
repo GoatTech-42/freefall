@@ -161,7 +161,11 @@ fn runner_distinguishes_a_connection_check_from_an_unfinished_request() {
     // A typed click has no pointer. The brain stops this instant task before it can act.
     args.text = Some("click".into());
     args.seconds = 5;
-    assert_eq!(request(&args).unwrap_err(), "task stopped");
+    let why = request(&args).unwrap_err();
+    assert!(
+        why.starts_with("Point at what to click"),
+        "the brain's own reason: {why}"
+    );
 }
 
 #[test]
@@ -384,7 +388,7 @@ fn the_brain_this_launch_started_proves_its_owner_token_before_any_frame() {
         return;
     };
     let addr = freefall_client_core::transport::loopback_addr(&b.url).unwrap();
-    assert_eq!(owner::listener(addr, Duration::from_secs(1)), Listener::Freefall);
+    assert_eq!(owner::listener(addr, Duration::from_secs(1)), Listener::OwnerOnly);
 
     let a = parse_args(&[
         "--fake".into(),

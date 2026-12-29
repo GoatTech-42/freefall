@@ -177,7 +177,10 @@ pub fn take_max_width(args: Vec<String>) -> Result<(Vec<String>, Option<u32>), S
     let mut it = args.into_iter();
     while let Some(arg) = it.next() {
         if arg != "--max-width" {
+            // A value is never this flag: the parser says it was forgotten.
+            let value = runner::takes_value(&arg).then(|| it.next()).flatten();
             rest.push(arg);
+            rest.extend(value);
             continue;
         }
         let value = it.next().ok_or("--max-width needs a value")?;
@@ -199,6 +202,8 @@ pub fn take_max_width(args: Vec<String>) -> Result<(Vec<String>, Option<u32>), S
 
 /// Run against the brain with the real Linux backends.
 pub fn run_real(a: &Args, mut output: impl FnMut(String)) -> Result<(), String> {
+    // A wrong address is said before the desktop asks what to share.
+    freefall_client_core::transport::loopback_addrs(&a.brain)?;
     let real = real_backends(a.mode, a.private.as_deref())?;
     // Plainly, before anything acts: what stops this run, and what is missing.
     for line in real.stops.lines() {
@@ -231,7 +236,13 @@ pub fn user_monitor(mut monitor: ChannelMonitor) -> UserMonitor {
 /// The binary: `--fake` runs the fake backends on any OS; otherwise the real
 /// Linux backends (Linux only).
 pub fn main() -> i32 {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args = match runner::args_from_env() {
+        Ok(args) => args,
+        Err(e) => {
+            eprintln!("{e}");
+            return 2;
+        }
+    };
     if args.first().map(String::as_str) == Some("stop") {
         return stop_command(&args[1..], stopfile::default_path(), &mut |line| println!("{line}"));
     }
@@ -245,20 +256,10 @@ pub fn main() -> i32 {
     if let Some(width) = max_width {
         pixels::set_frame_width(width);
     }
-    let a = match runner::parse_args(&args) {
+    let more_usage = format!("\n{MAX_WIDTH_USAGE}\n{STOP_USAGE}");
+    let a = match runner::parsed_or_exit(CLIENT_NAME, Ok(args), &more_usage) {
         Ok(a) => a,
-        Err(e) if e == runner::USAGE => {
-            println!("{e}\n{MAX_WIDTH_USAGE}\n{STOP_USAGE}");
-            return 0;
-        }
-        Err(e) => {
-            eprintln!("{e}");
-            if e.starts_with("usage:") || e.contains("\nusage:") {
-                eprintln!("{MAX_WIDTH_USAGE}");
-                eprintln!("{STOP_USAGE}");
-            }
-            return 2;
-        }
+        Err(code) => return code,
     };
     let print = |line: String| println!("{line}");
     // A run without --text only checks the connection: it builds no screen
@@ -522,6 +523,17 @@ mod tests {
             assert!(take_max_width(s(bad)).is_err(), "{bad:?}");
         }
         assert!(MAX_WIDTH_USAGE.contains("--max-width"));
+        // Not the app's name, and not dropped either: the parser refuses it.
+        let (rest, width) = take_max_width(s(&["--private", "--max-width", "960", "gedit"])).unwrap();
+        assert_eq!(width, None);
+        assert_eq!(runner::parse_args(&rest).unwrap_err(), "--private needs a value");
+    }
+
+    #[test]
+    fn a_wrong_brain_address_is_refused_before_the_screen_opens() {
+        let a = runner::parse_args(&s(&["--brain", "ws://10.0.0.2:8765/v1/session", "--text", "hi"])).unwrap();
+        let err = run_real(&a, |line| panic!("{line}")).unwrap_err();
+        assert!(err.contains("on this machine"), "{err}");
     }
 
     #[test]

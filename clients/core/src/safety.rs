@@ -7,6 +7,10 @@ use crate::protocol::Mode;
 /// Tag put on every input event the agent posts, so the monitor can tell agent
 /// input from the user's. Same value as the Python core and the Swift client.
 pub const EVENT_TAG: i64 = 0x05C7_D1FE;
+/// Tag on the events a client reports when its input monitor stops (lost
+/// hooks, a dead monitor thread): everything stops, with `MONITOR_LOST`.
+pub const MONITOR_LOST_TAG: i64 = 0x05C7_D1FF;
+pub const MONITOR_LOST: &str = "the input monitor stopped, so Esc twice could no longer be heard";
 
 #[derive(Debug, Clone, Default)]
 pub struct KillSwitch {
@@ -97,6 +101,14 @@ impl InputArbiter {
         if e.tag == EVENT_TAG {
             return Decision::Ignore;
         }
+        if e.tag == MONITOR_LOST_TAG {
+            // Reported once: a run that already stopped keeps its reason.
+            if self.kill.stopped() {
+                return Decision::Ignore;
+            }
+            self.kill.trigger(MONITOR_LOST);
+            return Decision::KillAll;
+        }
         if let UserEventKind::KeyDown { escape: true } = e.kind {
             if self.kill.on_escape(e.t) {
                 return Decision::KillAll;
@@ -179,6 +191,25 @@ mod tests {
         assert_eq!(a.observe(key(true, 1.5), false), Decision::Ignore); // too slow: starts again
         assert_eq!(a.observe(key(true, 2.2), true), Decision::KillAll);
         assert!(a.kill.stopped());
+    }
+
+    #[test]
+    fn a_lost_monitor_stops_everything_with_its_own_reason() {
+        let lost = |t| UserEvent {
+            tag: MONITOR_LOST_TAG,
+            ..key(true, t)
+        };
+        for busy in [false, true] {
+            let mut a = InputArbiter::new();
+            assert_eq!(a.observe(lost(5.0), busy), Decision::KillAll);
+            assert_eq!(a.kill.reason(), Some(MONITOR_LOST));
+        }
+        // The user's own stop keeps its reason.
+        let mut a = InputArbiter::new();
+        a.observe(key(true, 1.0), false);
+        assert_eq!(a.observe(key(true, 1.2), false), Decision::KillAll);
+        assert_eq!(a.observe(lost(2.0), false), Decision::Ignore);
+        assert_eq!(a.kill.reason(), Some("Esc pressed twice"));
     }
 
     #[test]

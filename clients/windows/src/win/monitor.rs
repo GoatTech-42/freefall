@@ -218,7 +218,7 @@ impl Monitor {
     }
 
     /// Everything the user did since the last call. If the hook thread died,
-    /// Esc twice can no longer be seen: report it as pressed (fail-safe).
+    /// Esc twice can no longer be seen: that stops everything (fail-safe).
     pub fn drain(&self) -> Vec<UserEvent> {
         let mut events: Vec<UserEvent> = self.rx.try_iter().collect();
         if self.lost.swap(false, Ordering::SeqCst) {

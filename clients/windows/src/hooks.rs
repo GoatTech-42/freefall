@@ -12,7 +12,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 
-use freefall_client_core::safety::{UserEvent, UserEventKind};
+use freefall_client_core::safety::{MONITOR_LOST_TAG, UserEvent, UserEventKind};
 
 pub const WM_KEYDOWN: u32 = 0x0100;
 pub const WM_KEYUP: u32 = 0x0101;
@@ -91,14 +91,13 @@ pub fn shutdown_monitor(
 }
 
 /// When the hook thread dies, Esc twice can no longer be seen: the session
-/// stops as if the user pressed it (fail-safe), and the run ends.
-pub fn hooks_lost(t: f64) -> [UserEvent; 2] {
-    let esc = |t| UserEvent {
+/// stops as if the user pressed it (fail-safe), and the run says why.
+pub fn hooks_lost(t: f64) -> [UserEvent; 1] {
+    [UserEvent {
         kind: UserEventKind::KeyDown { escape: true },
-        tag: 0,
+        tag: MONITOR_LOST_TAG,
         t,
-    };
-    [esc(t), esc(t + 0.01)]
+    }]
 }
 
 /// Input that stops a typed line in drive mode: a key or button press or a
@@ -177,6 +176,11 @@ mod tests {
         let mut a = InputArbiter::new();
         let d: Vec<Decision> = hooks_lost(5.0).into_iter().map(|e| a.observe(e, false)).collect();
         assert_eq!(d.last(), Some(&Decision::KillAll), "losing the hooks stops the session");
+        assert_eq!(a.kill.reason(), Some(freefall_client_core::safety::MONITOR_LOST));
+        assert!(
+            hooks_lost(5.0).iter().all(counts_as_user_input),
+            "typing stops at it too"
+        );
     }
 
     #[test]

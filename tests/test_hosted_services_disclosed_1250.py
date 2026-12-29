@@ -175,3 +175,29 @@ def test_missing_key_points_the_apps_brain_at_settings(monkeypatch):
     from_app = str(MissingKey("anthropic", "ANTHROPIC_API_KEY"))
     assert from_app == "No key for Anthropic. Paste it in Settings > Models."
     assert "ANTHROPIC_API_KEY" not in from_app
+
+
+def test_with_only_named_hosted_a_key_saved_in_the_app_names_its_company(env):
+    # The desktop app passes the flag too. The OpenAI key of the shell is not
+    # one the user gave the app; the same key saved in the app is.
+    env.setenv("FREEFALL_APP_KEYS", "OPENROUTER_API_KEY")
+    cfg = serve_config(env, "--only-named-hosted")
+    assert (cfg.decider, cfg.stt) == ("local", "off")
+    env.setenv("FREEFALL_APP_KEYS", "OPENAI_API_KEY,OPENROUTER_API_KEY")
+    cfg = serve_config(env, "--only-named-hosted")
+    assert (cfg.decider, cfg.stt) == (HOSTED_DECIDER, HOSTED_STT)
+
+
+def test_with_only_named_hosted_the_planners_saved_key_turns_speech_into_text(env):
+    # As the app's Settings say it: DeepSeek, whatever key the shell has.
+    env.setenv("DEEPSEEK_API_KEY", "sk-ds-test-not-real")
+    env.setenv("FREEFALL_APP_KEYS", "DEEPSEEK_API_KEY")
+    seen = {}
+
+    async def fake_serve(host, port, cfg, **kw):
+        seen["cfg"] = cfg
+
+    env.setattr(server_mod, "serve", fake_serve)
+    args = cli.build_parser().parse_args(["serve", "--provider", "deepseek:deepseek-v4", "--only-named-hosted"])
+    args.func(args)
+    assert (seen["cfg"].decider, seen["cfg"].stt) == ("local", "deepseek:asr")

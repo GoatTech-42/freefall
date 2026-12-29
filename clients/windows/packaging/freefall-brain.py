@@ -8,6 +8,6 @@ unquoted & | < > or ^ in an argument ran as a command.
 
 import sys
 
-from freefall.cli import main
+from freefall.cli import entry
 
-sys.exit(main(["serve", *sys.argv[1:]]))
+sys.exit(entry(["serve", *sys.argv[1:]]))

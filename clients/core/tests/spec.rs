@@ -35,6 +35,15 @@ fn events(spec: &Value, direction: &str) -> BTreeSet<String> {
 fn keys_fit(spec: &Value, def: &str, payload: &impl serde::Serialize) {
     let v = serde_json::to_value(payload).unwrap();
     let schema = &spec["$defs"][def];
+    // What goes over the wire is this payload in its envelope, unchanged.
+    for event in schema["x-events"].as_array().into_iter().flatten() {
+        let text = encode(event.as_str().unwrap(), Some("s_1"), 1.25, 42, payload);
+        let sent: Envelope = serde_json::from_str(&text).unwrap();
+        assert_eq!(sent.kind, event.as_str().unwrap());
+        assert_eq!(sent.id.as_deref(), Some("evt_000000000000002a"));
+        assert_eq!((sent.session.as_deref(), sent.ts), (Some("s_1"), 1.25));
+        assert_eq!(sent.data, v, "{def}");
+    }
     let props: BTreeSet<&str> = schema["properties"]
         .as_object()
         .unwrap()
@@ -174,7 +183,7 @@ fn client_payloads_fit_the_spec() {
     let me = TargetBinding { pid: 1, start_time: 2 };
     let node = AxNode {
         role: "button".into(),
-        title: Some("Go".into()),
+        title: Some("Go \"次へ\"\n→".into()),
         enabled: false,
         owner: Some(me),
         rect: [1, 1, 4, 4],

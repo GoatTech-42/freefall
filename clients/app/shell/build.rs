@@ -34,6 +34,7 @@ fn main() {
         "permissions_check",
         "chatgpt_check",
         "onboarding",
+        "open_logs",
     ]);
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(app)).expect("tauri build");
 }

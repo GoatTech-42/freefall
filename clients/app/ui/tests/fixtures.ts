@@ -18,7 +18,7 @@ export const providers = [
 export const view = (over: Partial<SettingsView> = {}, s: Partial<Settings> = {}): SettingsView => ({
   settings: settings(s), recipients: ['OpenAI'], consent_covered: true, model_ready: true, key_state: 'saved', own_brain: false, speech: { state: 'service', name: 'OpenAI' }, hotkey: { state: 'global' }, talk_display: 'Ctrl+Space',
   layouts: 1, default_talk: 'ctrl+space', voice_local: false, providers, speech_models: ['parakeet:v3', 'whisper:small'],
-  stt_languages: ['', 'en', 'nl'], mic: 'fake', recording: false, ...over,
+  stt_languages: ['', 'en', 'nl'], mic: 'fake', recording: false, logs: true, ...over,
 })
 
 export const step = (name: string, over: Record<string, unknown> = {}) => ({
@@ -58,6 +58,7 @@ export function mockApi(over: Record<string, unknown> = {}) {
     historyClear: vi.fn(async () => {}),
     notes: vi.fn(async () => ({ ok: true, error: null, app: null, apps: {}, enabled: true })),
     updateCheck: vi.fn(async () => ({ status: 'up-to-date' })),
+    openLogs: vi.fn(async () => {}),
     permissionsCheck: vi.fn(async () => []),
     chatgptCheck: vi.fn(async () => 'missing'),
     onboarding: vi.fn(async () => step('agent')),

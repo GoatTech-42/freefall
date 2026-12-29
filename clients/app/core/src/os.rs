@@ -209,11 +209,24 @@ pub fn open_page(url: &'static str) -> Result<(), String> {
     if !url.starts_with("https://") {
         return Err("not a web page".into());
     }
+    hand_over(url)
+}
+
+/// Show one of the app's own folders in the file manager.
+pub fn open_folder(dir: &std::path::Path) -> Result<(), String> {
+    if !dir.is_absolute() || !dir.is_dir() {
+        return Err("there is no such folder yet".into());
+    }
+    hand_over(&dir.to_string_lossy())
+}
+
+/// The program this computer opens `what` with.
+fn hand_over(what: &str) -> Result<(), String> {
     #[cfg(windows)]
-    return freefall_windows::win::open::open(url).map(|_| ());
+    return freefall_windows::win::open::open(what).map(|_| ());
     #[cfg(target_os = "linux")]
     return std::process::Command::new("xdg-open")
-        .arg(url)
+        .arg(what)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -222,9 +235,12 @@ pub fn open_page(url: &'static str) -> Result<(), String> {
             // Reaped in the background: xdg-open may live as long as the browser.
             std::thread::spawn(move || child.wait());
         })
-        .map_err(|e| format!("could not open the browser: {e}"));
+        .map_err(|e| format!("could not open it: {e}"));
     #[cfg(not(any(windows, target_os = "linux")))]
-    Err("opening a page is not supported here".into())
+    {
+        let _ = what;
+        Err("opening it is not supported here".into())
+    }
 }
 
 #[cfg(test)]
@@ -237,6 +253,13 @@ mod tests {
         assert_eq!(p.backends.capture.displays().len(), 1);
         assert_eq!(FakeFactory.label(), "fake");
         assert!(FakeFactory.client_name().starts_with("freefall-"));
+    }
+
+    #[test]
+    fn only_a_folder_that_is_there_is_opened() {
+        for no in ["relative", "/no/such/folder", "https://example.com", file!()] {
+            assert!(open_folder(std::path::Path::new(no)).is_err(), "{no}");
+        }
     }
 
     #[cfg(target_os = "linux")]

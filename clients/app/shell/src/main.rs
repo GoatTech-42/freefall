@@ -22,6 +22,7 @@ use freefall_app_core::history::History;
 use freefall_app_core::hotkey::HotkeySupport;
 use freefall_app_core::i18n::{self, Lang};
 use freefall_app_core::keys::KeyStore;
+use freefall_app_core::log::{self, Log};
 use freefall_app_core::mic;
 use freefall_app_core::onboarding::Flow;
 use freefall_app_core::os::AppEntry;
@@ -52,6 +53,7 @@ pub(crate) struct App {
     keys: KeyStore,
     pub(crate) settings: SettingsStore,
     pub(crate) history: History,
+    pub(crate) log: Log,
     pub(crate) ptt: Arc<Ptt>,
     pub(crate) voice: Arc<Voice>,
     pub(crate) mic_label: &'static str,
@@ -164,12 +166,22 @@ struct Sink {
     settings: SettingsStore,
     history: History,
     voice: Arc<Voice>,
+    log: Log,
 }
 
 impl EventSink for Sink {
     fn task_changed(&self, task: &TaskInfo) {
         // Before the first picture is taken, and off again however the task ends.
-        task_runs(&self.app, task.state == TaskState::Running);
+        if task_runs(&self.app, task.state == TaskState::Running) {
+            let why = task.error.as_deref().map(|e| format!(": {}", log::kind(e)));
+            self.log.line(&format!(
+                "task {} ({}): {:?}{}",
+                task.id,
+                task.mode,
+                task.state,
+                why.unwrap_or_default()
+            ));
+        }
         self.history.record(task);
         let _ = self.app.emit_to(POPOVER, "task-changed", task);
         if task.state == TaskState::Failed && task.error.as_deref().is_some_and(lost_brain) {
@@ -183,7 +195,7 @@ impl EventSink for Sink {
     fn said(&self, text: &str) {
         let s = self.settings.get();
         if let Err(e) = self.voice.said(s.voice_on, s.voice_rate, text) {
-            eprintln!("spoken reply: {e}");
+            self.log.line(&format!("spoken reply: {e}"));
         }
     }
 
@@ -234,10 +246,11 @@ impl EventSink for Sink {
 /// Freefall's own windows stay out of the picture the model
 /// gets. Only then: the user can record and capture them at any other time.
 /// Windows keeps them out of every other program's capture too, until the end.
-fn task_runs(app: &AppHandle, running: bool) {
+/// False: that was known already.
+fn task_runs(app: &AppHandle, running: bool) -> bool {
     let state = app.state::<Arc<App>>();
     if state.unseen.swap(running, Ordering::SeqCst) == running {
-        return;
+        return false;
     }
     let handle = app.clone();
     on_main(app, move || {
@@ -250,6 +263,7 @@ fn task_runs(app: &AppHandle, running: bool) {
             }
         }
     });
+    true
 }
 
 /// Run `f` on the main thread, where window changes are done when it returns.
@@ -569,7 +583,7 @@ fn ensure_brain_now(app: &App, start: bool) -> BrainStatus {
     let exe = std::env::current_exe().unwrap_or_default();
     let python = brain::find_python(&exe, resource_dir().as_deref(), &|k| std::env::var(k).ok());
     // Where the brain comes from, for a bug report (a path, never a key).
-    eprintln!(
+    app.log.line(&format!(
         "brain: python {} (resource folder {})",
         python
             .as_deref()
@@ -578,7 +592,7 @@ fn ensure_brain_now(app: &App, start: bool) -> BrainStatus {
         resource_dir()
             .map(|d| d.display().to_string())
             .unwrap_or_else(|| "unknown".into())
-    );
+    ));
     let keys = app.keys.clone();
     let settings = app.settings.get();
     if !settings.auto_start_brain && !app.fake {
@@ -593,7 +607,7 @@ fn ensure_brain_now(app: &App, start: bool) -> BrainStatus {
     app.bridge.set_owner(brain.owner());
     app.bridge.set_brain_url(brain.url());
     if let Some(note) = brain.moved_note() {
-        eprintln!("brain: {note}");
+        app.log.line(&format!("brain: {note}"));
     }
     status
 }
@@ -620,17 +634,18 @@ fn normal_window(w: &tauri::WebviewWindow) {
 }
 
 pub(crate) fn show_popover(app: &AppHandle) {
+    // A second start can ask for the window before this one has its state.
+    let log = app.try_state::<Arc<App>>().map(|a| a.log.clone()).unwrap_or_default();
     match app.get_webview_window(POPOVER) {
         Some(w) => {
             let _ = w.unminimize();
             let shown = w.show();
             let _ = w.set_focus();
-            eprintln!("popover: show -> {shown:?}, visible = {:?}", w.is_visible());
+            if shown.is_err() || !w.is_visible().unwrap_or(true) {
+                log.line(&format!("the window did not show: {shown:?}"));
+            }
         }
-        None => eprintln!(
-            "popover: no window with label {POPOVER}; windows: {:?}",
-            app.webview_windows().keys().collect::<Vec<_>>()
-        ),
+        None => log.line("there is no window to show"),
     }
 }
 
@@ -719,6 +734,7 @@ fn main() {
             extra::update_check,
             extra::permissions_check,
             extra::chatgpt_check,
+            extra::open_logs,
             extra::onboarding
         ])
         .setup(move |tauri_app| {
@@ -739,6 +755,11 @@ fn main() {
                 (Some(dir), false) => (SettingsStore::open(dir), History::open(dir)),
                 _ => (SettingsStore::memory(), History::memory()),
             };
+            let log = match tauri_app.path().app_local_data_dir() {
+                Ok(dir) if !fake => Log::open(&dir.join("logs")),
+                _ => Log::default(),
+            };
+            log.line(&format!("Freefall {} starts", env!("CARGO_PKG_VERSION")));
             let (microphone, speaker): (Box<dyn mic::Microphone>, Box<dyn speech::Speaker>) = if fake {
                 (
                     Box::new(mic::ToneMic::default()),
@@ -760,17 +781,19 @@ fn main() {
                     settings: settings.clone(),
                     history: history.clone(),
                     voice: voice.clone(),
+                    log: log.clone(),
                 }),
             );
             let state = Arc::new(App {
                 lang,
                 fake,
-                brain: Mutex::new(BrainManager::new(&url)?),
+                brain: Mutex::new(BrainManager::new(&url)?.with_log(log.clone())),
                 ptt: Arc::new(Ptt::new(bridge.clone(), microphone)),
                 bridge,
                 keys: if fake { KeyStore::memory() } else { KeyStore::os() },
                 settings,
                 history,
+                log,
                 voice,
                 mic_label,
                 context: Mutex::new(("dry-run".into(), None)),

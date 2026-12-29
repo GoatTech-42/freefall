@@ -17,6 +17,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::keys::Secret;
+use crate::log::{self, Log};
 use crate::owner::{OwnerToken, TOKEN_ENV};
 use freefall_client_core::owner;
 
@@ -109,7 +110,7 @@ pub struct StartedBrain {
 }
 
 impl StartedBrain {
-    pub fn start(mut cmd: Command, addr: SocketAddr, wait: Duration) -> Result<Self, String> {
+    pub fn start(mut cmd: Command, addr: SocketAddr, wait: Duration, log: &Log) -> Result<Self, String> {
         let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -120,10 +121,10 @@ impl StartedBrain {
         let output = Arc::new(Mutex::new(Vec::new()));
         let mut readers = Vec::new();
         if let Some(out) = child.stdout.take() {
-            readers.push(read_lines(out, output.clone()));
+            readers.push(read_lines(out, output.clone(), log));
         }
         if let Some(err) = child.stderr.take() {
-            readers.push(read_lines(err, output.clone()));
+            readers.push(read_lines(err, output.clone(), log));
         }
         let mut brain = StartedBrain { child, output, readers };
         let start = Instant::now();
@@ -191,13 +192,15 @@ impl Drop for StartedBrain {
     }
 }
 
-fn read_lines(stream: impl Read + Send + 'static, output: Arc<Mutex<Vec<String>>>) -> JoinHandle<()> {
+fn read_lines(stream: impl Read + Send + 'static, output: Arc<Mutex<Vec<String>>>, log: &Log) -> JoinHandle<()> {
+    let mut kept = log.brain();
     std::thread::spawn(move || {
         let mut reader = BufReader::new(stream);
         let mut buf = Vec::new();
         while matches!(reader.read_until(b'\n', &mut buf), Ok(n) if n > 0) {
             let line = String::from_utf8_lossy(&buf).trim_end().to_string();
             buf.clear();
+            kept.read(&line);
             let mut lines = output.lock().unwrap_or_else(|e| e.into_inner());
             lines.push(line);
             if lines.len() > KEEP_LINES {
@@ -238,6 +241,7 @@ pub struct BrainManager {
     owner: Option<OwnerToken>,
     /// Said when the asked port was held by another program and the brain moved.
     moved: Option<String>,
+    log: Log,
 }
 
 impl BrainManager {
@@ -250,7 +254,24 @@ impl BrainManager {
             last_error: None,
             owner: None,
             moved: None,
+            log: Log::default(),
         })
+    }
+
+    /// Starts and ends of the brain go to `log`.
+    pub fn with_log(mut self, log: Log) -> Self {
+        self.log = log;
+        self
+    }
+
+    /// The brain this app started has ended by itself: remember why.
+    fn look(&mut self) {
+        if let Some(why) = self.started.as_mut().and_then(StartedBrain::exited) {
+            self.started = None;
+            // Up to its own output, which can hold anything.
+            self.log.line(why.split(" Its output:").next().unwrap_or_default());
+            self.last_error = Some(why);
+        }
     }
 
     /// The owner token, while the brain this app started is the one answering.
@@ -271,12 +292,7 @@ impl BrainManager {
         extra: &[String],
         wait: Duration,
     ) -> BrainStatus {
-        if let Some(b) = self.started.as_mut() {
-            if let Some(why) = b.exited() {
-                self.started = None;
-                self.last_error = Some(why);
-            }
-        }
+        self.look();
         // What holds the address (the client core's probe, as the command-line
         // clients): a Freefall brain is used; another program is not talked to,
         // and our brain starts on the next free port instead.
@@ -313,8 +329,10 @@ impl BrainManager {
             Ok(t) => t,
             Err(e) => return self.down(&e),
         };
-        match StartedBrain::start(command(python, self.addr, &env, extra, Some(&token)), self.addr, wait) {
+        let cmd = command(python, self.addr, &env, extra, Some(&token));
+        match StartedBrain::start(cmd, self.addr, wait, &self.log) {
             Ok(b) => {
+                self.log.line(&format!("the brain answers on {}", self.addr));
                 self.started = Some(b);
                 self.owner = Some(token);
                 self.last_error = None;
@@ -326,12 +344,7 @@ impl BrainManager {
 
     /// A passive check (no start): is something answering now?
     pub fn status(&mut self) -> BrainStatus {
-        if let Some(b) = self.started.as_mut() {
-            if let Some(why) = b.exited() {
-                self.started = None;
-                self.last_error = Some(why);
-            }
-        }
+        self.look();
         match owner::listener(self.addr, PROBE_WAIT) {
             owner::Listener::Freefall => {
                 if self.started.is_some() {
@@ -358,6 +371,7 @@ impl BrainManager {
     }
 
     fn down(&mut self, detail: &str) -> BrainStatus {
+        self.log.line(&format!("no brain: {}", log::kind(detail)));
         self.last_error = Some(detail.to_string());
         BrainStatus::Disconnected {
             detail: detail.to_string(),
@@ -531,7 +545,9 @@ mod tests {
     fn a_missing_program_names_only_the_program() {
         let env = vec![("OPENAI_API_KEY".to_string(), Secret::new("<KEY>"))];
         let cmd = command(Path::new("freefall-no-such-python"), free_addr(), &env, &[], None);
-        let err = StartedBrain::start(cmd, free_addr(), START_WAIT).err().unwrap();
+        let err = StartedBrain::start(cmd, free_addr(), START_WAIT, &Log::default())
+            .err()
+            .unwrap();
         assert!(
             err.starts_with("cannot start the brain (freefall-no-such-python):"),
             "{err}"
@@ -550,7 +566,7 @@ mod tests {
     #[test]
     fn a_brain_that_exits_at_once_reports_its_output() {
         let addr = free_addr();
-        let err = StartedBrain::start(sh("echo oops >&2; exit 3"), addr, START_WAIT)
+        let err = StartedBrain::start(sh("echo oops >&2; exit 3"), addr, START_WAIT, &Log::default())
             .err()
             .unwrap();
         assert!(
@@ -564,9 +580,14 @@ mod tests {
     #[test]
     fn a_silent_brain_is_stopped_after_the_wait() {
         let t = Instant::now();
-        let err = StartedBrain::start(sh("exec sleep 30"), free_addr(), Duration::from_millis(400))
-            .err()
-            .unwrap();
+        let err = StartedBrain::start(
+            sh("exec sleep 30"),
+            free_addr(),
+            Duration::from_millis(400),
+            &Log::default(),
+        )
+        .err()
+        .unwrap();
         assert!(
             err.contains("did not listen") && err.ends_with("It printed nothing."),
             "{err}"
@@ -587,8 +608,13 @@ mod tests {
     #[test]
     fn a_started_brain_is_reported_and_stopped_on_shutdown() {
         let addr = free_addr();
-        let mut b =
-            StartedBrain::start(listener_script(addr, "time.sleep(60)"), addr, Duration::from_secs(20)).unwrap();
+        let mut b = StartedBrain::start(
+            listener_script(addr, "time.sleep(60)"),
+            addr,
+            Duration::from_secs(20),
+            &Log::default(),
+        )
+        .unwrap();
         assert!(b.exited().is_none());
         drop(b);
         assert!(!listening(addr));
@@ -605,6 +631,7 @@ mod tests {
             ),
             addr,
             Duration::from_secs(20),
+            &Log::default(),
         )
         .unwrap();
         let deadline = Instant::now() + Duration::from_secs(20);

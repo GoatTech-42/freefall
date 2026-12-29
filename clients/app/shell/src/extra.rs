@@ -42,6 +42,8 @@ pub struct SettingsView {
     stt_languages: [&'static str; 13],
     mic: &'static str,
     recording: bool,
+    /// There is a log folder to open.
+    logs: bool,
 }
 
 pub fn view(app: &App) -> SettingsView {
@@ -66,6 +68,7 @@ pub fn view(app: &App) -> SettingsView {
         stt_languages: models::STT_LANGUAGES,
         mic: app.mic_label,
         recording: app.ptt.recording(),
+        logs: app.log.dir().is_some(),
         settings: s,
     }
 }
@@ -211,7 +214,7 @@ pub fn register_talk(handle: &AppHandle, app: &Arc<App>) {
         std::thread::spawn(move || match event.state() {
             ShortcutState::Pressed => {
                 if let Err(e) = press(&app) {
-                    eprintln!("talk key: {}", e.code);
+                    app.log.line(&format!("talk key: {}", e.code));
                     // Nobody may be looking at the window: say what is missing where it can be fixed.
                     if matches!(e.code, "no_key" | "consent" | "pick_app" | "no_speech") {
                         crate::show_popover(&shown);
@@ -325,6 +328,7 @@ use freefall_app_core::brain_cli::{NotesAction, NotesAnswer};
 use freefall_app_core::chatgpt::SignIn;
 use freefall_app_core::history::Entry;
 use freefall_app_core::onboarding::{Facts, Flow};
+use freefall_app_core::os;
 use freefall_app_core::permissions::{self, Row};
 
 #[tauri::command]
@@ -365,6 +369,11 @@ pub async fn update_check(app: State<'_, Arc<App>>) -> Result<Value, String> {
     tauri::async_runtime::spawn_blocking(move || cli(&app)?.update_check())
         .await
         .map_err(|e| e.to_string())?
+}
+
+#[tauri::command(async)]
+pub fn open_logs(app: State<'_, Arc<App>>) -> Result<(), String> {
+    os::open_folder(&app.log.dir().ok_or("there is no log")?)
 }
 
 #[tauri::command]

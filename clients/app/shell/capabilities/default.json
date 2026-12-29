@@ -38,6 +38,7 @@
     "allow-update-check",
     "allow-permissions-check",
     "allow-chatgpt-check",
-    "allow-onboarding"
+    "allow-onboarding",
+    "allow-open-logs"
   ]
 }

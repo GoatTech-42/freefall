@@ -6,6 +6,7 @@
 //!   brain with the OS backend for this platform (or the fakes).
 //! - [`keys`]: provider keys in the OS credential store, handed to the brain
 //!   only as environment.
+//! - [`log`]: a small log for problem reports, without anything the user typed or asked.
 //! - [`overlay`]: the companion overlay and confirm pill model.
 //! - [`i18n`]: Dutch and English strings.
 
@@ -19,6 +20,7 @@ pub mod history;
 pub mod hotkey;
 pub mod i18n;
 pub mod keys;
+pub mod log;
 pub mod mic;
 pub mod models;
 pub mod onboarding;

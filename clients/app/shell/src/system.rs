@@ -19,7 +19,7 @@ pub fn apply(app: &Arc<App>, before: &Settings, after: &Settings) {
         auto.disable()
     };
     if let Err(e) = result {
-        eprintln!("launch at login: {e}");
+        app.log.line(&format!("launch at login: {e}"));
         // The setting must say what is true.
         let actual = auto.is_enabled();
         let _ = app.settings.update(|s| s.launch_at_login = actual);

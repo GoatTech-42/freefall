@@ -75,6 +75,13 @@ function allowDrive() {
   askDrive.value = false
   void set({ drive_consent: true })
 }
+async function openLogs() {
+  try {
+    await props.api.openLogs()
+  } catch (e) {
+    problem.value = format('general.logs.failed', { why: String(e) })
+  }
+}
 async function checkUpdate() {
   update.value = t('update.checking')
   try {
@@ -156,6 +163,10 @@ async function checkUpdate() {
           <span class="mute sm" role="status" data-testid="update-status">{{ update }}</span>
         </div>
         <div class="fld"><button type="button" class="btn" data-testid="setup-again" @click="emit('setup')">{{ t('general.onboarding') }}</button></div>
+        <div v-if="view.logs" class="fld">
+          <button type="button" class="btn" data-testid="open-logs" @click="openLogs">{{ t('general.logs') }}</button>
+          <p class="mute sm gap-ts">{{ t('general.logs.hint') }}</p>
+        </div>
       </template>
     </div>
   </div>

@@ -132,6 +132,8 @@ export interface SettingsView {
   stt_languages: string[]
   mic: string
   recording: boolean
+  /** There is a log folder to open. */
+  logs: boolean
 }
 
 export type SpeechRuntime = { state: 'ready' } | { state: 'needs-runtime' } | { state: 'unavailable' }

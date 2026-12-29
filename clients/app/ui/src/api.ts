@@ -40,6 +40,7 @@ export const api = {
   notes: (action: 'list' | 'add' | 'remove', appName?: string, note?: string) =>
     invoke<NotesAnswer>('notes', { action, appName: appName ?? null, note: note ?? null }),
   updateCheck: () => invoke<{ status: string; version?: string; error?: string }>('update_check'),
+  openLogs: () => invoke<void>('open_logs'),
   permissionsCheck: () => invoke<PermissionRow[]>('permissions_check'),
   chatgptCheck: () => invoke<ChatgptSignIn>('chatgpt_check'),
   onboarding: (action: 'state' | 'next' | 'back' | 'later' | 'restart') => invoke<OnboardingView>('onboarding', { action }),

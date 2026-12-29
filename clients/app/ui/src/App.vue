@@ -8,6 +8,7 @@ import SettingsPage from './components/SettingsView.vue'
 import TitleBar from './components/TitleBar.vue'
 import { thread } from './history'
 import { format, langFromLocale, setLang, t } from './i18n'
+import { patient } from './patient'
 import type { AppError, BrainStatus, HistoryEntry, ModeName, OverlayModel, SettingsTab, SettingsView, TaskInfo } from './types'
 
 // The API is injectable so the tests run without Tauri.
@@ -89,14 +90,8 @@ function applyView(v: SettingsView) {
   if ((mode.value === 'drive' && !v.settings.drive_consent) || (scripted.value && acts)) mode.value = 'dry-run'
 }
 async function loadSettings(tries = 1) {
-  for (let i = 0; i < tries && !gone; i++) {
-    try {
-      applyView(await props.api.settingsGet())
-      return
-    } catch {
-      await new Promise((r) => setTimeout(r, 150 * (i + 1)))
-    }
-  }
+  const v = await patient(() => props.api.settingsGet(), () => gone, tries)
+  if (v) applyView(v)
 }
 
 async function refused(e: AppError) {
@@ -210,6 +205,11 @@ async function cleared() {
   live.value = live.value.filter((x) => x.state === 'running')
   await loadHistory()
 }
+/** One task of History is gone; this run's own copy of it goes too. */
+async function forgotten(uid: string) {
+  live.value = live.value.filter((x) => `${run.value}-${x.id}` !== uid)
+  await loadHistory()
+}
 const DAY = 24 * 3600_000
 /** The daily check, when it is on: at the start and while the app stays open. */
 async function daily() {
@@ -282,17 +282,12 @@ onMounted(async () => {
     }),
   )
   // The webview's language is the display language of the system.
-  for (let i = 0; i < 6 && !gone; i++) {
-    try {
-      const boot = await props.api.boot(navigator.language)
-      setLang(boot.lang ?? langFromLocale(navigator.language))
-      modes.value = boot.modes
-      brain.value = boot.brain
-      run.value = boot.run
-      break
-    } catch {
-      await new Promise((r) => setTimeout(r, 150 * (i + 1)))
-    }
+  const boot = await patient(() => props.api.boot(navigator.language), () => gone)
+  if (boot) {
+    setLang(boot.lang ?? langFromLocale(navigator.language))
+    modes.value = boot.modes
+    brain.value = boot.brain
+    run.value = boot.run
   }
   try {
     for (const x of await props.api.listTasks()) if (!live.value.some((l) => l.id === x.id)) upsert(x)
@@ -324,7 +319,7 @@ onBeforeUnmount(() => {
     </template>
     <HistoryView
       v-else-if="page === 'history'" :api="props.api" :can-run="!gate" :can-act="!scripted" :tasks="live" :run="run" @stop="stop" @back="page = before" @again="again" @act="act"
-      @settings="settings" @cleared="cleared"
+      @settings="settings" @cleared="cleared" @forgotten="forgotten"
     />
     <SettingsPage
       v-else-if="page === 'settings'" v-model:tab="tab" :api="props.api" :view="view" @changed="applyView" @back="leave"

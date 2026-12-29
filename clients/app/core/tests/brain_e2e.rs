@@ -246,7 +246,12 @@ fn the_launcher_starts_the_brain_on_loopback_and_stops_it_on_shutdown() {
         let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         m = BrainManager::new(&format!("ws://127.0.0.1:{port}/v1/session")).unwrap();
         // The key store is read only because a brain is started, and only as environment.
-        status = m.ensure(Some(std::path::Path::new(&py)), || keys.brain_env(), &[], START_WAIT);
+        status = m.ensure(
+            Some(std::path::Path::new(&py)),
+            || keys.brain_env(None),
+            &[],
+            START_WAIT,
+        );
         tries += 1;
         if status != BrainStatus::Connected || tries >= 5 {
             break;

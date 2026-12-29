@@ -5,9 +5,13 @@ import { format, langFromLocale, setLang, t } from '../i18n'
 import type { SettingsTab, SettingsView } from '../types'
 import Icon from './Icon.vue'
 import ModelSettings from './ModelSettings.vue'
+import DisplaySettings from './DisplaySettings.vue'
+import HiddenApps from './HiddenApps.vue'
+import MoreGroup from './MoreGroup.vue'
 import NotesPanel from './NotesPanel.vue'
 import SelectMenu from './SelectMenu.vue'
 import ShareFacts from './ShareFacts.vue'
+import ShortcutField from './ShortcutField.vue'
 import SwitchRow from './SwitchRow.vue'
 import TitleBar from './TitleBar.vue'
 import VoiceSettings from './VoiceSettings.vue'
@@ -35,7 +39,8 @@ function changed(v: SettingsView) {
   problem.value = ''
   emit('changed', v)
 }
-const failed = (why: string) => (problem.value = format('settings.failed', { why }))
+const CODES = ['shortcut_reserved', 'shortcut_double', 'shortcut_unknown']
+const failed = (why: string) => (problem.value = format('settings.failed', { why: CODES.includes(why) ? t('settings.why.' + why) : why }))
 async function set(patch: Record<string, unknown>) {
   said.value = ''
   try {
@@ -74,6 +79,13 @@ function drive(on: boolean) {
 function allowDrive() {
   askDrive.value = false
   void set({ drive_consent: true })
+}
+async function openLogs() {
+  try {
+    await props.api.openLogs()
+  } catch (e) {
+    problem.value = format('general.logs.failed', { why: String(e) })
+  }
 }
 async function checkUpdate() {
   update.value = t('update.checking')
@@ -117,6 +129,20 @@ async function checkUpdate() {
         <div class="grp panel">
           <SwitchRow data-testid="brain-auto" :on="view.settings.auto_start_brain" :label="t('brain.auto')" :hint="t('brain.auto.hint')" @toggle="(v) => set({ auto_start_brain: v })" />
         </div>
+        <DisplaySettings :api="api" :display="view.settings.display" @set="(v) => set({ display: v })" />
+        <!-- Wayland has no shortcuts for apps. -->
+        <MoreGroup v-if="view.hotkey.state !== 'wayland'" :active="!!(view.settings.open_shortcut || view.settings.stop_shortcut)">
+          <div class="grp panel">
+            <ShortcutField
+              data-testid="open-shortcut" :label="t('shortcut.open')" :hint="t('shortcut.open.hint')" :combo="view.settings.open_shortcut" :failed="view.shortcut_errors.open"
+              @set="(v) => set({ open_shortcut: v })"
+            />
+            <ShortcutField
+              data-testid="stop-shortcut" :label="t('shortcut.stop')" :hint="t('shortcut.stop.hint')" :combo="view.settings.stop_shortcut" :failed="view.shortcut_errors.stop"
+              @set="(v) => set({ stop_shortcut: v })"
+            />
+          </div>
+        </MoreGroup>
       </template>
 
       <template v-else-if="tab === 'privacy'">
@@ -128,6 +154,9 @@ async function checkUpdate() {
         <h2 class="grph">{{ t('history.title') }}</h2>
         <p class="mute sm">{{ t('privacy.history.hint') }}</p>
         <button type="button" class="btn gap-tm" data-testid="open-history" @click="emit('history')">{{ t('privacy.history') }}</button>
+        <MoreGroup :active="!!view.settings.hidden_apps.length">
+          <HiddenApps :api="api" :apps="view.settings.hidden_apps" @set="(v) => set({ hidden_apps: v })" />
+        </MoreGroup>
       </template>
 
       <template v-else>
@@ -147,6 +176,13 @@ async function checkUpdate() {
             :options="[{ id: '', label: t('general.language.os') }, { id: 'en', label: 'English' }, { id: 'nl', label: 'Nederlands' }]" @update:model-value="(v) => set({ language: v })"
           />
         </div>
+        <div class="fld">
+          <span class="lb">{{ t('theme.title') }}</span>
+          <SelectMenu
+            data-testid="theme" :name="t('theme.title')" :model-value="view.settings.theme"
+            :options="[{ id: '', label: t('theme.system') }, { id: 'light', label: t('theme.light') }, { id: 'dark', label: t('theme.dark') }]" @update:model-value="(v) => set({ theme: v })"
+          />
+        </div>
         <div class="grp panel">
           <SwitchRow data-testid="login" :on="view.settings.launch_at_login" :label="t('general.login')" @toggle="(v) => set({ launch_at_login: v })" />
           <SwitchRow data-testid="update-daily" :on="view.settings.update_daily" :label="t('general.update_daily')" @toggle="(v) => set({ update_daily: v })" />
@@ -156,6 +192,10 @@ async function checkUpdate() {
           <span class="mute sm" role="status" data-testid="update-status">{{ update }}</span>
         </div>
         <div class="fld"><button type="button" class="btn" data-testid="setup-again" @click="emit('setup')">{{ t('general.onboarding') }}</button></div>
+        <MoreGroup v-if="view.logs">
+          <button type="button" class="btn" data-testid="open-logs" @click="openLogs">{{ t('general.logs') }}</button>
+          <p class="mute sm gap-ts">{{ t('general.logs.hint') }}</p>
+        </MoreGroup>
       </template>
     </div>
   </div>

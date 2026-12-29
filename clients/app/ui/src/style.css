@@ -191,6 +191,11 @@ body:has(.overlay) { background: transparent; }
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+/* A question longer than one line is shown whole, with the buttons under it. */
+.pill.long { flex-wrap: wrap; border-radius: 22px; }
+.pill.long .pill-content { flex-basis: calc(100% - 46px); }
+.pill.long .summary { white-space: normal; overflow-wrap: anywhere; max-height: 170px; overflow-y: auto; }
+.pill.long .buttons { margin-left: auto; padding-left: 0; border-left: 0; }
 .pill .pill-sub { margin: 2px 0 0; font-size: 11.5px; }
 .pill .buttons {
   display: flex;
@@ -217,4 +222,13 @@ body:has(.overlay) { background: transparent; }
 }
 .pill-now:hover:not(:disabled) {
   background: var(--accent-soft);
+}
+
+/* High contrast (see app.css). The drawings on the screen keep their colour. */
+@media (forced-colors: active) {
+  button:focus-visible { outline-color: Highlight; }
+  .orb { forced-color-adjust: none; background: Highlight; }
+  .pill, .companion { border-color: CanvasText; }
+  .pill-now { forced-color-adjust: none; background: Highlight; color: HighlightText; }
+  .pill-now:disabled { background: Canvas; color: GrayText; opacity: 1; }
 }

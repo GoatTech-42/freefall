@@ -1,9 +1,9 @@
 import type { Provider } from './types'
 
 // The order people see: the ones that need a key first.
-const ORDER = ['anthropic', 'openai', 'gemini', 'openrouter', 'deepseek', 'chatgpt', 'local', 'demo']
+const ORDER = ['anthropic', 'openai', 'gemini', 'openrouter', 'deepseek', 'chatgpt', 'local', 'server', 'demo']
 /** Providers with a few words beside their name (`provider.<id>.note`). */
-export const NOTED = ['openrouter', 'chatgpt', 'local', 'demo']
+export const NOTED = ['openrouter', 'chatgpt', 'local', 'server', 'demo']
 
 const rank = (id: string) => (ORDER.indexOf(id) + 1 || ORDER.length + 1)
 

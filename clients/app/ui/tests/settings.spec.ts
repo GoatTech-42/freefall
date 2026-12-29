@@ -1,10 +1,13 @@
 import { flushPromises, mount } from '@vue/test-utils'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import HistoryView from '../src/components/HistoryView.vue'
+import ModelField from '../src/components/ModelField.vue'
+import ModelSettings from '../src/components/ModelSettings.vue'
+import MicSettings from '../src/components/MicSettings.vue'
 import SettingsView from '../src/components/SettingsView.vue'
 import { setLang } from '../src/i18n'
-import type { HistoryEntry, SettingsTab } from '../src/types'
-import { mockApi, view } from './fixtures'
+import type { HistoryEntry, Provider, SettingsTab } from '../src/types'
+import { mockApi, view, settings } from './fixtures'
 
 beforeEach(() => setLang('en'))
 
@@ -21,6 +24,66 @@ describe('SettingsView', () => {
     expect(back.find('svg').exists()).toBe(true)
     await back.trigger('click')
     expect(w.emitted('back')).toHaveLength(1)
+    w.unmount()
+  })
+  it('opens the log folder, says why when it does not, and has no button without a log', async () => {
+    const { api, w } = mountIt('general')
+    await w.get('[data-testid="more"]').trigger('click')
+    await w.get('[data-testid="open-logs"]').trigger('click')
+    expect(api.openLogs).toHaveBeenCalledOnce()
+    w.unmount()
+    const broken = mountIt('general', { openLogs: vi.fn(async () => { throw 'there is no such folder yet' }) })
+    await broken.w.get('[data-testid="more"]').trigger('click')
+    await broken.w.get('[data-testid="open-logs"]').trigger('click')
+    await flushPromises()
+    expect(broken.w.text()).toContain('The folder was not opened: there is no such folder yet')
+    broken.w.unmount()
+    const none = mountIt('general', {}, { ...view(), logs: false })
+    expect(none.w.find('[data-testid="more"]').exists()).toBe(false)
+    none.w.unmount()
+  })
+  it('offers the display to share only when there is a choice', async () => {
+    const one = { id: 1, name: 'DELL', primary: true, bounds: [0, 0, 1, 1], key: 'a' }
+    const two = { id: 2, name: 'LG TV', primary: false, bounds: [1, 0, 1, 1], key: 'b' }
+    const show = async (list: unknown[], display = '') => {
+      const m = mountIt('control', { listDisplays: vi.fn(async () => list) }, view({}, { display }))
+      await flushPromises()
+      return m
+    }
+    const alone = await show([one])
+    expect(alone.w.find('[data-testid="display"]').exists()).toBe(false)
+    alone.w.unmount()
+    const { api, w } = await show([one, two])
+    expect(w.get('[data-testid="display"]').text()).toBe('Main display')
+    await w.get('[data-testid="display"]').trigger('click')
+    await w.get('[data-option="b"]').trigger('click')
+    expect(api.settingsSet).toHaveBeenCalledWith({ display: 'b' })
+    w.unmount()
+    const away = await show([one], 'b')
+    expect(away.w.get('[data-testid="display"]').text()).toBe('A display that is not connected')
+    away.w.unmount()
+  })
+  it('hides an app from the model, and shows it again', async () => {
+    const { api, w } = mountIt('privacy')
+    await w.get('[data-testid="more"]').trigger('click')
+    await w.get('[data-testid="hidden-add"]').trigger('click')
+    await flushPromises()
+    const app = w.get('[data-app]').attributes('data-app')!
+    await w.get('[data-app]').trigger('click')
+    expect(api.settingsSet).toHaveBeenLastCalledWith({ hidden_apps: [app] })
+    await w.setProps({ view: view({ settings: settings({ hidden_apps: [app, 'other'] }) }) })
+    expect(w.findAll('[data-hidden]')).toHaveLength(2)
+    await w.get(`[data-hidden="${app}"] button`).trigger('click')
+    expect(api.settingsSet).toHaveBeenLastCalledWith({ hidden_apps: ['other'] })
+    w.unmount()
+  })
+  it('the theme is the one of the system unless chosen', async () => {
+    const { api, w } = mountIt('general')
+    const theme = w.get('[data-testid="theme"]')
+    expect(theme.text()).toBe('Same as the system')
+    await theme.trigger('click')
+    await w.get('[data-option="dark"]').trigger('click')
+    expect(api.settingsSet).toHaveBeenCalledWith({ theme: 'dark' })
     w.unmount()
   })
   it('picks the home layout, One box unless changed', async () => {
@@ -96,6 +159,37 @@ describe('SettingsView', () => {
     window.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', ctrlKey: true, shiftKey: true, cancelable: true }))
     await flushPromises()
     expect(api.settingsSet).toHaveBeenCalledWith({ talk_shortcut: 'ctrl+shift+space' })
+    w.unmount()
+  })
+  it('the extra shortcuts wait closed under More, and one in use is never hidden', async () => {
+    const { api, w } = mountIt('control')
+    expect(w.find('[data-testid="stop-shortcut"]').exists()).toBe(false)
+    await w.get('[data-testid="more"]').trigger('click')
+    const stop = w.get('[data-testid="stop-shortcut"]')
+    expect(stop.find('[data-act="off"]').exists()).toBe(false)
+    await stop.get('[data-act="record"]').trigger('click')
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 's', ctrlKey: true, altKey: true }))
+    await flushPromises()
+    expect(api.settingsSet).toHaveBeenCalledWith({ stop_shortcut: 'ctrl+alt+s' })
+    w.unmount()
+    const used = mountIt('control', {}, view({ shortcut_errors: { open: 'in use' } }, { open_shortcut: 'ctrl+alt+f' }))
+    const open = used.w.get('[data-testid="open-shortcut"]')
+    expect(open.text()).toContain('Ctrl')
+    expect(open.get('[role="alert"]').text()).toContain('in use')
+    await open.get('[data-act="off"]').trigger('click')
+    expect(used.api.settingsSet).toHaveBeenCalledWith({ open_shortcut: '' })
+    used.w.unmount()
+    const wayland = mountIt('control', {}, view({ hotkey: { state: 'wayland' } }))
+    expect(wayland.w.find('[data-testid="more"]').exists()).toBe(false)
+    wayland.w.unmount()
+  })
+  it('a shortcut that is taken is said in words', async () => {
+    const { w } = mountIt('control', { settingsSet: vi.fn(async () => { throw 'shortcut_double' }) })
+    await w.get('[data-testid="more"]').trigger('click')
+    await w.get('[data-testid="open-shortcut"] [data-act="record"]').trigger('click')
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', ctrlKey: true }))
+    await flushPromises()
+    expect(w.get('[data-testid="settings-problem"]').text()).toBe('Not saved: Freefall already uses that shortcut. Choose another.')
     w.unmount()
   })
   it('Esc cancels recording and changes nothing', async () => {
@@ -250,6 +344,154 @@ describe('SettingsView', () => {
   })
 })
 
+describe('an own server', () => {
+  const mountModel = (v = view(), over: Record<string, unknown> = {}) => {
+    const m = mockApi(over)
+    return { ...m, w: mount(ModelSettings, { props: { api: m.api, view: v }, attachTo: document.body }) }
+  }
+  it('is used only once its address and model are given', async () => {
+    const { api, w } = mountModel()
+    await w.get('[data-testid="provider"]').trigger('click')
+    await w.get('[data-provider="server"]').trigger('click')
+    expect(api.settingsSet).not.toHaveBeenCalled()
+    expect(w.find('#model').exists()).toBe(false)
+    await w.get('#server-url').setValue(' https://ai.example.com/v1 ')
+    await w.get('#server-model').setValue('qwen3-vl')
+    await w.get('#server-key').setValue('<OWN_KEY>')
+    await w.get('[data-testid="server"]').trigger('submit')
+    await flushPromises()
+    expect(api.serverSet).toHaveBeenCalledWith('https://ai.example.com/v1', 'qwen3-vl', '<OWN_KEY>')
+    expect(w.emitted('changed')).toHaveLength(1)
+    expect((w.get('#server-key').element as HTMLInputElement).value).toBe('')
+    w.unmount()
+  })
+  it('says what is wrong with an address, and puts the focus there', async () => {
+    const { w } = mountModel(view({}, { provider: 'server', server_url: 'http://a.b', model: 'm' }), { serverSet: vi.fn(async () => { throw 'open_address' }) })
+    await w.get('[data-testid="server"]').trigger('submit')
+    await flushPromises()
+    expect(w.get('#server-problem').text()).toContain('Use https')
+    expect(document.activeElement?.id).toBe('server-url')
+    w.unmount()
+  })
+  it('a new address says that the saved key goes', async () => {
+    const { w } = mountModel(view({ server_key: true }, { provider: 'server', server_url: 'https://a.example', model: 'm' }))
+    expect(w.find('[data-testid="server-key-saved"]').exists()).toBe(true)
+    await w.get('#server-url').setValue('https://b.example')
+    expect(w.find('[data-testid="server-key-saved"]').exists()).toBe(false)
+    expect(w.text()).toContain('A new address removes the key')
+    w.unmount()
+  })
+})
+
+describe('ModelField', () => {
+  const local = { id: 'local', name: 'Local', vendor: 'ollama', key_account: null, default_model: 'qwen2.5vl:7b', key_page: null }
+  const mountField = async (provider: Provider, model: string, over: Record<string, unknown> = {}) => {
+    const m = mockApi(over)
+    const w = mount(ModelField, { props: { api: m.api, provider, model }, attachTo: document.body })
+    await flushPromises()
+    return { ...m, w }
+  }
+  it('lists the installed models, and another can still be typed', async () => {
+    const { w } = await mountField(local, '', { providerModels: vi.fn(async () => ['llava:13b', 'qwen2.5vl:7b']) })
+    expect(w.find('#model').exists()).toBe(false)
+    await w.get('[data-testid="model-choice"]').trigger('click')
+    expect(w.findAll('[role^="menuitem"]').map((o) => o.text())).toEqual(['Default (qwen2.5vl:7b)', 'llava:13b', 'qwen2.5vl:7b', 'Another model'])
+    await w.get('[data-option="llava:13b"]').trigger('click')
+    expect(w.emitted('set')).toEqual([['llava:13b']])
+    await w.get('[data-testid="model-choice"]').trigger('click')
+    await w.get('[data-option=" other"]').trigger('click')
+    await w.get('#model').setValue(' mine:1b ')
+    expect(w.emitted('set')!.at(-1)).toEqual(['mine:1b'])
+    w.unmount()
+  })
+  it('a typed model that is not in the list stays visible', async () => {
+    const { w } = await mountField(local, 'mine:1b', { providerModels: vi.fn(async () => ['llava:13b']) })
+    expect((w.get('#model').element as HTMLInputElement).value).toBe('mine:1b')
+    expect(w.get('[data-testid="model-choice"]').text()).toContain('Another model')
+    w.unmount()
+  })
+  it('without a list the name is typed, and Ollama that does not answer is said', async () => {
+    const down = await mountField(local, '', { providerModels: vi.fn(async () => { throw 'no' }) })
+    expect(down.w.text()).toContain('Ollama did not answer')
+    down.w.unmount()
+    const { api, w } = await mountField(view().providers[0]!, '')
+    expect(api.providerModels).not.toHaveBeenCalled()
+    expect(w.find('#model').exists()).toBe(true)
+    w.unmount()
+  })
+})
+
+describe('MicSettings', () => {
+  const mountMic = (over: Record<string, unknown> = {}, chosen = '') => {
+    const m = mockApi(over)
+    return { ...m, w: mount(MicSettings, { props: { api: m.api, chosen }, attachTo: document.body }) }
+  }
+  afterEach(() => vi.useRealTimers())
+
+  it('lists the microphones and shows the level only while the list is open', async () => {
+    vi.useFakeTimers()
+    const { api, w } = mountMic({}, 'Old headset')
+    await flushPromises()
+    expect(api.micLevel).not.toHaveBeenCalled()
+    await w.get('[data-testid="mic-choice"]').trigger('click')
+    await flushPromises()
+    expect(w.get('[role="meter"]').attributes('aria-valuenow')).toBe('50')
+    const all = w.findAll('[data-option]')
+    expect(all.map((o) => o.text())).toEqual(['The one Windows uses', 'Headset (USB)', 'Microphone Array', 'Old headsetNot connected'])
+    expect(all[3]!.attributes('disabled')).toBeDefined()
+    await w.get('[data-option="Headset (USB)"]').trigger('click')
+    expect(w.emitted('choose')).toEqual([['Headset (USB)']])
+    const asked = vi.mocked(api.micLevel).mock.calls.length
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(vi.mocked(api.micLevel).mock.calls.length).toBe(asked)
+    w.unmount()
+  })
+  it('a test shows the words that were heard, and stops by itself', async () => {
+    vi.useFakeTimers()
+    const { api, w } = mountMic()
+    const test = w.get('[data-testid="mic-test"]')
+    await test.trigger('click')
+    await flushPromises()
+    expect(w.get('[data-testid="mic-said"]').text()).toContain('Listening')
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(api.micTestEnd).toHaveBeenCalledWith(false)
+    expect(w.get('[data-testid="mic-said"]').text()).toBe('Freefall heard: “open the calculator”')
+    w.unmount()
+  })
+  it('nothing heard and a failure say what to do', async () => {
+    const run = async (over: Record<string, unknown>) => {
+      const { w } = mountMic(over)
+      await w.get('[data-testid="mic-test"]').trigger('click')
+      await flushPromises()
+      if (!w.find('[data-testid="mic-wrong"]').exists()) await w.get('[data-testid="mic-test"]').trigger('click')
+      await flushPromises()
+      const text = w.get('[data-testid="mic-wrong"]').text()
+      w.unmount()
+      return text
+    }
+    const fail = (code: string, detail: string | null) => vi.fn(async () => { throw { code, detail } })
+    expect(await run({ micTestEnd: vi.fn(async () => '') })).toContain('choose another microphone')
+    expect(await run({ micTestBegin: fail('mic', 'x') })).toContain('could not be opened')
+    expect(await run({ micTestEnd: fail('generic', 'no screen sent: declined') })).toContain('who may receive your voice')
+    expect(await run({ micTestEnd: fail('generic', 'odd') })).toBe('The test did not work: odd')
+  })
+  it('leaving during a test ends it', async () => {
+    const { api, w } = mountMic()
+    await w.get('[data-testid="mic-test"]').trigger('click')
+    await flushPromises()
+    w.unmount()
+    expect(api.micTestEnd).toHaveBeenCalledWith(true)
+  })
+  it('offers Windows Settings when Windows refuses, and no list where the system has its own', async () => {
+    const { api, w } = mountMic({ micList: vi.fn(async () => ({ names: [], refused: true })) })
+    await flushPromises()
+    expect(w.find('[data-testid="mic-choice"]').exists()).toBe(false)
+    await w.get('[data-testid="mic-settings"]').trigger('click')
+    expect(api.openMicSettings).toHaveBeenCalledOnce()
+    w.unmount()
+  })
+})
+
 describe('HistoryView', () => {
   const entry = (over: Partial<HistoryEntry>): HistoryEntry => ({ uid: 'a', text: 'open mail', mode: 'dry-run', app: null, state: 'done', started_ms: Date.now(), lines: ['c1 ok=true'], error: null, ...over })
   const show = async (list: HistoryEntry[]) => {
@@ -286,6 +528,32 @@ describe('HistoryView', () => {
     expect(w.text()).toContain('Clear 2 tasks?')
     await w.get('[data-testid="history-clear-yes"]').trigger('click')
     expect(m.api.historyClear).toHaveBeenCalled()
+  })
+  it('deletes one task after a question, and says so when that fails', async () => {
+    let list = [entry({}), entry({ uid: 'b', text: 'write report' }), entry({ uid: 'c', text: 'long one', state: 'running' })]
+    const m = mockApi({ historyList: vi.fn(async () => list), historyRemove: vi.fn(async (uid: string) => { list = list.filter((e) => e.uid !== uid) }) })
+    const w = mount(HistoryView, { props: { api: m.api, canRun: true, canAct: true }, attachTo: document.body })
+    await flushPromises()
+    await w.get('[data-uid="c"]').trigger('click')
+    expect(w.find('[data-testid="history-remove"]').exists()).toBe(false)
+    await w.get('[data-uid="b"]').trigger('click')
+    const remove = async () => {
+      await w.get('[data-testid="history-remove"] [data-act="ask"]').trigger('click')
+      expect(w.get('[data-testid="history-remove"]').text()).toContain('Delete it from History?')
+      await w.get('[data-testid="history-remove"] [data-act="yes"]').trigger('click')
+      await flushPromises()
+    }
+    vi.mocked(m.api.historyRemove).mockRejectedValueOnce('disk full')
+    await remove()
+    expect(w.get('[role="alert"]').text()).toBe('The task was not deleted: disk full')
+    expect(w.emitted('forgotten')).toBeUndefined()
+    await remove()
+    expect(m.api.historyRemove).toHaveBeenLastCalledWith('b')
+    expect(w.emitted('forgotten')).toEqual([['b']])
+    expect(w.findAll('[data-uid]').map((r) => r.attributes('data-uid'))).not.toContain('b')
+    expect(w.find('[role="alert"]').exists()).toBe(false)
+    expect(document.activeElement?.className).toBe('hrow')
+    w.unmount()
   })
   it('follows the running task, and Stop reaches it', async () => {
     const live = (state: 'running' | 'done') => [{ id: 3, text: 'long one', mode: 'guide' as const, app: null, state, lines: [], error: null, started_ms: Date.now() }]

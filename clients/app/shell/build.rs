@@ -34,6 +34,16 @@ fn main() {
         "permissions_check",
         "chatgpt_check",
         "onboarding",
+        "list_displays",
+        "history_remove",
+        "server_set",
+        "provider_models",
+        "open_mic_settings",
+        "mic_test_end",
+        "mic_test_begin",
+        "mic_level",
+        "mic_list",
+        "open_logs",
     ]);
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(app)).expect("tauri build");
 }

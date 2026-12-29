@@ -8,6 +8,7 @@
 
 use freefall_client_core::backend::Backends;
 use freefall_client_core::fakes;
+use freefall_client_core::privacy::TargetBinding;
 use freefall_client_core::protocol::{DisplayInfo, Mode};
 use freefall_client_core::runner::{FAKE_TARGET, RunHooks};
 
@@ -148,6 +149,14 @@ fn numbered(displays: &[DisplayInfo]) -> Vec<DisplayEntry> {
         .collect()
 }
 
+/// The app a task is limited to, unless its name found this app itself.
+fn not_ours(target: Option<TargetBinding>, me: u32) -> Result<Option<TargetBinding>, String> {
+    match target {
+        Some(t) if t.pid == me => Err("Freefall does not work in its own window. Choose another app.".into()),
+        t => Ok(t),
+    }
+}
+
 /// The real backends of this OS.
 pub struct OsFactory;
 
@@ -169,6 +178,7 @@ impl BackendFactory for OsFactory {
     #[cfg(target_os = "linux")]
     fn build(&self, mode: Mode, private: Option<&str>) -> Result<Prepared, String> {
         let real = freefall_linux::real_backends(mode, private)?;
+        not_ours(real.target, std::process::id())?;
         let monitor = freefall_linux::require_monitor(mode, real.monitor)
             .map_err(|why| freefall_linux::with_cause(why, real.monitor_error))?;
         Ok(Prepared {
@@ -235,7 +245,10 @@ impl BackendFactory for OsFactory {
     #[cfg(windows)]
     fn build(&self, mode: Mode, private: Option<&str>) -> Result<Prepared, String> {
         freefall_windows::win::init()?;
-        let target = private.map(freefall_windows::win::find_target).transpose()?;
+        let target = not_ours(
+            private.map(freefall_windows::win::find_target).transpose()?,
+            std::process::id(),
+        )?;
         let app = target.zip(private).map(|(t, name)| {
             let image = freefall_windows::win::probe::image_path(t.pid);
             freefall_windows::names::shared_as(name, image.as_deref())
@@ -285,17 +298,59 @@ impl BackendFactory for OsFactory {
     }
 }
 
+/// The window in front, when it belongs to another program (Windows; None elsewhere).
+pub fn other_in_front() -> Option<isize> {
+    #[cfg(windows)]
+    return freefall_windows::win::front::other();
+    #[cfg(not(windows))]
+    None
+}
+
+/// Give the keyboard back when a window of this app has it: to `window`, else
+/// to the app right behind. False: this app is still in front. Elsewhere the
+/// window manager does it when the window hides.
+pub fn give_front_back(window: Option<isize>) -> bool {
+    #[cfg(windows)]
+    return freefall_windows::win::front::give_back(window);
+    #[cfg(not(windows))]
+    {
+        let _ = window;
+        true
+    }
+}
+
 /// Open a web page in the user's browser. Only https, and only addresses the
 /// app itself holds (the callers pass a provider id, never text from the UI).
 pub fn open_page(url: &'static str) -> Result<(), String> {
     if !url.starts_with("https://") {
         return Err("not a web page".into());
     }
+    hand_over(url)
+}
+
+/// Show one of the app's own folders in the file manager.
+pub fn open_folder(dir: &std::path::Path) -> Result<(), String> {
+    if !dir.is_absolute() || !dir.is_dir() {
+        return Err("there is no such folder yet".into());
+    }
+    hand_over(&dir.to_string_lossy())
+}
+
+/// The page of Windows Settings where apps are allowed to use the microphone.
+pub fn open_microphone_settings() -> Result<(), String> {
+    if !cfg!(windows) {
+        return Err("that page is in Windows Settings".into());
+    }
+    hand_over("ms-settings:privacy-microphone")
+}
+
+/// The program this computer opens `what` with.
+fn hand_over(what: &str) -> Result<(), String> {
     #[cfg(windows)]
-    return freefall_windows::win::open::open(url).map(|_| ());
+    return freefall_windows::win::open::open(what).map(|_| ());
     #[cfg(target_os = "linux")]
     return std::process::Command::new("xdg-open")
-        .arg(url)
+        .arg(what)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -304,9 +359,12 @@ pub fn open_page(url: &'static str) -> Result<(), String> {
             // Reaped in the background: xdg-open may live as long as the browser.
             std::thread::spawn(move || child.wait());
         })
-        .map_err(|e| format!("could not open the browser: {e}"));
+        .map_err(|e| format!("could not open it: {e}"));
     #[cfg(not(any(windows, target_os = "linux")))]
-    Err("opening a page is not supported here".into())
+    {
+        let _ = what;
+        Err("opening it is not supported here".into())
+    }
 }
 
 #[cfg(test)]
@@ -319,6 +377,21 @@ mod tests {
         assert_eq!(p.backends.capture.displays().len(), 1);
         assert_eq!(FakeFactory.label(), "fake");
         assert!(FakeFactory.client_name().starts_with("freefall-"));
+    }
+
+    #[test]
+    fn a_target_that_is_this_app_is_refused() {
+        let at = |pid| Some(TargetBinding { pid, start_time: 1 });
+        assert!(not_ours(at(7), 7).is_err());
+        assert_eq!(not_ours(at(1), 7), Ok(at(1)));
+        assert_eq!(not_ours(None, 7), Ok(None));
+    }
+
+    #[test]
+    fn only_a_folder_that_is_there_is_opened() {
+        for no in ["relative", "/no/such/folder", "https://example.com", file!()] {
+            assert!(open_folder(std::path::Path::new(no)).is_err(), "{no}");
+        }
     }
 
     #[test]

@@ -13,19 +13,22 @@
 mod extra;
 mod system;
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use freefall_app_core::brain::{self, BrainManager, BrainStatus};
-use freefall_app_core::bridge::{AppError, Bridge, BridgeConfig, EventSink, MODES, TaskInfo, TaskState};
+use freefall_app_core::bridge::{AppError, Bridge, BridgeConfig, EventSink, MODES, TASK_SECONDS, TaskInfo, TaskState};
 use freefall_app_core::history::History;
 use freefall_app_core::hotkey::HotkeySupport;
 use freefall_app_core::i18n::{self, Lang};
 use freefall_app_core::keys::KeyStore;
+use freefall_app_core::log::{self, Log};
 use freefall_app_core::mic;
+use freefall_app_core::mic_check::MicCheck;
 use freefall_app_core::onboarding::Flow;
 use freefall_app_core::os::AppEntry;
-use freefall_app_core::os::{BackendFactory, FakeFactory, OsFactory};
+use freefall_app_core::os::{self, BackendFactory, FakeFactory, OsFactory};
 use freefall_app_core::overlay::OverlayModel;
 use freefall_app_core::settings::{SettingsStore, Speech};
 use freefall_app_core::speech::{self, Voice};
@@ -39,12 +42,10 @@ use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WindowEvent};
 const POPOVER: &str = "popover";
 const OVERLAY: &str = "overlay";
 const PILL: &str = "pill";
-/// Logical size of the confirm pill window.
-const PILL_SIZE: (f64, f64) = (460.0, 200.0);
+/// Logical width of the confirm pill window.
+const PILL_WIDTH: f64 = 460.0;
 /// How long a finished task's companion and drawings stay before the overlay hides.
 const LINGER: std::time::Duration = std::time::Duration::from_secs(6);
-/// A task may run this long (seconds) before the client gives up.
-const TASK_SECONDS: u64 = 300;
 
 pub(crate) struct App {
     lang: Lang,
@@ -54,12 +55,17 @@ pub(crate) struct App {
     keys: KeyStore,
     pub(crate) settings: SettingsStore,
     pub(crate) history: History,
+    pub(crate) log: Log,
     pub(crate) ptt: Arc<Ptt>,
+    /// The microphone test and level of Settings, Voice.
+    pub(crate) mic_check: Arc<MicCheck>,
     pub(crate) voice: Arc<Voice>,
     pub(crate) mic_label: &'static str,
     /// The popover's mode and app, for the talk key.
     pub(crate) context: Mutex<(String, Option<String>)>,
     pub(crate) hotkey: Mutex<HotkeySupport>,
+    /// Why an extra shortcut ("open", "stop") does not work now.
+    pub(crate) shortcut_errors: Mutex<BTreeMap<&'static str, String>>,
     pub(crate) cancel_install: Mutex<Option<Arc<AtomicBool>>>,
     pub(crate) flow: Mutex<Option<Flow>>,
     /// Brain starts and restarts asked for and not finished yet.
@@ -70,6 +76,12 @@ pub(crate) struct App {
     cancelled: AtomicU64,
     /// One settings change at a time: each one reads, merges and writes.
     pub(crate) changing: Mutex<()>,
+    /// A task runs: Freefall's windows are out of every screen capture.
+    unseen: AtomicBool,
+    /// Stop in the tray menu, usable only while a task runs.
+    stop_item: OnceLock<MenuItem<tauri::Wry>>,
+    /// The confirm pill is open, and the window it took the keyboard from.
+    pill: Mutex<Option<Option<isize>>>,
     /// When the popover last lost the focus (a click on the tray icon takes it).
     blurred: Mutex<Option<std::time::Instant>>,
 }
@@ -160,10 +172,22 @@ struct Sink {
     settings: SettingsStore,
     history: History,
     voice: Arc<Voice>,
+    log: Log,
 }
 
 impl EventSink for Sink {
     fn task_changed(&self, task: &TaskInfo) {
+        // Before the first picture is taken, and off again however the task ends.
+        if task_runs(&self.app, task.state == TaskState::Running) {
+            let why = task.error.as_deref().map(|e| format!(": {}", log::kind(e)));
+            self.log.line(&format!(
+                "task {} ({}): {:?}{}",
+                task.id,
+                task.mode,
+                task.state,
+                why.unwrap_or_default()
+            ));
+        }
         self.history.record(task);
         let _ = self.app.emit_to(POPOVER, "task-changed", task);
         if task.state == TaskState::Failed && task.error.as_deref().is_some_and(lost_brain) {
@@ -177,12 +201,27 @@ impl EventSink for Sink {
     fn said(&self, text: &str) {
         let s = self.settings.get();
         if let Err(e) = self.voice.said(s.voice_on, s.voice_rate, text) {
-            eprintln!("spoken reply: {e}");
+            self.log.line(&format!("spoken reply: {e}"));
         }
     }
 
     fn speech_stop(&self) {
         self.voice.stop();
+    }
+
+    fn step_aside(&self) -> Result<(), String> {
+        let handle = self.app.clone();
+        let left = on_main(&self.app, move || {
+            // First the other app, then the window: only the program in front may choose who follows it.
+            let left = os::give_front_back(None);
+            hide(&handle, POPOVER);
+            left
+        });
+        if left == Some(true) {
+            Ok(())
+        } else {
+            Err("Freefall's own window stayed in front, so nothing was typed or clicked".into())
+        }
     }
 
     fn overlay_changed(&self, m: &OverlayModel) {
@@ -209,6 +248,58 @@ impl EventSink for Sink {
     }
 }
 
+/// A task began or ended. While one runs the tray menu can stop it, and
+/// Freefall's own windows stay out of the picture the model
+/// gets. Only then: the user can record and capture them at any other time.
+/// Windows keeps them out of every other program's capture too, until the end.
+/// False: that was known already.
+fn task_runs(app: &AppHandle, running: bool) -> bool {
+    let state = app.state::<Arc<App>>();
+    if state.unseen.swap(running, Ordering::SeqCst) == running {
+        return false;
+    }
+    let handle = app.clone();
+    on_main(app, move || {
+        if let Some(stop) = handle.state::<Arc<App>>().stop_item.get() {
+            let _ = stop.set_enabled(running);
+        }
+        for label in [POPOVER, OVERLAY, PILL] {
+            if let Some(w) = handle.get_webview_window(label) {
+                let _ = w.set_content_protected(running);
+            }
+        }
+    });
+    true
+}
+
+/// Run `f` on the main thread, where window changes are done when it returns.
+/// None: the app is closing, or did not get to it in time.
+fn on_main<T: Send + 'static>(app: &AppHandle, f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.run_on_main_thread(move || {
+        let _ = tx.send(f());
+    })
+    .ok()?;
+    rx.recv_timeout(std::time::Duration::from_secs(3)).ok()
+}
+
+/// Close the confirm pill and give the keyboard back to the window it took it
+/// from. On the main thread.
+fn close_pill(app: &AppHandle) {
+    let from = app.state::<Arc<App>>().pill.lock().unwrap().take();
+    match (from, app.get_webview_window(POPOVER)) {
+        (Some(Some(window)), _) => {
+            os::give_front_back(Some(window));
+        }
+        // The question came while the user was in Freefall's own window.
+        (Some(None), Some(w)) if w.is_visible().unwrap_or(false) => {
+            let _ = w.set_focus();
+        }
+        _ => {}
+    }
+    hide(app, PILL);
+}
+
 fn hide(app: &AppHandle, label: &str) {
     if let Some(w) = app.get_webview_window(label) {
         let _ = w.hide();
@@ -222,7 +313,13 @@ fn apply_overlay_windows(app: &AppHandle, m: &OverlayModel) {
         if m.state == CompanionState::Idle && m.drawings.is_empty() {
             let _ = w.hide();
         } else {
-            if let Ok(Some(mon)) = w.primary_monitor() {
+            // Over the display the task shares: a drawing belongs to its place there.
+            let at = app.state::<Arc<App>>().bridge.drawn_at();
+            let shared = at.and_then(|[x, y]| {
+                let there = |m: &tauri::Monitor| (m.position().x, m.position().y) == (x as i32, y as i32);
+                w.available_monitors().ok()?.into_iter().find(there)
+            });
+            if let Some(mon) = shared.or_else(|| w.primary_monitor().ok().flatten()) {
                 let _ = w.set_position(*mon.position());
                 let _ = w.set_size(*mon.size());
             }
@@ -234,21 +331,33 @@ fn apply_overlay_windows(app: &AppHandle, m: &OverlayModel) {
         }
     }
     if let Some(w) = app.get_webview_window(PILL) {
-        if m.confirm.is_some() {
-            // A fixed logical size, bottom centre of the primary monitor.
-            let _ = w.set_size(tauri::LogicalSize::new(PILL_SIZE.0, PILL_SIZE.1));
+        if let Some(confirm) = &m.confirm {
+            let opens = {
+                let state = app.state::<Arc<App>>();
+                let mut pill = state.pill.lock().unwrap();
+                let opens = pill.is_none();
+                pill.get_or_insert_with(os::other_in_front);
+                opens
+            };
+            // Bottom centre of the primary monitor.
+            let height = confirm.height();
+            let _ = w.set_size(tauri::LogicalSize::new(PILL_WIDTH, height));
             if let Ok(Some(mon)) = w.primary_monitor() {
                 let k = mon.scale_factor();
-                let (pw, ph) = ((PILL_SIZE.0 * k) as i32, (PILL_SIZE.1 * k) as i32);
+                let (pw, ph) = ((PILL_WIDTH * k) as i32, (height * k) as i32);
                 let p = mon.position();
                 let x = p.x + (mon.size().width as i32 - pw) / 2;
                 let y = p.y + mon.size().height as i32 - ph - (60.0 * k) as i32;
                 let _ = w.set_position(tauri::PhysicalPosition::new(x, y));
             }
             let _ = w.show();
-            let _ = w.set_focus();
+            // Once per question: a later change must not take the keyboard from the user again.
+            if opens {
+                let _ = w.set_focus();
+            }
         } else {
-            let _ = w.hide();
+            let handle = app.clone();
+            on_main(app, move || close_pill(&handle));
         }
     }
 }
@@ -347,7 +456,9 @@ async fn list_apps(app: State<'_, Arc<App>>) -> Result<Vec<AppEntry>, AppError> 
 
 /// The pill's answer. Only an open confirmation takes it.
 #[tauri::command]
-fn confirm_answer(app: State<'_, Arc<App>>, confirm_id: String, approved: bool) {
+fn confirm_answer(handle: AppHandle, app: State<'_, Arc<App>>, confirm_id: String, approved: bool) {
+    // The user's app has the keyboard again before the answer lets anything go on.
+    close_pill(&handle);
     app.bridge.answer_confirm(&confirm_id, approved);
 }
 
@@ -361,6 +472,14 @@ fn stop_task(app: State<'_, Arc<App>>, id: u64) -> bool {
     app.voice.stop();
     app.ptt.abort();
     app.bridge.stop(id)
+}
+
+/// The same stop for whatever runs now, from outside the window.
+pub(crate) fn stop_now(handle: &AppHandle) {
+    let app = handle.state::<Arc<App>>();
+    app.voice.stop();
+    app.ptt.abort();
+    app.bridge.stop_running();
 }
 
 /// Stop pressed while the request still waits for the brain (it has no id yet).
@@ -472,12 +591,13 @@ fn ensure_brain_now(app: &App, start: bool) -> BrainStatus {
     if !start {
         let status = brain.status();
         app.bridge.set_owner(brain.owner());
+        app.mic_check.brain(brain.owner(), None);
         return status;
     }
     let exe = std::env::current_exe().unwrap_or_default();
     let python = brain::find_python(&exe, resource_dir().as_deref(), &|k| std::env::var(k).ok());
     // Where the brain comes from, for a bug report (a path, never a key).
-    eprintln!(
+    app.log.line(&format!(
         "brain: python {} (resource folder {})",
         python
             .as_deref()
@@ -486,7 +606,7 @@ fn ensure_brain_now(app: &App, start: bool) -> BrainStatus {
         resource_dir()
             .map(|d| d.display().to_string())
             .unwrap_or_else(|| "unknown".into())
-    );
+    ));
     let keys = app.keys.clone();
     let settings = app.settings.get();
     if !settings.auto_start_brain && !app.fake {
@@ -496,12 +616,14 @@ fn ensure_brain_now(app: &App, start: bool) -> BrainStatus {
         Ok(a) => a,
         Err(e) => return BrainStatus::Disconnected { detail: e },
     };
-    let status = brain.ensure(python.as_deref(), || keys.brain_env(), &extra, brain::START_WAIT);
+    let env = || keys.brain_env(settings.own_server());
+    let status = brain.ensure(python.as_deref(), env, &extra, brain::START_WAIT);
     // Sessions present this brain's owner proof; Drive needs it.
     app.bridge.set_owner(brain.owner());
     app.bridge.set_brain_url(brain.url());
+    app.mic_check.brain(brain.owner(), Some(brain.url()));
     if let Some(note) = brain.moved_note() {
-        eprintln!("brain: {note}");
+        app.log.line(&format!("brain: {note}"));
     }
     status
 }
@@ -528,17 +650,18 @@ fn normal_window(w: &tauri::WebviewWindow) {
 }
 
 pub(crate) fn show_popover(app: &AppHandle) {
+    // A second start can ask for the window before this one has its state.
+    let log = app.try_state::<Arc<App>>().map(|a| a.log.clone()).unwrap_or_default();
     match app.get_webview_window(POPOVER) {
         Some(w) => {
             let _ = w.unminimize();
             let shown = w.show();
             let _ = w.set_focus();
-            eprintln!("popover: show -> {shown:?}, visible = {:?}", w.is_visible());
+            if shown.is_err() || !w.is_visible().unwrap_or(true) {
+                log.line(&format!("the window did not show: {shown:?}"));
+            }
         }
-        None => eprintln!(
-            "popover: no window with label {POPOVER}; windows: {:?}",
-            app.webview_windows().keys().collect::<Vec<_>>()
-        ),
+        None => log.line("there is no window to show"),
     }
 }
 
@@ -627,6 +750,16 @@ fn main() {
             extra::update_check,
             extra::permissions_check,
             extra::chatgpt_check,
+            extra::open_logs,
+            extra::mic_list,
+            extra::mic_level,
+            extra::mic_test_begin,
+            extra::mic_test_end,
+            extra::open_mic_settings,
+            extra::provider_models,
+            extra::server_set,
+            extra::history_remove,
+            extra::list_displays,
             extra::onboarding
         ])
         .setup(move |tauri_app| {
@@ -647,6 +780,11 @@ fn main() {
                 (Some(dir), false) => (SettingsStore::open(dir), History::open(dir)),
                 _ => (SettingsStore::memory(), History::memory()),
             };
+            let log = match tauri_app.path().app_local_data_dir() {
+                Ok(dir) if !fake => Log::open(&dir.join("logs")),
+                _ => Log::default(),
+            };
+            log.line(&format!("Freefall {} starts", env!("CARGO_PKG_VERSION")));
             let (microphone, speaker): (Box<dyn mic::Microphone>, Box<dyn speech::Speaker>) = if fake {
                 (
                     Box::new(mic::ToneMic::default()),
@@ -668,42 +806,81 @@ fn main() {
                     settings: settings.clone(),
                     history: history.clone(),
                     voice: voice.clone(),
+                    log: log.clone(),
                 }),
             );
+            let ptt = Ptt::new(bridge.clone(), microphone);
+            let another = || -> Box<dyn mic::Microphone> {
+                if fake {
+                    Box::new(mic::ToneMic::default())
+                } else {
+                    mic::system_mic()
+                }
+            };
+            let mic_check = MicCheck::new(
+                BridgeConfig {
+                    brain_url: url.clone(),
+                    seconds: TASK_SECONDS,
+                },
+                fake,
+                another(),
+                another(),
+            );
+            system::show_theme(&handle, &settings.get());
+            let device = settings.get().microphone;
+            ptt.choose(&device);
+            mic_check.choose(&device);
             let state = Arc::new(App {
                 lang,
                 fake,
-                brain: Mutex::new(BrainManager::new(&url)?),
-                ptt: Arc::new(Ptt::new(bridge.clone(), microphone)),
+                brain: Mutex::new(BrainManager::new(&url)?.with_log(log.clone())),
+                ptt: Arc::new(ptt),
+                mic_check: Arc::new(mic_check),
                 bridge,
                 keys: if fake { KeyStore::memory() } else { KeyStore::os() },
                 settings,
                 history,
+                log,
                 voice,
                 mic_label,
                 context: Mutex::new(("dry-run".into(), None)),
                 hotkey: Mutex::new(HotkeySupport::Global),
+                shortcut_errors: Mutex::default(),
                 cancel_install: Mutex::new(None),
                 flow: Mutex::new(None),
                 starting: AtomicUsize::new(0),
                 foreign_brain: AtomicBool::new(false),
                 cancelled: AtomicU64::new(0),
                 changing: Mutex::new(()),
+                unseen: AtomicBool::new(false),
+                stop_item: OnceLock::new(),
+                pill: Mutex::new(None),
                 blurred: Mutex::new(None),
             });
             tauri_app.manage(state.clone());
+            // Only now the windows (`"create": false` in tauri.conf.json): a
+            // window made before the state exists can load first, and every
+            // question it asks at its start then fails.
+            for config in tauri_app.config().app.windows.clone() {
+                tauri::WebviewWindowBuilder::from_config(&handle, &config)?.build()?;
+            }
+            state.bridge.set_display(extra::some(&state.settings.get().display));
+            state.bridge.hide_apps(&state.settings.get().hidden_apps);
             state.bridge.set_drive_consent(state.settings.get().drive_consent);
             extra::register_talk(&handle, &state);
 
             let open = MenuItem::with_id(&handle, "open", i18n::t(lang, "tray.open"), true, None::<&str>)?;
             let quit_item = MenuItem::with_id(&handle, "quit", i18n::t(lang, "tray.quit"), true, None::<&str>)?;
-            let menu = Menu::with_items(&handle, &[&open, &quit_item])?;
+            let stop_item = MenuItem::with_id(&handle, "stop", i18n::t(lang, "tray.stop"), false, None::<&str>)?;
+            let menu = Menu::with_items(&handle, &[&open, &stop_item, &quit_item])?;
+            let _ = state.stop_item.set(stop_item);
             let mut tray = TrayIconBuilder::new()
                 .tooltip(i18n::t(lang, "tray.tooltip"))
                 .menu(&menu)
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, event| match event.id().as_ref() {
                     "open" => show_popover(app),
+                    "stop" => stop_now(app),
                     "quit" => quit(app),
                     _ => {}
                 })

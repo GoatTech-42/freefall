@@ -118,6 +118,20 @@ describe('PillApp', () => {
     expect(w.text()).toContain('in 2 s')
   })
 
+  it('shows a long question whole, in the words of the brain', async () => {
+    const { api, push } = fakeApi()
+    const w = mount(PillApp, { props: { api } })
+    await flushPromises()
+    push({ confirm, rev: 1 })
+    await flushPromises()
+    expect(w.get('[data-testid="pill"]').classes()).not.toContain('long')
+    const summary = `click 410 220 (button "Don't Save" in dialog "Notepad", which loses unsaved work)`
+    push({ confirm: { ...confirm, confirm_id: 'k2', summary }, rev: 2 })
+    await flushPromises()
+    expect(w.get('.summary').text()).toBe(summary)
+    expect(w.get('[data-testid="pill"]').classes()).toContain('long')
+  })
+
   it('Now approves and Cancel denies', async () => {
     const { api, push } = fakeApi()
     const w = mount(PillApp, { props: { api } })
@@ -164,6 +178,35 @@ describe('PillApp', () => {
     expect(w.text()).toContain('Freefall wil dit doen')
     expect(w.text()).toContain('Annuleren')
     expect(w.text()).toContain('Nu')
+  })
+})
+
+describe('a window that is up before the app answers', () => {
+  beforeEach(() => vi.useFakeTimers())
+  afterEach(() => vi.useRealTimers())
+  const confirm = { confirm_id: 'k1', summary: 'press return (send)', countdown_s: 3 }
+
+  it('asks again, so the pill has its question and its language', async () => {
+    const { api } = fakeApi({ confirm, rev: 1 }, 'nl')
+    const early = new Error('state not managed')
+    vi.mocked(api.boot).mockRejectedValueOnce(early)
+    vi.mocked(api.overlayModel).mockRejectedValueOnce(early).mockRejectedValueOnce(early)
+    const w = mount(PillApp, { props: { api } })
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(w.text()).toContain('press return (send)')
+    expect(w.text()).toContain('Freefall wil dit doen')
+  })
+
+  it('keeps a change that is newer than the first answer', async () => {
+    const { api, push } = fakeApi()
+    let answer: (m: OverlayModel) => void = () => {}
+    vi.mocked(api.overlayModel).mockReturnValueOnce(new Promise((r) => (answer = r)))
+    const w = mount(PillApp, { props: { api } })
+    await vi.advanceTimersByTimeAsync(0)
+    push({ confirm, rev: 2 })
+    answer({ ...emptyOverlay, rev: 1 })
+    await vi.advanceTimersByTimeAsync(0)
+    expect(w.text()).toContain('press return (send)')
   })
 })
 

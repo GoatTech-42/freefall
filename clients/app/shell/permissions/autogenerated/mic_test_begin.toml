@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-mic-test-begin"
+description = "Enables the mic_test_begin command without any pre-configured scope."
+commands.allow = ["mic_test_begin"]
+
+[[permission]]
+identifier = "deny-mic-test-begin"
+description = "Denies the mic_test_begin command without any pre-configured scope."
+commands.deny = ["mic_test_begin"]

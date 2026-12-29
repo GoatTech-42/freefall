@@ -2,6 +2,7 @@
 //! webview sends is validated in `freefall-app-core` before it is stored or
 //! reaches the brain's command line.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -10,11 +11,12 @@ use freefall_app_core::brain_cli::{BrainCli, InstallLine, KeyVerdict, SpeechStat
 use freefall_app_core::bridge::AppError;
 use freefall_app_core::hotkey::{self, HotkeySupport, Shortcut};
 use freefall_app_core::keys::Secret;
+use freefall_app_core::mic;
 use freefall_app_core::models::{self, PROVIDERS, Provider};
 use freefall_app_core::settings::{Settings, Speech};
 use serde::Serialize;
 use serde_json::Value;
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 
 use crate::{App, POPOVER};
@@ -32,6 +34,7 @@ pub struct SettingsView {
     own_brain: bool,
     speech: Speech,
     hotkey: HotkeySupport,
+    shortcut_errors: BTreeMap<&'static str, String>,
     /// The accelerator as the OS names it, for display.
     talk_display: String,
     layouts: usize,
@@ -42,6 +45,10 @@ pub struct SettingsView {
     stt_languages: [&'static str; 13],
     mic: &'static str,
     recording: bool,
+    /// There is a log folder to open.
+    logs: bool,
+    /// A key is saved for the user's own server.
+    server_key: bool,
 }
 
 pub fn view(app: &App) -> SettingsView {
@@ -55,6 +62,7 @@ pub fn view(app: &App) -> SettingsView {
         own_brain: app.own_brain() && !app.fake,
         speech: app.speech(),
         hotkey: app.hotkey.lock().unwrap().clone(),
+        shortcut_errors: app.shortcut_errors.lock().unwrap().clone(),
         talk_display: Shortcut::parse(&s.talk_shortcut)
             .map(|x| x.accelerator())
             .unwrap_or_default(),
@@ -66,6 +74,8 @@ pub fn view(app: &App) -> SettingsView {
         stt_languages: models::STT_LANGUAGES,
         mic: app.mic_label,
         recording: app.ptt.recording(),
+        logs: app.log.dir().is_some(),
+        server_key: app.keys.has(models::SERVER_KEY).unwrap_or(false),
         settings: s,
     }
 }
@@ -90,6 +100,10 @@ pub fn settings_set(handle: AppHandle, app: State<'_, Arc<App>>, patch: Value) -
         if !obj.contains_key(&k) {
             return Err(format!("unknown setting {k}"));
         }
+        // Its key has to go first: only `server_set` changes the address.
+        if k == "server_url" && v != before.server_url.as_str() {
+            return Err("the address is changed on its own".into());
+        }
         obj.insert(k, v);
     }
     let merged: Settings = serde_json::from_value(current).map_err(|e| format!("bad setting: {e}"))?;
@@ -98,13 +112,75 @@ pub fn settings_set(handle: AppHandle, app: State<'_, Arc<App>>, patch: Value) -
     Ok(view(&app))
 }
 
+/// Use the user's own server: its address, model and, when typed, its key. A
+/// new address first removes the key of the one before.
+#[tauri::command(async)]
+pub fn server_set(
+    handle: AppHandle,
+    app: State<'_, Arc<App>>,
+    url: String,
+    model: String,
+    key: String,
+) -> Result<SettingsView, String> {
+    let url = models::server_url(&url)?;
+    let _one = app.changing.lock().unwrap();
+    let before = app.settings.get();
+    let mut next = Settings {
+        provider: models::OWN_SERVER.into(),
+        model: model.trim().into(),
+        server_url: url.clone(),
+        ..before.clone()
+    };
+    next.validate().map_err(|_| "bad_model")?;
+    if before.server_url != url {
+        app.keys.remove(models::SERVER_KEY)?;
+    }
+    if !key.trim().is_empty() {
+        app.keys.set_server(&url, &key).map_err(|e| format!("bad_key: {e}"))?;
+    }
+    let after = app.settings.update(|s| *s = next)?;
+    if !key.trim().is_empty() && before.server_url == url && before.brain_args().ok() == after.brain_args().ok() {
+        // Only the key is new; the brain reads it at its start.
+        crate::restart_brain(&handle, &app);
+    }
+    apply_change(&handle, &app, &before, &after);
+    Ok(view(&app))
+}
+
+/// "" is no choice.
+pub fn some(value: &str) -> Option<&str> {
+    Some(value).filter(|v| !v.is_empty())
+}
+
+#[tauri::command]
+pub async fn list_displays(app: State<'_, Arc<App>>) -> Result<Vec<freefall_app_core::os::DisplayEntry>, AppError> {
+    let bridge = app.bridge.clone();
+    tauri::async_runtime::spawn_blocking(move || bridge.list_displays())
+        .await
+        .map_err(|_| AppError {
+            code: "generic",
+            detail: None,
+        })?
+}
+
 /// Side effects of a settings change.
 fn apply_change(handle: &AppHandle, app: &Arc<App>, before: &Settings, after: &Settings) {
-    if before.talk_shortcut != after.talk_shortcut {
+    let shortcuts = |s: &Settings| [&s.talk_shortcut, &s.open_shortcut, &s.stop_shortcut].map(String::clone);
+    if shortcuts(before) != shortcuts(after) {
         register_talk(handle, app);
     }
     if !after.voice_on {
         app.voice.stop();
+    }
+    if before.microphone != after.microphone {
+        app.ptt.choose(&after.microphone);
+        app.mic_check.choose(&after.microphone);
+    }
+    if before.display != after.display {
+        app.bridge.set_display(some(&after.display));
+    }
+    if before.hidden_apps != after.hidden_apps {
+        app.bridge.hide_apps(&after.hidden_apps);
     }
     if before.drive_consent != after.drive_consent {
         // Revoking stops a Drive task at once.
@@ -113,8 +189,10 @@ fn apply_change(handle: &AppHandle, app: &Arc<App>, before: &Settings, after: &S
     if before.brain_args().ok() != after.brain_args().ok() || before.auto_start_brain != after.auto_start_brain {
         // The brain this app started restarts with the new model or speech settings.
         crate::restart_brain(handle, app);
+    } else if after.own_server().is_some() && before.server_url != after.server_url {
+        crate::restart_brain(handle, app);
     }
-    crate::system::apply(app, before, after);
+    crate::system::apply(handle, app, before, after);
 }
 
 /// The user accepted the disclosure for everyone who would receive data now.
@@ -147,7 +225,14 @@ pub fn set_context(app: State<'_, Arc<App>>, mode: String, app_name: Option<Stri
 
 fn check_ready(app: &App) -> Result<(String, Option<String>), AppError> {
     let (mode, private) = app.context.lock().unwrap().clone();
-    if let Some(e) = app.refusal(&mode, private.as_deref()) {
+    can_hear(app, &mode, private.as_deref())?;
+    let provider = app.settings.get().provider;
+    Ok((models::effective_mode(&provider, &mode).to_string(), private))
+}
+
+/// Everything a spoken request needs before the microphone opens.
+fn can_hear(app: &App, mode: &str, private: Option<&str>) -> Result<(), AppError> {
+    if let Some(e) = app.refusal(mode, private) {
         return Err(e);
     }
     // Said before the user talks, not after.
@@ -164,8 +249,7 @@ fn check_ready(app: &App) -> Result<(String, Option<String>), AppError> {
             detail: None,
         });
     }
-    let provider = app.settings.get().provider;
-    Ok((models::effective_mode(&provider, &mode).to_string(), private))
+    Ok(())
 }
 
 /// Start talking (the popover's Talk button; the hotkey does the same).
@@ -181,8 +265,9 @@ pub fn ptt_release(app: State<'_, Arc<App>>) {
 
 pub fn press(app: &App) -> Result<(), AppError> {
     let (mode, private) = check_ready(app)?;
-    // The talk key also ends anything being spoken.
+    // The talk key also ends anything being spoken, and a test of the microphone.
     app.voice.stop();
+    app.mic_check.cancel();
     app.ptt.press(&mode, private.as_deref())
 }
 
@@ -192,10 +277,12 @@ pub fn register_talk(handle: &AppHandle, app: &Arc<App>) {
     let support = hotkey::support(&|k| std::env::var(k).ok());
     let gs = handle.global_shortcut();
     let _ = gs.unregister_all();
+    app.shortcut_errors.lock().unwrap().clear();
     if support != HotkeySupport::Global {
         *app.hotkey.lock().unwrap() = support;
         return;
     }
+    register_extra(handle, app);
     let text = app.settings.get().talk_shortcut;
     let Some(sc) = Shortcut::parse(&text) else {
         *app.hotkey.lock().unwrap() = HotkeySupport::Failed {
@@ -211,7 +298,7 @@ pub fn register_talk(handle: &AppHandle, app: &Arc<App>) {
         std::thread::spawn(move || match event.state() {
             ShortcutState::Pressed => {
                 if let Err(e) = press(&app) {
-                    eprintln!("talk key: {}", e.code);
+                    app.log.line(&format!("talk key: {}", e.code));
                     // Nobody may be looking at the window: say what is missing where it can be fixed.
                     if matches!(e.code, "no_key" | "consent" | "pick_app" | "no_speech") {
                         crate::show_popover(&shown);
@@ -226,6 +313,33 @@ pub fn register_talk(handle: &AppHandle, app: &Arc<App>) {
         Ok(()) => HotkeySupport::Global,
         Err(e) => HotkeySupport::Failed { detail: e.to_string() },
     };
+}
+
+/// What a shortcut does.
+type Pressed = fn(&AppHandle);
+
+/// The shortcuts that show the window and that stop the task, when they are set.
+fn register_extra(handle: &AppHandle, app: &Arc<App>) {
+    let s = app.settings.get();
+    let extra: [(&'static str, String, Pressed); 2] = [
+        ("open", s.open_shortcut, crate::show_popover),
+        ("stop", s.stop_shortcut, crate::stop_now),
+    ];
+    for (name, text, act) in extra {
+        let Some(sc) = Shortcut::parse(&text) else { continue };
+        let result = handle
+            .global_shortcut()
+            .on_shortcut(sc.accelerator().as_str(), move |h, _s, event| {
+                if event.state() == ShortcutState::Pressed {
+                    let h = h.clone();
+                    // Never block the OS shortcut thread.
+                    std::thread::spawn(move || act(&h));
+                }
+            });
+        if let Err(e) = result {
+            app.shortcut_errors.lock().unwrap().insert(name, e.to_string());
+        }
+    }
 }
 
 fn cli(_app: &App) -> Result<BrainCli, String> {
@@ -322,9 +436,10 @@ pub async fn speech_remove(app: State<'_, Arc<App>>, model: String) -> Result<()
 // ---- History, app notes, update check, permissions, onboarding ----
 
 use freefall_app_core::brain_cli::{NotesAction, NotesAnswer};
-use freefall_app_core::chatgpt::{self, SignIn};
+use freefall_app_core::chatgpt::SignIn;
 use freefall_app_core::history::Entry;
 use freefall_app_core::onboarding::{Facts, Flow};
+use freefall_app_core::os;
 use freefall_app_core::permissions::{self, Row};
 
 #[tauri::command]
@@ -335,6 +450,11 @@ pub fn history_list(app: State<'_, Arc<App>>) -> Vec<Entry> {
 #[tauri::command]
 pub fn history_clear(app: State<'_, Arc<App>>) -> Result<(), String> {
     app.history.clear()
+}
+
+#[tauri::command(async)]
+pub fn history_remove(app: State<'_, Arc<App>>, uid: String) -> Result<(), String> {
+    app.history.remove(&uid)
 }
 
 /// Per-app notes are stored and checked by the brain; this runs its tool.
@@ -367,21 +487,91 @@ pub async fn update_check(app: State<'_, Arc<App>>) -> Result<Value, String> {
         .map_err(|e| e.to_string())?
 }
 
+#[derive(Serialize)]
+pub struct Mics {
+    /// Empty: this system has its own place to choose one.
+    names: Vec<String>,
+    /// Windows does not let this app use one.
+    refused: bool,
+}
+
+#[tauri::command(async)]
+pub fn mic_list(app: State<'_, Arc<App>>) -> Mics {
+    Mics {
+        names: if app.fake { Vec::new() } else { mic::names() },
+        refused: !app.fake && permissions::microphone_refused(),
+    }
+}
+
+/// How loud the microphone is, while the window that shows it is on screen.
+#[tauri::command(async)]
+pub fn mic_level(handle: AppHandle, app: State<'_, Arc<App>>) -> Result<f64, String> {
+    let seen = handle.get_webview_window(POPOVER).and_then(|w| w.is_visible().ok());
+    if seen != Some(true) {
+        return Err("the window is closed".into());
+    }
+    app.mic_check.level()
+}
+
+#[tauri::command(async)]
+pub fn mic_test_begin(app: State<'_, Arc<App>>) -> Result<(), AppError> {
+    can_hear(&app, "dry-run", None)?;
+    if app.bridge.busy() {
+        return Err(AppError {
+            code: "busy",
+            detail: None,
+        });
+    }
+    app.voice.stop();
+    app.mic_check.begin()
+}
+
+/// The words the brain heard, "" for none. `cancel`: nobody waits for them any more.
+#[tauri::command]
+pub async fn mic_test_end(app: State<'_, Arc<App>>, cancel: bool) -> Result<String, AppError> {
+    let check = app.mic_check.clone();
+    if cancel {
+        check.cancel();
+        return Ok(String::new());
+    }
+    tauri::async_runtime::spawn_blocking(move || check.end())
+        .await
+        .map_err(|e| AppError {
+            code: "generic",
+            detail: Some(e.to_string()),
+        })?
+}
+
+#[tauri::command(async)]
+pub fn open_mic_settings() -> Result<(), String> {
+    os::open_microphone_settings()
+}
+
+#[tauri::command(async)]
+pub fn open_logs(app: State<'_, Arc<App>>) -> Result<(), String> {
+    os::open_folder(&app.log.dir().ok_or("there is no log")?)
+}
+
 #[tauri::command]
 pub fn permissions_check() -> Vec<Row> {
     permissions::check_now()
 }
 
 #[tauri::command]
-pub async fn chatgpt_check() -> Result<SignIn, String> {
-    tauri::async_runtime::spawn_blocking(|| {
-        let home = std::env::var("HOME")
-            .or_else(|_| std::env::var("USERPROFILE"))
-            .unwrap_or_default();
-        chatgpt::check(&home, std::env::var("PATH").ok().as_deref())
-    })
-    .await
-    .map_err(|e| e.to_string())
+pub async fn chatgpt_check(app: State<'_, Arc<App>>) -> Result<SignIn, String> {
+    let app = app.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || cli(&app)?.chatgpt_check())
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// The models to choose from; empty when there is no list, and a name is typed.
+#[tauri::command]
+pub async fn provider_models(app: State<'_, Arc<App>>, provider: String) -> Result<Vec<String>, String> {
+    let app = app.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || cli(&app)?.provider_models(&provider).unwrap_or(Ok(Vec::new())))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[derive(Serialize)]

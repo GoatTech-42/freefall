@@ -45,7 +45,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div v-if="confirm" class="pill" role="alertdialog" aria-labelledby="pill-title" data-testid="pill">
+  <div v-if="confirm" class="pill" :class="{ long: confirm.summary.length > 24 }" role="alertdialog" aria-labelledby="pill-title" data-testid="pill">
     <div class="pill-ring" :class="{ expired }" aria-hidden="true">{{ left }}</div>
     <div class="pill-content">
       <h2 id="pill-title" class="sr-only">{{ isConsent ? t('pill.consent.title') : t('pill.title') }}</h2>

@@ -108,6 +108,14 @@ pub fn all_ok(rows: &[Row]) -> bool {
     rows.iter().all(|r| !matches!(r.state, State::Missing))
 }
 
+/// The user, or who runs this PC, turned the microphone off for this app.
+pub fn microphone_refused() -> bool {
+    #[cfg(windows)]
+    return freefall_windows::win::consent_status("microphone").is_err();
+    #[cfg(not(windows))]
+    false
+}
+
 /// The rows for this machine.
 pub fn check_now() -> Vec<Row> {
     #[cfg(target_os = "linux")]
@@ -116,7 +124,7 @@ pub fn check_now() -> Vec<Row> {
     }
     #[cfg(windows)]
     {
-        check_windows(None)
+        check_windows(Some(!microphone_refused()))
     }
     #[cfg(not(any(target_os = "linux", windows)))]
     {

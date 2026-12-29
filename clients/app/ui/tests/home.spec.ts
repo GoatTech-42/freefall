@@ -286,6 +286,13 @@ describe('GatePanel', () => {
 describe('TaskResult', () => {
   const entry = (o: Partial<HistoryEntry> = {}): HistoryEntry => ({ uid: 'a', text: 'open mail', mode: 'dry-run', app: null, state: 'done', started_ms: 1, lines: ['c1 ok=true', 'c2 ok=true', 'say: All set.'], error: null, ...o })
   const show = (o: Partial<HistoryEntry> = {}, props = {}) => mount(TaskResult, { props: { entry: entry(o), title: true, canRun: true, canAct: true, ...props } })
+
+  it('shows the answer of a task that ended without saying it, in full and as an older one', () => {
+    const silent = { state: 'done', mode: 'background', lines: [], note: 'There are 12 files.' }
+    expect(show(silent).get('[data-testid="result-text"]').text()).toBe('There are 12 files.')
+    expect(show(silent, { title: false, brief: true }).get('[data-testid="result-text"]').text()).toBe('There are 12 files.')
+    expect(show({ ...silent, lines: ['say: All set.'] }).get('[data-testid="result-text"]').text()).toBe('All set.')
+  })
   it('offers Stop only while it runs', async () => {
     const w = show({ state: 'running', lines: [] })
     await w.get('[data-testid="stop"]').trigger('click')

@@ -26,6 +26,9 @@ pub struct Entry {
     pub started_ms: u64,
     pub lines: Vec<String>,
     pub error: Option<String>,
+    /// The answer of a task that ended without saying it (files from before have none).
+    #[serde(default)]
+    pub note: Option<String>,
 }
 
 #[derive(Clone)]
@@ -54,6 +57,7 @@ impl Entry {
             text: text.join("\n"),
             lines: self.lines.iter().map(scrub).collect(),
             error: self.error.as_ref().map(scrub),
+            note: self.note.as_ref().map(scrub),
             ..self.clone()
         }
     }
@@ -155,6 +159,7 @@ impl History {
             started_ms: now_ms(),
             lines: t.lines.iter().rev().take(MAX_LINES).rev().cloned().collect(),
             error: t.error.clone(),
+            note: t.note.clone(),
         };
         match all.iter_mut().find(|e| e.uid == uid) {
             Some(e) => {
@@ -167,12 +172,27 @@ impl History {
         }
         let excess = all.len().saturating_sub(MAX_ENTRIES);
         all.drain(..excess);
-        if t.state != TaskState::Running
-            && let Some(path) = &self.path
-            && let Ok(bytes) = serde_json::to_vec(&all.iter().map(Entry::persisted).collect::<Vec<_>>())
-        {
-            let _ = crate::settings::write_private(path, &bytes);
+        if t.state != TaskState::Running {
+            let _ = self.save(&all);
         }
+    }
+
+    fn save(&self, all: &[Entry]) -> Result<(), String> {
+        let Some(path) = &self.path else { return Ok(()) };
+        let kept: Vec<Entry> = all.iter().map(Entry::persisted).collect();
+        crate::settings::write_private(path, &serde_json::to_vec(&kept).map_err(|e| e.to_string())?)
+    }
+
+    /// Forget one task, in the file too. One that still runs stays: its next
+    /// line would bring it back.
+    pub fn remove(&self, uid: &str) -> Result<(), String> {
+        let mut all = self.entries.lock().unwrap();
+        let mut left = all.clone();
+        left.retain(|e| e.uid != uid || e.state == "running");
+        // Only what is gone from the file is gone from the list.
+        self.save(&left)?;
+        *all = left;
+        Ok(())
     }
 
     /// This run's part of every uid: a task's uid is `<run>-<task id>`.
@@ -213,6 +233,7 @@ mod tests {
             state,
             lines: (0..lines).map(|i| format!("line {i}")).collect(),
             error: None,
+            note: None,
         }
     }
 
@@ -237,6 +258,7 @@ mod tests {
             let mut t = task(id, TaskState::Done, 0);
             t.text = text.into();
             t.lines = lines.iter().map(|l| l.to_string()).collect();
+            t.note = Some(format!("Finished: {text}"));
             h.record(&t);
         };
         done(
@@ -251,6 +273,10 @@ mod tests {
         for value in ["hunter2", "Secret", "lunch", "p4ss"] {
             assert!(!file.contains(value), "{value} in {file}");
         }
+        assert!(
+            file.contains("Finished: sign in"),
+            "an answer without typed text is kept as it is: {file}"
+        );
         // This run still shows the request as asked; a new one shows its length.
         assert_eq!(h.list()[3].text, "type hunter2 Secret");
         let again: Vec<String> = History::open(&d).list().into_iter().map(|e| e.text).collect();
@@ -263,6 +289,34 @@ mod tests {
                 "type [typed 14 chars]"
             ]
         );
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_file_from_before_the_answers_still_opens() {
+        let d = std::env::temp_dir().join(format!("ff-history-older-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let old = r#"[{"uid":"1-1","text":"a","mode":"guide","app":null,"state":"done","started_ms":1,"lines":[],"error":null}]"#;
+        std::fs::write(d.join("history.json"), old).unwrap();
+        assert_eq!(History::open(&d).list()[0].note, None);
+        assert_eq!(History::open(&d).list().len(), 1);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn one_task_is_forgotten_in_the_file_too_unless_it_runs() {
+        let d = std::env::temp_dir().join(format!("ff-history-one-{}", std::process::id()));
+        let h = History::open(&d);
+        for (id, state) in [(1, TaskState::Done), (2, TaskState::Done), (3, TaskState::Running)] {
+            h.record(&task(id, state, 1));
+        }
+        let uid = |id| format!("{}-{id}", h.run());
+        h.remove(&uid(1)).unwrap();
+        h.remove(&uid(3)).unwrap();
+        h.remove("nothing").unwrap();
+        let ids = |h: &History| h.list().into_iter().map(|e| e.uid).collect::<Vec<_>>();
+        assert_eq!(ids(&h), [uid(3), uid(2)]);
+        assert_eq!(ids(&History::open(&d)), [uid(3), uid(2)]);
         std::fs::remove_dir_all(&d).unwrap();
     }
 

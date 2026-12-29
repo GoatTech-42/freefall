@@ -15,5 +15,6 @@ const value = computed(() => props.options.find((o) => o.id === props.modelValue
       v-for="o in options" :key="o.id" :checked="o.id === modelValue" :hint="o.hint" :data-option="o.id" :disabled="o.disabled"
       @click="done(); emit('update:modelValue', o.id)"
     >{{ o.label }}</MenuItem>
+    <slot />
   </DropMenu>
 </template>

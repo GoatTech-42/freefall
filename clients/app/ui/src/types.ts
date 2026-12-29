@@ -10,6 +10,8 @@ export interface TaskInfo {
   state: TaskState
   lines: string[]
   error: string | null
+  /** The answer of a task that ended without saying it. */
+  note?: string | null
 }
 
 export type BrainStatus =
@@ -33,6 +35,14 @@ export interface Boot {
 export interface AppError {
   code: 'no_speech' | 'cancelled' | 'no_key' | 'starting' | 'drive_gated' | 'busy' | 'empty' | 'backend' | 'brain' | 'generic' | 'pick_app' | 'no_apps' | 'consent' | 'mic' | 'drive_owner'
   detail: string | null
+}
+
+export interface DisplayEntry {
+  id: number
+  name: string
+  primary: boolean
+  bounds: [number, number, number, number]
+  key: string
 }
 
 export interface AppEntry {
@@ -90,12 +100,18 @@ export interface Settings {
   onboarding_step: string
   provider: string
   model: string
+  server_url: string
   default_mode: string
   talk_shortcut: string
+  /** '' = off. */
+  open_shortcut: string
+  stop_shortcut: string
   voice_on: boolean
   voice_rate: number
   stt: string
   stt_language: string
+  /** '' = the one the system uses. */
+  microphone: string
   auto_start_brain: boolean
   launch_at_login: boolean
   update_daily: boolean
@@ -103,6 +119,12 @@ export interface Settings {
   consent_recipients: string[]
   private_app: string
   drive_consent: boolean
+  /** The key of the display to share; '' = the main one. */
+  display: string
+  /** Programs that are black in every picture. */
+  hidden_apps: string[]
+  /** '' = as the system. */
+  theme: '' | 'light' | 'dark'
   home_layout: HomeLayout
 }
 
@@ -130,6 +152,12 @@ export interface SettingsView {
   stt_languages: string[]
   mic: string
   recording: boolean
+  /** There is a log folder to open. */
+  logs: boolean
+  /** Why an extra shortcut does not work now. */
+  shortcut_errors: { open?: string; stop?: string }
+  /** A key is saved for the user's own server. */
+  server_key: boolean
 }
 
 export type SpeechRuntime = { state: 'ready' } | { state: 'needs-runtime' } | { state: 'unavailable' }
@@ -152,6 +180,13 @@ export interface HistoryEntry {
   started_ms: number
   lines: string[]
   error: string | null
+  note?: string | null
+}
+
+export interface Mics {
+  names: string[]
+  /** Windows does not let the app use one. */
+  refused: boolean
 }
 
 export interface NotesAnswer {

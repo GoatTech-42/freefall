@@ -28,6 +28,7 @@ pub mod desk;
 pub mod displays;
 pub mod elevated;
 pub mod frame;
+pub mod front;
 pub mod hooks;
 pub mod keys;
 pub mod launch;

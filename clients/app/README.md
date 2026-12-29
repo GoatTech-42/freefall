@@ -13,7 +13,7 @@ clients/app/
 
 ## What it does
 
-- Tray / menu-bar item (Open, Quit; left click toggles the popover).
+- Tray / menu-bar item (Open, Stop the task, Quit; left click toggles the popover).
 - Popover: one request box with the microphone, the mode (dry-run, background, guide; drive is shown and leads
   to its setting while it is off) and the scope (whole screen or one app), and the last task under it. Settings,
   General, Home layout switches to a conversation, with the box at the bottom. What stops a request (no key, no
@@ -30,7 +30,11 @@ clients/app/
 - Keys: `keyring` crate (Keychain, Credential Manager, Secret Service), service `ai.freefall.app`,
   account = the env var name, as the macOS app. A key is written from the UI and never sent back; the
   only reader builds the brain's environment (plus `FREEFALL_APP_KEYS` with names only). Values print as
-  `<redacted>` and are never logged.
+  `<redacted>` and are never logged. Keys of other services that the app itself was started with are left out of the
+  brain's environment, unless its config file names them.
+- Log: `freefall.log` in the app's local data folder, two files of 512 KB at most: times and errors, never what was
+  typed, said or asked. Settings, General, More opens the folder.
+- A task ends after 1 hour (`TASK_SECONDS`).
 - i18n: every user-facing string has Dutch and English keys; the default follows the OS language
   (webview language in the UI, locale variables for the tray). Tests fail if a key is missing in either.
 - Security: CSP `default-src 'none'` with only `'self'` scripts and styles, no remote content, IPC only;
@@ -68,7 +72,8 @@ Driven by the existing client core, which gained an additive UI view (`core/src/
 errors, task updates, drawings and confirmation requests as `UiEvent`s, and `ConfirmPolicy::Ask`. The
 headless binaries set none of it and behave as before.
 
-- Overlay window: transparent, always on top, over the primary monitor, click-through (input region
+- Overlay window: transparent, always on top, over the display the task shares (a task in one app: the primary
+  monitor), click-through (input region
   emptied after the window is shown; a click on a drawing reaches the window below). Seven companion states
   (idle, listening, thinking, working, paused, error, done) from the brain's labels, task updates, errors
   and stop. It hides a few seconds after a task ends.
@@ -79,7 +84,7 @@ headless binaries set none of it and behave as before.
   implemented, and `draw.event` is not sent.
 - Confirm pill: a separate window (the only one that may answer). Cancel denies, Now approves, Esc cancels.
   The countdown is the brain's `countdown_s`; no answer is a denial (protocol rule), so the pill never
-  approves itself. Esc twice (the core's stop) denies open confirmations and clears the overlay.
+  approves itself. The question is shown whole, in the brain's words. Esc twice (the core's stop) denies open confirmations and clears the overlay.
 - Esc twice: the real backends' monitors (XInput2 on X11, the portal shortcut on Wayland, hooks on Windows)
   are passed to the session as before; Stop in the popover injects the same event.
 - Private mode: the scope menu in the request box (whole screen, or one app from the running list, with a filter). The list comes
@@ -87,7 +92,10 @@ headless binaries set none of it and behave as before.
   on Windows (unverified). Background mode requires an app.
 - Drawings are kept off password fields in Private mode (the tree is read only there); a full-screen run cannot
   know where they are.
-- Not done: companion that follows the pointer, draw layer per display (primary monitor only), HiDPI scaling
+- Settings, Privacy, More: apps the model never sees. Their windows are black in every picture, as those of password
+  managers are, and such an app can not be shared on its own.
+- The overlay, the pill and the popover are left out of screen pictures only while a task runs.
+- Not done: companion that follows the pointer, drawings on another display for a task in one app, HiDPI scaling
   of drawings beyond the core's points, `draw.event`.
 
 ## Phase 3: voice
@@ -102,7 +110,9 @@ headless binaries set none of it and behave as before.
   portal is not used yet.
 - Microphone behind a `Microphone` trait: a fake, a synthetic tone (`--fake`), `pw-record`/`arecord` on
   Linux (already 24 kHz mono PCM16), cpal (WASAPI) on Windows. It is opened on press and closed on release, and
-  let go after 60 s if the release is lost. Audio goes out as `audio_in` media frames (header `>BdI`, PCM16
+  let go after 60 s if the release is lost. It is also open while its level shows in Settings, Voice, and
+  during the test there, which does nothing on the screen. Settings names the microphone to use; one that is not
+  connected is an error, never another one. Audio goes out as `audio_in` media frames (header `>BdI`, PCM16
   little endian, 40 ms chunks) and `input.audio.end`, as `Audio.swift` and the brain's `media()` expect. The
   brain transcribes it, names the task, and runs it; "No speech heard" and busy errors end the voice task.
 - Spoken replies, off by default, behind a `Speaker` trait: `spd-say` on Linux (text passed after `--`),
@@ -122,17 +132,18 @@ headless binaries set none of it and behave as before.
   talk key until then, and the UI shows "What is sent"). "Set up later" on the first step leaves setup; the home
   page then asks for what is missing. The page left on is saved and resumes.
 - Agent page: provider menu, key paste into the credential store (never shown again), "Use my ChatGPT plan"
-  (runs `codex login status` from trusted folders only and keeps one category), the Demo model (dry run or
+  (runs `codex login status` from trusted folders only and keeps one category; a sign-in that this can not see is
+  asked of the brain), your own server with an OpenAI-compatible address (https, or http on this computer), the Demo model (dry run or
   Guide only). A key is checked with its provider before it is saved: a refused key is not saved, and one that
   could not be checked, or whose account has no credit, is saved only when the user says so.
 - Ready page: what this computer still needs, and a first dry run, offered only when a model can answer.
 - Permissions per OS: Linux checks the display, the portal (Wayland), AT-SPI, a tray host and a recorder;
   Windows has nothing to grant except the microphone and says the elevated-window Esc limit.
-- Settings: models, voice, brain (start automatically), privacy (per-app notes through the brain's
-  `notes --json`, clear history, What is sent), general (language override, launch at login by XDG autostart
+- Settings: models, voice, brain (start automatically, the display to share when there are several, shortcuts that open Freefall and stop the task), privacy (per-app notes through the brain's
+  `notes --json`, clear history, What is sent), general (language override, theme, launch at login by XDG autostart
   entry or the per-user Run key, daily update check and Check now through `update check --json`, run the guide
   again). Settings are validated JSON in the app config folder, owner-only.
-- History: tasks with their result lines (the task book), search, grouped by day, Run again, Clear. Kept on
+- History: tasks with their result lines (the task book), search, grouped by day, Run again, Delete this task, Clear. Kept on
   this computer only (JSON, owner-only).
 - Not done: update download and install (only the check), HiDPI or multi-monitor tuning, per-step timing clocks
   in History, the Live model option, the richer `x-draw` lines (the app sends no `draw` capability).
@@ -201,7 +212,7 @@ has run on GitHub. Tauri's own bundler downloads its tools (WiX, NSIS, linuxdepl
 |---|---|
 | `freefall-client-core` incl. draw, UI events, confirmations, audio | ran and passed on Linux |
 | `freefall-app-core`: 90 unit tests, 11 integration tests against the real brain (fake model), a scripted brain and its own tools | ran and passed on Linux |
-| UI: Vitest (137 tests, both languages), `vue-tsc`, `vite build` | ran and passed |
+| UI: Vitest (162 tests, both languages), `vue-tsc`, `vite build` | ran and passed |
 | Drive: consent and owner proof against the real brain and a stand-in; X11 Drive e2e (XTest, GTK fixture, takeover, Esc twice) under Xvfb | ran and passed (`clients/linux/scripts/e2e.sh`) |
 | Packaging: deb and rpm built, deb extracted and run under Xvfb; SHA256SUMS; actionlint and workflow policy | ran |
 | Tauri shell on Linux under Xvfb (no window manager, no compositor): popover, IPC, CSP, capabilities, overlay, pill, onboarding walk-through with the Demo model, history, settings (before the redesign of the popover), speech-model list from the real brain, shortcut recorder, Talk button and Ctrl+Space (tone microphone) through the real brain to a finished task | ran; screenshots in the session notes |

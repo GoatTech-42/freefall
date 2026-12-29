@@ -13,7 +13,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use freefall_client_core::backend::{Input, TypedCheck};
 use freefall_client_core::consent;
+use freefall_client_core::plan::PlannedEvent;
+use freefall_client_core::privacy::{self, TargetBinding};
 use freefall_client_core::protocol::Mode;
 use freefall_client_core::runner::{self, Args, UiHooks};
 use freefall_client_core::safety::{UserEvent, UserEventKind};
@@ -28,6 +31,9 @@ use crate::owner::OwnerToken;
 pub const MODES: [Mode; 4] = [Mode::DryRun, Mode::Background, Mode::Guide, Mode::Drive];
 /// The id of the confirm pill's consent question (a confirmation of the brain has its own).
 pub const CONSENT_ID: &str = "consent";
+/// Longest a task runs. Stop and Esc twice end it at any time before; the
+/// words `result.failed.time.text` name this limit.
+pub const TASK_SECONDS: u64 = 60 * 60;
 const CONSENT_WAIT: Duration = Duration::from_secs(120);
 const MAX_LINES: usize = 500;
 const MAX_TASKS: usize = 50;
@@ -45,7 +51,7 @@ impl AppError {
     fn new(code: &'static str) -> Self {
         AppError { code, detail: None }
     }
-    fn with(code: &'static str, detail: impl Into<String>) -> Self {
+    pub(crate) fn with(code: &'static str, detail: impl Into<String>) -> Self {
         AppError {
             code,
             detail: Some(detail.into()),
@@ -72,6 +78,8 @@ pub struct TaskInfo {
     pub state: TaskState,
     pub lines: Vec<String>,
     pub error: Option<String>,
+    /// The answer of a task that ended without saying it.
+    pub note: Option<String>,
 }
 
 /// Where task changes go (the Tauri shell emits them to the window).
@@ -83,6 +91,46 @@ pub trait EventSink: Send + Sync + 'static {
     fn said(&self, _text: &str) {}
     /// Esc twice or Stop: anything being spoken must stop.
     fn speech_stop(&self) {}
+    /// Drive is about to use the real pointer and keyboard: this app's own
+    /// windows leave, and the user's app is in front again. An error keeps the
+    /// input from being sent.
+    fn step_aside(&self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// Drive input that never lands in Freefall itself: before every batch the
+/// app's windows step aside, and what would still hit one is not sent.
+struct Aside {
+    inner: Box<dyn Input>,
+    sink: Arc<dyn EventSink>,
+}
+
+impl Input for Aside {
+    fn name(&self) -> &'static str {
+        self.inner.name()
+    }
+    fn take_typed_check(&mut self) -> Option<TypedCheck> {
+        self.inner.take_typed_check()
+    }
+    fn post(
+        &mut self,
+        events: &[PlannedEvent],
+        mode: Mode,
+        target: Option<TargetBinding>,
+    ) -> Result<&'static str, String> {
+        self.sink.step_aside()?;
+        self.inner.post(events, mode, target)
+    }
+    fn held(&self) -> Vec<String> {
+        self.inner.held()
+    }
+    fn release_all(&mut self) -> Result<Vec<String>, String> {
+        self.inner.release_all()
+    }
+    fn let_go(&mut self) -> Result<Vec<String>, String> {
+        self.inner.let_go()
+    }
 }
 
 pub struct NullSink;
@@ -116,6 +164,9 @@ struct Shared {
     brain_url: Option<String>,
     /// The display full screen tasks share, by its key. None: display 1.
     display: Option<String>,
+    /// Where the display of the running full screen task begins: the drawings
+    /// belong there. None: the main display.
+    drawn_at: Option<[f64; 2]>,
 }
 
 #[derive(Clone)]
@@ -144,6 +195,7 @@ impl Bridge {
                 owner: None,
                 brain_url: None,
                 display: None,
+                drawn_at: None,
             })),
         }
     }
@@ -192,7 +244,8 @@ impl Bridge {
 
     /// Running apps for the Private mode picker.
     pub fn list_apps(&self) -> Result<Vec<AppEntry>, AppError> {
-        self.factory.list_apps().map_err(|e| AppError::with("backend", e))
+        let apps = self.factory.list_apps().map_err(|e| AppError::with("backend", e))?;
+        Ok(shown(apps))
     }
 
     /// Displays for the full screen picker.
@@ -213,9 +266,16 @@ impl Bridge {
             return Ok(None);
         };
         let there = self.factory.list_displays()?;
-        there.iter().find(|d| d.key == key).map(|d| Some(d.id)).ok_or_else(|| {
-            "the display you chose is not connected, so nothing was shared. Connect it or choose another one".into()
-        })
+        let found = there
+            .iter()
+            .find(|d| d.key == key)
+            .ok_or("the display you chose is not connected, so nothing was shared. Connect it or choose another one")?;
+        self.shared.lock().unwrap().drawn_at = Some([found.bounds[0], found.bounds[1]]);
+        Ok(Some(found.id))
+    }
+
+    pub fn drawn_at(&self) -> Option<[f64; 2]> {
+        self.shared.lock().unwrap().drawn_at
     }
 
     /// The user's answer from the confirm pill. Only an open confirmation
@@ -298,6 +358,7 @@ impl Bridge {
                 state: TaskState::Running,
                 lines: Vec::new(),
                 error: None,
+                note: None,
             });
             if s.tasks.len() > MAX_TASKS {
                 s.tasks.remove(0);
@@ -330,6 +391,16 @@ impl Bridge {
         }
     }
 
+    /// Stop whatever runs now (the tray menu names no task).
+    pub fn stop_running(&self) -> bool {
+        let running = self
+            .tasks()
+            .iter()
+            .find(|t| t.state == TaskState::Running)
+            .map(|t| t.id);
+        running.is_some_and(|id| self.stop(id))
+    }
+
     fn update(&self, id: u64, f: impl FnOnce(&mut TaskInfo)) {
         {
             let mut s = self.shared.lock().unwrap();
@@ -348,7 +419,12 @@ impl Bridge {
     }
 
     fn run(&self, id: u64, text: Option<String>, mode: Mode, private: Option<String>, stop: Arc<AtomicBool>) {
-        let result = self.run_session(id, text.as_deref(), mode, private.as_deref(), &stop);
+        // A crash in here is a failed task too: everything that waits for its
+        // end (Stop, the next request, the windows kept out of the picture) goes on.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.run_session(id, text.as_deref(), mode, private.as_deref(), &stop)
+        }))
+        .unwrap_or_else(|_| Err("Freefall ran into a problem of its own and ended the task".into()));
         let stopped = stop.load(Ordering::SeqCst);
         self.update(id, |t| match (&result, stopped) {
             (_, true) => t.state = TaskState::Stopped,
@@ -423,7 +499,8 @@ impl Bridge {
         answer.map(|yes| if yes { "\n".to_string() } else { "n\n".to_string() })
     }
 
-    fn name_voice_task(&self, id: u64, title: &str) {
+    /// True when this gave the task its name.
+    fn name_voice_task(&self, id: u64, title: &str) -> bool {
         let named = {
             let mut s = self.shared.lock().unwrap();
             s.tasks
@@ -435,11 +512,43 @@ impl Bridge {
         if named {
             self.emit(id);
         }
+        named
+    }
+
+    /// A finished task that said nothing left its answer in a note.
+    fn answer_with(&self, id: u64, note: Option<&str>) {
+        if let Some(note) = note.map(str::trim).filter(|n| !n.is_empty()) {
+            self.update(id, |t| t.note = Some(note.to_string()));
+        }
     }
 
     fn emit_overlay(&self) {
         let m = self.shared.lock().unwrap().overlay.clone();
         self.sink.overlay_changed(&m);
+    }
+
+    /// The apps the user never shows the model. A task in one of them ends.
+    pub fn hide_apps(&self, apps: &[String]) {
+        privacy::set_never_shown(apps);
+        let inside = |t: &TaskInfo| t.state == TaskState::Running && t.app.as_deref().is_some_and(privacy::never_shown);
+        if self.tasks().iter().any(inside) {
+            self.stop_running();
+        }
+    }
+
+    /// An app the user never shows the model is not one to share either: its
+    /// frames would be black, but its controls are read by name. When a list
+    /// exists and nothing tells which app this is, it is not shared.
+    fn may_share(&self, pid: u32) -> Result<(), String> {
+        if !privacy::any_never_shown() {
+            return Ok(());
+        }
+        let hidden = "Settings, Privacy says that the model never sees this app. Take it off the list to share it.";
+        let apps = self.factory.list_apps()?;
+        match apps.iter().find(|a| a.pid == pid) {
+            Some(a) if !privacy::never_shown(&a.name) => Ok(()),
+            _ => Err(hidden.into()),
+        }
     }
 
     fn run_session(
@@ -450,8 +559,24 @@ impl Bridge {
         private: Option<&str>,
         stop: &Arc<AtomicBool>,
     ) -> Result<(), String> {
+        self.shared.lock().unwrap().drawn_at = None;
         let display = if private.is_none() { self.display_now()? } else { None };
         let mut prepared = self.factory.build(mode, private)?;
+        if private.is_some() {
+            self.may_share(prepared.hooks.target.pid)?;
+        }
+        if mode == Mode::Drive {
+            prepared.backends.input = Box::new(Aside {
+                inner: prepared.backends.input,
+                sink: self.sink.clone(),
+            });
+            // From the first look at the screen on the user's app is in front.
+            // A spoken request keeps the window until it is heard: the button
+            // held in it is what ends the recording.
+            if text.is_some() {
+                let _ = self.sink.step_aside();
+            }
+        }
         prepared.hooks.user_events = with_stop(prepared.hooks.user_events, stop.clone());
         // The brain this app started proves its token before anything is sent
         // (the client core's owner handshake); any other brain is named unverified.
@@ -507,7 +632,12 @@ impl Bridge {
                     UiEvent::Say { text } => observer.sink.said(text),
                     UiEvent::Stopped => observer.sink.speech_stop(),
                     // A spoken request has no text until the brain has heard it.
-                    UiEvent::Task { title, .. } => observer.name_voice_task(id, title),
+                    UiEvent::Task { title, note, .. } => {
+                        observer.answer_with(id, note.as_deref());
+                        if observer.name_voice_task(id, title) && mode == Mode::Drive {
+                            let _ = observer.sink.step_aside();
+                        }
+                    }
                     _ => {}
                 }
                 observer.shared.lock().unwrap().overlay.apply(&e);
@@ -554,6 +684,11 @@ fn with_stop(mut inner: UserMonitor, stop: Arc<AtomicBool>) -> UserMonitor {
 
 /// How long the UI waits for a finished task in tests.
 pub const TEST_WAIT: Duration = Duration::from_secs(30);
+
+fn shown(mut apps: Vec<AppEntry>) -> Vec<AppEntry> {
+    apps.retain(|a| !privacy::never_shown(&a.name));
+    apps
+}
 
 #[cfg(test)]
 mod tests {
@@ -611,6 +746,93 @@ mod tests {
         assert!(MODES.contains(&Mode::Drive), "still listed for the UI");
     }
 
+    /// Notes the order of what happens, and may refuse to leave the front.
+    #[derive(Default)]
+    struct Stage {
+        seen: M<Vec<&'static str>>,
+        stays: bool,
+    }
+    impl EventSink for Stage {
+        fn task_changed(&self, _: &TaskInfo) {}
+        fn step_aside(&self) -> Result<(), String> {
+            self.seen.lock().unwrap().push("aside");
+            if self.stays {
+                Err("still in front".into())
+            } else {
+                Ok(())
+            }
+        }
+    }
+    struct Hand(Arc<Stage>);
+    impl Input for Hand {
+        fn name(&self) -> &'static str {
+            "hand"
+        }
+        fn post(&mut self, _: &[PlannedEvent], _: Mode, _: Option<TargetBinding>) -> Result<&'static str, String> {
+            self.0.seen.lock().unwrap().push("input");
+            Ok("hand")
+        }
+        fn held(&self) -> Vec<String> {
+            vec!["shift".into()]
+        }
+        fn let_go(&mut self) -> Result<Vec<String>, String> {
+            Ok(vec!["shift".into()])
+        }
+    }
+
+    #[test]
+    fn drive_input_waits_until_freefall_is_out_of_the_way() {
+        let stage = Arc::new(Stage::default());
+        let mut input = Aside {
+            inner: Box::new(Hand(stage.clone())),
+            sink: stage.clone(),
+        };
+        assert_eq!(input.post(&[], Mode::Drive, None).unwrap(), "hand");
+        assert_eq!(*stage.seen.lock().unwrap(), ["aside", "input"]);
+        assert_eq!((input.name(), input.held().len()), ("hand", 1));
+        assert_eq!(input.let_go().unwrap(), ["shift"], "held input is still let go");
+
+        let stage = Arc::new(Stage {
+            stays: true,
+            ..Default::default()
+        });
+        let mut input = Aside {
+            inner: Box::new(Hand(stage.clone())),
+            sink: stage.clone(),
+        };
+        assert!(input.post(&[], Mode::Drive, None).is_err());
+        assert_eq!(*stage.seen.lock().unwrap(), ["aside"], "nothing is typed into Freefall");
+    }
+
+    #[test]
+    fn a_long_task_gets_its_time_and_the_limit_is_said() {
+        use crate::i18n::{Lang, t};
+        let hours = TASK_SECONDS / 3600;
+        assert!((1..=4).contains(&hours), "longer than five minutes, and still a limit");
+        assert!(t(Lang::En, "result.failed.time.text").contains(&format!("after {hours} hour")));
+        assert!(t(Lang::Nl, "result.failed.time.text").contains(&format!("na {hours} uur")));
+    }
+
+    #[test]
+    fn an_app_the_model_never_sees_is_neither_listed_nor_shared() {
+        // Another name than the other tests use: the list is one per process.
+        let app = |name: &str, pid| AppEntry {
+            ask: name.into(),
+            name: name.into(),
+            pid,
+        };
+        let apps = vec![app("FixtureApp", 1), app("Some-Diary", 2)];
+        let (b, _) = bridge("ws://127.0.0.1:1/v1/session");
+        assert_eq!(b.may_share(99), Ok(()), "without a list nothing is asked");
+        b.hide_apps(&["some-diary".into()]);
+        assert_eq!(shown(apps), vec![app("FixtureApp", 1)]);
+        let known = b.factory.list_apps().unwrap()[0].pid;
+        let (yes, unknown) = (b.may_share(known), b.may_share(known + 1));
+        b.hide_apps(&[]);
+        assert_eq!(yes, Ok(()));
+        assert!(unknown.unwrap_err().contains("never sees this app"));
+    }
+
     #[test]
     fn a_chosen_display_that_is_gone_fails_the_task_instead_of_sharing_another() {
         let (b, _) = bridge("ws://127.0.0.1:1/v1/session");
@@ -621,7 +843,9 @@ mod tests {
             (1, "Display 1", true)
         );
         b.set_display(Some(&there[0].key));
+        assert_eq!(b.drawn_at(), None);
         assert_eq!(b.display_now(), Ok(Some(1)));
+        assert_eq!(b.drawn_at(), Some([there[0].bounds[0], there[0].bounds[1]]));
         b.set_display(Some("unplugged"));
         let t = wait_not_running(&b, b.ask("look", "dry-run", None).unwrap());
         assert_eq!(t.state, TaskState::Failed);
@@ -629,6 +853,7 @@ mod tests {
         // An app has its own display.
         let t = wait_not_running(&b, b.ask("look", "dry-run", Some("FixtureApp")).unwrap());
         assert!(!t.error.unwrap().contains("the display you chose"));
+        assert_eq!(b.drawn_at(), None, "the last task was in an app");
         b.set_display(None);
         assert_eq!(b.display_now(), Ok(None));
     }
@@ -656,6 +881,78 @@ mod tests {
         assert!(rec.0.lock().unwrap().len() >= 2, "started and finished events");
         // The slot is free again.
         assert!(b.ask("again", "guide", None).is_ok());
+    }
+
+    #[test]
+    fn a_crash_ends_the_task_like_any_other_failure() {
+        struct Crash;
+        impl BackendFactory for Crash {
+            fn client_name(&self) -> String {
+                "crash/1".into()
+            }
+            fn label(&self) -> &'static str {
+                "fake"
+            }
+            fn build(&self, _: Mode, _: Option<&str>) -> Result<crate::os::Prepared, String> {
+                panic!("a backend that crashes (expected in this test)")
+            }
+            fn list_apps(&self) -> Result<Vec<AppEntry>, String> {
+                Ok(vec![])
+            }
+        }
+        let rec = Arc::new(Rec::default());
+        let cfg = BridgeConfig {
+            brain_url: "ws://127.0.0.1:1/v1/session".into(),
+            seconds: 5,
+        };
+        let b = Bridge::new(cfg, Arc::new(Crash), rec.clone());
+        let id = b.ask("hello", "dry-run", None).unwrap();
+        assert_eq!(wait_not_running(&b, id).state, TaskState::Failed);
+        let last = rec.0.lock().unwrap().last().unwrap().state;
+        assert_eq!(last, TaskState::Failed, "the window hears of the end");
+        let end = std::time::Instant::now() + TEST_WAIT;
+        while b.busy() && std::time::Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(b.ask("again", "dry-run", None).is_ok(), "the slot is free again");
+    }
+
+    #[test]
+    fn the_note_of_a_silent_task_becomes_its_answer() {
+        let (b, rec) = bridge("ws://127.0.0.1:1/v1/session");
+        let id = b.ask("how many files", "dry-run", None).unwrap();
+        wait_not_running(&b, id);
+        b.answer_with(id, None);
+        b.answer_with(id, Some("  "));
+        assert_eq!(b.tasks()[0].note, None);
+        b.answer_with(id, Some("There are 12 files."));
+        assert_eq!(b.tasks()[0].note.as_deref(), Some("There are 12 files."));
+        let sent = serde_json::to_value(rec.0.lock().unwrap().last().unwrap()).unwrap();
+        assert_eq!(sent["note"], "There are 12 files.", "the window gets it");
+    }
+
+    #[test]
+    fn stop_without_a_task_id_stops_the_one_that_runs() {
+        let (b, _) = bridge("ws://127.0.0.1:1/v1/session");
+        assert!(!b.stop_running(), "nothing runs");
+        let stop = Arc::new(AtomicBool::new(false));
+        {
+            let mut s = b.shared.lock().unwrap();
+            s.stop = Some(stop.clone());
+            for (id, state) in [(1, TaskState::Done), (2, TaskState::Running)] {
+                s.tasks.push(TaskInfo {
+                    id,
+                    text: "t".into(),
+                    mode: "drive",
+                    app: None,
+                    state,
+                    lines: vec![],
+                    error: None,
+                    note: None,
+                });
+            }
+        }
+        assert!(b.stop_running() && stop.load(Ordering::SeqCst));
     }
 
     #[test]

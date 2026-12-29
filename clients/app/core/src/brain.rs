@@ -18,6 +18,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::keys::Secret;
+use crate::log::{self, Log};
 use crate::owner::{OwnerToken, TOKEN_ENV};
 use freefall_client_core::owner;
 
@@ -67,6 +68,60 @@ pub fn find_python(exe: &Path, resource_dir: Option<&Path>, get: &dyn Fn(&str) -
         .or_else(|| bundled_python(exe))
 }
 
+/// Secrets of services the brain never talks to, by the names their own tools
+/// give them. The brain reads pages and runs model output, so it does not hold
+/// what it has no use for.
+const FOREIGN_SECRETS: [&str; 24] = [
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+    "AZURE_CLIENT_SECRET",
+    "BITBUCKET_TOKEN",
+    "CARGO_REGISTRY_TOKEN",
+    "CLOUDFLARE_API_TOKEN",
+    "DATABASE_URL",
+    "DIGITALOCEAN_ACCESS_TOKEN",
+    "DOCKER_PASSWORD",
+    "GH_TOKEN",
+    "GITHUB_PAT",
+    "GITHUB_TOKEN",
+    "GITLAB_TOKEN",
+    "HEROKU_API_KEY",
+    "NODE_AUTH_TOKEN",
+    "NPM_TOKEN",
+    "NUGET_API_KEY",
+    "PGPASSWORD",
+    "PYPI_TOKEN",
+    "SENTRY_AUTH_TOKEN",
+    "SLACK_BOT_TOKEN",
+    "SLACK_TOKEN",
+    "STRIPE_SECRET_KEY",
+    "TWILIO_AUTH_TOKEN",
+];
+
+/// Start `cmd` without them. Everything else stays, provider keys the user set
+/// among it, and so does a name the user's own settings file reads a key from.
+pub fn drop_foreign_secrets(cmd: &mut Command) {
+    let named = std::env::home_dir()
+        .map(|h| h.join(".config").join("freefall").join("config.toml"))
+        .and_then(|p| std::fs::read(p).ok())
+        .unwrap_or_default();
+    for name in foreign_secrets(&String::from_utf8_lossy(&named)) {
+        cmd.env_remove(name);
+    }
+}
+
+fn foreign_secrets(settings_file: &str) -> impl Iterator<Item = &'static str> {
+    let words: Vec<&str> = settings_file
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .collect();
+    let keep: Vec<bool> = FOREIGN_SECRETS.iter().map(|n| words.contains(n)).collect();
+    FOREIGN_SECRETS
+        .into_iter()
+        .zip(keep)
+        .filter(|(_, k)| !k)
+        .map(|(n, _)| n)
+}
+
 /// The brain command on `addr`, with `env` as its provider keys and `extra`
 /// validated arguments (provider, speech model; see `Settings::brain_args`).
 pub fn command(python: &Path, addr: SocketAddr, env: &[(String, Secret)], extra: &[String]) -> Command {
@@ -90,6 +145,7 @@ pub fn command(python: &Path, addr: SocketAddr, env: &[(String, Secret)], extra:
         .arg("--owner-token-stdin")
         .env("FREEFALL_EXIT_WITH_APP", "1")
         .env_remove(TOKEN_ENV);
+    drop_foreign_secrets(&mut cmd);
     for (k, v) in env {
         cmd.env(k, v.expose());
     }
@@ -116,7 +172,7 @@ pub struct StartedBrain {
 
 impl StartedBrain {
     pub fn start(cmd: Command, addr: SocketAddr, wait: Duration) -> Result<Self, String> {
-        Self::start_with_token(cmd, addr, wait, None)
+        Self::start_with_token(cmd, addr, wait, None, &Log::default())
     }
 
     /// [`StartedBrain::start`], with the owner token for a brain that reads
@@ -126,6 +182,7 @@ impl StartedBrain {
         addr: SocketAddr,
         wait: Duration,
         token: Option<&str>,
+        log: &Log,
     ) -> Result<Self, String> {
         let mut child = cmd
             .stdin(Stdio::piped())
@@ -137,10 +194,10 @@ impl StartedBrain {
         let output = Arc::new(Mutex::new(Vec::new()));
         let mut readers = Vec::new();
         if let Some(out) = child.stdout.take() {
-            readers.push(read_lines(out, output.clone()));
+            readers.push(read_lines(out, output.clone(), log));
         }
         if let Some(err) = child.stderr.take() {
-            readers.push(read_lines(err, output.clone()));
+            readers.push(read_lines(err, output.clone(), log));
         }
         let mut brain = StartedBrain { child, output, readers };
         if let (Some(token), Some(stdin)) = (token, brain.child.stdin.as_mut()) {
@@ -266,7 +323,8 @@ impl Drop for StartedBrain {
     }
 }
 
-fn read_lines(stream: impl Read + Send + 'static, output: Arc<Mutex<Vec<String>>>) -> JoinHandle<()> {
+fn read_lines(stream: impl Read + Send + 'static, output: Arc<Mutex<Vec<String>>>, log: &Log) -> JoinHandle<()> {
+    let mut kept = log.brain();
     std::thread::spawn(move || {
         let mut reader = BufReader::new(stream);
         let mut buf = Vec::new();
@@ -277,6 +335,7 @@ fn read_lines(stream: impl Read + Send + 'static, output: Arc<Mutex<Vec<String>>
             if !buf.is_empty() {
                 let line = String::from_utf8_lossy(&buf).trim_end().to_string();
                 buf.clear();
+                kept.read(&line);
                 let mut lines = output.lock().unwrap_or_else(|e| e.into_inner());
                 lines.push(line);
                 if lines.len() > KEEP_LINES {
@@ -321,6 +380,7 @@ pub struct BrainManager {
     owner: Option<OwnerToken>,
     /// Said when the asked port was held by another program and the brain moved.
     moved: Option<String>,
+    log: Log,
 }
 
 impl BrainManager {
@@ -333,7 +393,24 @@ impl BrainManager {
             last_error: None,
             owner: None,
             moved: None,
+            log: Log::default(),
         })
+    }
+
+    /// Starts and ends of the brain go to `log`.
+    pub fn with_log(mut self, log: Log) -> Self {
+        self.log = log;
+        self
+    }
+
+    /// The brain this app started has ended by itself: remember why.
+    fn look(&mut self) {
+        if let Some(why) = self.started.as_mut().and_then(StartedBrain::exited) {
+            self.started = None;
+            // Up to its own output, which can hold anything.
+            self.log.line(why.split(" Its output:").next().unwrap_or_default());
+            self.last_error = Some(why);
+        }
     }
 
     /// The owner token, while the brain this app started is the one answering.
@@ -354,12 +431,7 @@ impl BrainManager {
         extra: &[String],
         wait: Duration,
     ) -> BrainStatus {
-        if let Some(b) = self.started.as_mut() {
-            if let Some(why) = b.exited() {
-                self.started = None;
-                self.last_error = Some(why);
-            }
-        }
+        self.look();
         // Our own brain: it says "owner-only", as one another app started.
         if self.started.is_some() {
             if matches!(
@@ -401,8 +473,9 @@ impl BrainManager {
             Err(e) => return self.down(&e),
         };
         let cmd = command(python, self.addr, &env, extra);
-        match StartedBrain::start_with_token(cmd, self.addr, wait, Some(token.expose())) {
+        match StartedBrain::start_with_token(cmd, self.addr, wait, Some(token.expose()), &self.log) {
             Ok(b) => {
+                self.log.line(&format!("the brain answers on {}", self.addr));
                 self.started = Some(b);
                 self.owner = Some(token);
                 self.last_error = None;
@@ -414,12 +487,7 @@ impl BrainManager {
 
     /// A passive check (no start): is something answering now?
     pub fn status(&mut self) -> BrainStatus {
-        if let Some(b) = self.started.as_mut() {
-            if let Some(why) = b.exited() {
-                self.started = None;
-                self.last_error = Some(why);
-            }
-        }
+        self.look();
         match owner::listener(self.addr, PROBE_WAIT) {
             owner::Listener::Freefall | owner::Listener::OwnerOnly if self.started.is_some() => BrainStatus::Started,
             owner::Listener::Freefall => BrainStatus::Connected,
@@ -447,6 +515,7 @@ impl BrainManager {
     }
 
     fn down(&mut self, detail: &str) -> BrainStatus {
+        self.log.line(&format!("no brain: {}", log::kind(detail)));
         self.last_error = Some(detail.to_string());
         BrainStatus::Disconnected {
             detail: detail.to_string(),
@@ -628,6 +697,44 @@ mod tests {
     }
 
     #[test]
+    fn secrets_of_other_services_stay_out_of_the_brain() {
+        let key = vec![("OPENAI_API_KEY".to_string(), Secret::new("k"))];
+        let cmd = command(Path::new("python"), free_addr(), &key, &[]);
+        let env: Vec<_> = cmd
+            .get_envs()
+            .map(|(k, v)| (k.to_str().unwrap(), v.is_some()))
+            .collect();
+        for gone in ["AWS_SECRET_ACCESS_KEY", "GITHUB_TOKEN", "GH_TOKEN", "NPM_TOKEN"] {
+            assert!(env.contains(&(gone, false)), "{gone} is taken out");
+        }
+        assert!(env.contains(&("OPENAI_API_KEY", true)));
+        // A key the brain has a use for is never on the list, however it is set.
+        for used in crate::keys::KEY_NAMES.iter().copied().chain([
+            "CLAUDE_API_KEY",
+            "GOOGLE_API_KEY",
+            "DEEPSEEK_API_KEY",
+            "AI_GATEWAY_API_KEY",
+            "OPENAI_COMPATIBLE_API_KEY",
+            "OLLAMA_API_KEY",
+            "TYPESAFE_API_KEY",
+            "LIQUID_API_KEY",
+            "DASHSCOPE_API_KEY",
+            "FREEFALL_DEXTER_KEY",
+            "HF_TOKEN",
+        ]) {
+            assert!(!FOREIGN_SECRETS.contains(&used), "{used}");
+        }
+    }
+
+    #[test]
+    fn a_name_in_the_users_settings_file_is_kept() {
+        let file = "[keys]\nopenai-compatible = [\"GITHUB_TOKEN\"]\n";
+        let gone: Vec<_> = foreign_secrets(file).collect();
+        assert!(!gone.contains(&"GITHUB_TOKEN") && gone.contains(&"GH_TOKEN"));
+        assert_eq!(gone.len(), FOREIGN_SECRETS.len() - 1);
+    }
+
+    #[test]
     fn a_missing_program_names_only_the_program() {
         let env = vec![("OPENAI_API_KEY".to_string(), Secret::new("<KEY>"))];
         let cmd = command(Path::new("freefall-no-such-python"), free_addr(), &env, &[]);
@@ -658,7 +765,7 @@ mod tests {
             }
         }
         let output = Arc::new(Mutex::new(Vec::new()));
-        read_lines(Broken(b"note: ready\nerror: no mem"), output.clone())
+        read_lines(Broken(b"note: ready\nerror: no mem"), output.clone(), &Log::default())
             .join()
             .unwrap();
         assert_eq!(*output.lock().unwrap(), ["note: ready", "error: no mem"]);
@@ -679,8 +786,14 @@ mod tests {
             marker.display()
         );
         let token = "a".repeat(64);
-        let mut brain =
-            StartedBrain::start_with_token(sh(&script), addr, Duration::from_secs(20), Some(&token)).unwrap();
+        let mut brain = StartedBrain::start_with_token(
+            sh(&script),
+            addr,
+            Duration::from_secs(20),
+            Some(&token),
+            &Log::default(),
+        )
+        .unwrap();
         std::thread::sleep(Duration::from_millis(500));
         assert_eq!(brain.exited(), None, "stdin closed while the run was on");
         assert!(brain.printed().contains(&format!("note: token {token}")));

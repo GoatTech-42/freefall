@@ -50,12 +50,17 @@ pub fn server_url(text: &str) -> Result<String, &'static str> {
         },
     };
     let ip = host.parse::<std::net::IpAddr>().ok();
-    let named = !host.is_empty()
-        && !host.starts_with(['.', '-'])
-        && host.chars().all(|c| c.is_ascii_alphanumeric() || ".-".contains(c));
+    // Brackets hold an IPv6 address and nothing else.
+    let host_ok = if server.starts_with('[') {
+        host.parse::<std::net::Ipv6Addr>().is_ok()
+    } else {
+        !host.is_empty()
+            && !host.starts_with(['.', '-'])
+            && host.chars().all(|c| c.is_ascii_alphanumeric() || ".-".contains(c))
+    };
     let port_ok = port.is_none_or(|p| p.chars().all(|c| c.is_ascii_digit()) && p.parse::<u16>().is_ok_and(|n| n > 0));
     let path_ok = path.chars().all(|c| c.is_ascii_alphanumeric() || "/._~-".contains(c));
-    if !port_ok || !path_ok || !(named || (server.starts_with('[') && ip.is_some())) {
+    if !port_ok || !path_ok || !host_ok {
         return Err(BAD_ADDRESS);
     }
     if scheme == "http" && host != "localhost" && !ip.is_some_and(|ip| ip.is_loopback()) {

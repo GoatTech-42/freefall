@@ -274,8 +274,8 @@ mod tests {
             assert!(!file.contains(value), "{value} in {file}");
         }
         assert!(
-            file.contains("Finished: type a reply to Anna"),
-            "an answer is kept: {file}"
+            file.contains("Finished: sign in"),
+            "an answer without typed text is kept as it is: {file}"
         );
         // This run still shows the request as asked; a new one shows its length.
         assert_eq!(h.list()[3].text, "type hunter2 Secret");

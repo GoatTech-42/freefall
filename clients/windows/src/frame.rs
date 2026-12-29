@@ -56,6 +56,30 @@ impl Bgra {
         Ok(Bgra { width, height, data })
     }
 
+    /// Not one pixel of any color: nothing was drawn. Alpha does not count.
+    pub fn is_black(&self) -> bool {
+        self.data.chunks_exact(4).all(|px| px[..3] == [0, 0, 0])
+    }
+
+    /// 24-bit BGR rows (GUID_WICPixelFormat24bppBGR), each padded to 4 bytes,
+    /// with their stride. They are packed into the frame's own memory: a
+    /// second full frame of it is not needed.
+    pub fn into_bgr24(mut self) -> (u32, Vec<u8>) {
+        let width = self.width as usize;
+        let stride = (width * 3).div_ceil(4) * 4;
+        for y in 0..self.height as usize {
+            // A padded row is never longer than width * 4, so going forward
+            // no pixel is written over before it is read.
+            for x in 0..width {
+                let s = (y * width + x) * 4;
+                self.data.copy_within(s..s + 3, y * stride + x * 3);
+            }
+            self.data[y * stride + width * 3..(y + 1) * stride].fill(0);
+        }
+        self.data.truncate(stride * self.height as usize);
+        (stride as u32, self.data)
+    }
+
     fn px(&self, x: u32, y: u32) -> &[u8] {
         let i = (y as usize * self.width as usize + x as usize) * 4;
         &self.data[i..i + 4]
@@ -245,13 +269,47 @@ pub fn downscale(src: Bgra, max_width: u32) -> Bgra {
 }
 
 fn resize(src: Bgra, w: u32, h: u32) -> Bgra {
+/// Where box `i` of `target` starts in `source` pixels, to the nearest pixel.
+/// Rounded down, a box could miss the pixel at its centre, which is where a
+/// click on it lands (`Mapping::to_global`): the model would not see it.
+fn box_edge(i: u32, source: u32, target: u32) -> u64 {
+    (i as u64 * source as u64 + (target as u64 - 1) / 2) / target as u64
+}
+
+/// Exactly half as wide and high, as a 4K screen is sent: the same average
+/// as below, without working out the box of every pixel.
+fn half_size(src: &Bgra, width: u32, height: u32) -> Bgra {
+    let mut data = vec![0u8; width as usize * height as usize * 4];
+    let stride = src.width as usize * 4;
+    for (y, row) in data.chunks_exact_mut(width as usize * 4).enumerate() {
+        let start = 2 * y * stride;
+        let (top, bottom) = src.data[start..start + 2 * stride].split_at(stride);
+        let boxes = top.chunks_exact(8).zip(bottom.chunks_exact(8));
+        for ((a, b), pixel) in boxes.zip(row.chunks_exact_mut(4)) {
+            for c in 0..4 {
+                let sum = a[c] as u16 + a[c + 4] as u16 + b[c] as u16 + b[c + 4] as u16;
+                pixel[c] = (sum / 4) as u8;
+            }
+        }
+    }
+    Bgra { width, height, data }
+}
+
+/// To `w` by `h`, neither larger than it is (box filter).
     let mut data = vec![0u8; w as usize * h as usize * 4];
+    if (src.width as u64, src.height as u64) == (2 * w as u64, 2 * h as u64) {
+        return half_size(&src, w, h);
+    }
+    box_filter(src, w, h)
+}
+
+fn box_filter(src: Bgra, w: u32, h: u32) -> Bgra {
     for y in 0..h {
-        let y0 = y as u64 * src.height as u64 / h as u64;
-        let y1 = ((y as u64 + 1) * src.height as u64 / h as u64).max(y0 + 1);
+        let y0 = box_edge(y, src.height, h);
+        let y1 = box_edge(y + 1, src.height, h);
         for x in 0..w {
-            let x0 = x as u64 * src.width as u64 / w as u64;
-            let x1 = ((x as u64 + 1) * src.width as u64 / w as u64).max(x0 + 1);
+            let x0 = box_edge(x, src.width, w);
+            let x1 = box_edge(x + 1, src.width, w);
             let mut acc = [0u64; 4];
             for sy in y0..y1 {
                 for sx in x0..x1 {
@@ -273,21 +331,6 @@ fn resize(src: Bgra, w: u32, h: u32) -> Bgra {
         height: h,
         data,
     }
-}
-
-/// 24-bit BGR rows (GUID_WICPixelFormat24bppBGR), each padded to 4 bytes.
-/// Returns the stride and the buffer.
-pub fn to_bgr24(src: &Bgra) -> (u32, Vec<u8>) {
-    let stride = (src.width as usize * 3).div_ceil(4) * 4;
-    let mut out = vec![0u8; stride * src.height as usize];
-    for y in 0..src.height as usize {
-        for x in 0..src.width as usize {
-            let s = (y * src.width as usize + x) * 4;
-            let d = y * stride + x * 3;
-            out[d..d + 3].copy_from_slice(&src.data[s..s + 3]);
-        }
-    }
-    (stride as u32, out)
 }
 
 /// A registry hive the capture consent is read from.
@@ -921,10 +964,63 @@ mod tests {
 
     #[test]
     fn bgr24_rows_are_padded_to_four_bytes() {
-        let (stride, buf) = to_bgr24(&solid(3, 2, [1, 2, 3]));
-        assert_eq!(stride, 12);
-        assert_eq!(&buf[..9], &[1, 2, 3, 1, 2, 3, 1, 2, 3]);
-        assert_eq!(buf.len(), 24);
+        // Every width of padding; each byte of the frame is its own number.
+        for width in 0..=9u32 {
+            for height in [0, 1, 3] {
+                let data: Vec<u8> = (0..width * height * 4).map(|i| i as u8).collect();
+                let img = Bgra {
+                    width,
+                    height,
+                    data: data.clone(),
+                };
+                let memory = img.data.as_ptr();
+                let (stride, buf) = img.into_bgr24();
+                assert_eq!(stride as usize, (width as usize * 3).div_ceil(4) * 4);
+                assert_eq!(buf.len(), stride as usize * height as usize);
+                assert_eq!(buf.as_ptr(), memory, "packed in place");
+                for (y, row) in buf.chunks(stride.max(1) as usize).enumerate() {
+                    for x in 0..width as usize {
+                        let s = (y * width as usize + x) * 4;
+                        assert_eq!(row[x * 3..x * 3 + 3], data[s..s + 3], "{width}x{height} at {x},{y}");
+                    }
+                    assert!(row[width as usize * 3..].iter().all(|b| *b == 0));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_fitted_frame_shows_the_pixel_a_click_on_it_reaches() {
+        // One bright pixel on a 2560-wide screen, where the click on frame
+        // pixel 1000 lands; rounded down, its box left that pixel out.
+        for (w, h, x, y) in [(2560, 1, 1000, 0), (1, 2560, 0, 1000)] {
+            let mut src = Bgra::black(w, h);
+            let region = [-2560.0, -1440.0, w as f64, h as f64];
+            let (gx, gy) = click(region, &fit(src.clone(), MAX_EDGE), x, y);
+            let sx = (gx.floor() - region[0]) as u32;
+            let sy = (gy.floor() - region[1]) as u32;
+            src.data[((sy * w + sx) * 4) as usize] = 240;
+            assert_eq!(fit(src, MAX_EDGE).px(x as u32, y as u32)[0], 120, "{w}x{h}");
+        }
+    }
+
+    #[test]
+    fn exactly_half_the_size_gives_the_same_picture_faster() {
+        let noise = |width: u32, height: u32| Bgra {
+            width,
+            height,
+            data: (0..width * height * 4).map(|i| (i * 37 % 251) as u8).collect(),
+        };
+        let src = noise(8, 6);
+        assert_eq!(half_size(&src, 4, 3), box_filter(src.clone(), 4, 3));
+        assert_eq!(resize(src.clone(), 4, 3), box_filter(src, 4, 3));
+        // One row or column more is not that case, and its edge still counts.
+        for (w, h) in [(9, 6), (8, 7)] {
+            let mut src = noise(w, h);
+            src.data.fill(0);
+            *src.data.iter_mut().rev().nth(3).unwrap() = 255;
+            assert!(resize(src, 4, 3).px(3, 2)[0] > 0, "{w}x{h}");
+        }
     }
 
     #[test]

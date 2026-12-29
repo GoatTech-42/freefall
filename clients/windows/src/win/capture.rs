@@ -407,8 +407,8 @@ impl WinCapture {
 
     fn encode(&self, img: Bgra, owner: Option<TargetBinding>) -> Result<Frame, String> {
         let img = frame::fit(img, frame::MAX_EDGE);
+            jpeg: self.jpeg.encode(img)?,
         Ok(Frame {
-            jpeg: self.jpeg.encode(&img)?,
             width: img.width,
             height: img.height,
             owner,

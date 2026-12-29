@@ -92,6 +92,7 @@ export interface Settings {
   onboarding_step: string
   provider: string
   model: string
+  server_url: string
   default_mode: string
   talk_shortcut: string
   voice_on: boolean
@@ -136,6 +137,8 @@ export interface SettingsView {
   recording: boolean
   /** There is a log folder to open. */
   logs: boolean
+  /** A key is saved for the user's own server. */
+  server_key: boolean
 }
 
 export type SpeechRuntime = { state: 'ready' } | { state: 'needs-runtime' } | { state: 'unavailable' }

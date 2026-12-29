@@ -104,7 +104,7 @@ describe('apps and providers', () => {
     expect(filterApps(list, 'microsoft')).toHaveLength(1)
   })
   it('groups providers by whether they need a key', () => {
-    expect(grouped(providers).map((g) => [g.key, g.list.map((p) => p.id)])).toEqual([['with', ['openai']], ['without', ['chatgpt', 'demo']]])
+    expect(grouped(providers).map((g) => [g.key, g.list.map((p) => p.id)])).toEqual([['with', ['openai']], ['without', ['chatgpt', 'server', 'demo']]])
     expect(bare('https://openrouter.ai/keys')).toBe('openrouter.ai/keys')
   })
   it('refuses a paste that cannot be a key', () => {

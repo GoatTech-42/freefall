@@ -3,7 +3,7 @@ import type { Api } from '../src/api'
 import type { Settings, SettingsView } from '../src/types'
 
 export const settings = (over: Partial<Settings> = {}): Settings => ({
-  language: '', onboarded: true, onboarding_step: 'agent', provider: 'openai', model: '', default_mode: 'dry-run',
+  language: '', onboarded: true, onboarding_step: 'agent', provider: 'openai', model: '', server_url: '', default_mode: 'dry-run',
   talk_shortcut: 'ctrl+space', voice_on: false, voice_rate: 0.5, stt: '', stt_language: '', microphone: '', auto_start_brain: true,
   launch_at_login: false, update_daily: false, consent_given: true, consent_recipients: ['OpenAI'], private_app: '', drive_consent: false,
   home_layout: 'one-box', ...over,
@@ -12,13 +12,14 @@ export const settings = (over: Partial<Settings> = {}): Settings => ({
 export const providers = [
   { id: 'openai', name: 'OpenAI', vendor: 'openai', key_account: 'OPENAI_API_KEY', default_model: 'gpt', key_page: 'https://platform.openai.com/api-keys' },
   { id: 'chatgpt', name: 'ChatGPT plan', vendor: 'chatgpt', key_account: null, default_model: 'default', key_page: null },
+  { id: 'server', name: 'Your own server', vendor: 'openai-compatible', key_account: null, default_model: '', key_page: null },
   { id: 'demo', name: 'Demo', vendor: 'fake', key_account: null, default_model: 'demo', key_page: null },
 ]
 
 export const view = (over: Partial<SettingsView> = {}, s: Partial<Settings> = {}): SettingsView => ({
   settings: settings(s), recipients: ['OpenAI'], consent_covered: true, model_ready: true, key_state: 'saved', own_brain: false, speech: { state: 'service', name: 'OpenAI' }, hotkey: { state: 'global' }, talk_display: 'Ctrl+Space',
   layouts: 1, default_talk: 'ctrl+space', voice_local: false, providers, speech_models: ['parakeet:v3', 'whisper:small'],
-  stt_languages: ['', 'en', 'nl'], mic: 'fake', recording: false, logs: true, ...over,
+  stt_languages: ['', 'en', 'nl'], mic: 'fake', recording: false, logs: true, server_key: false, ...over,
 })
 
 export const step = (name: string, over: Record<string, unknown> = {}) => ({
@@ -46,6 +47,7 @@ export function mockApi(over: Record<string, unknown> = {}) {
     overlayModel: vi.fn(async () => ({ state: 'idle', say: null, drawings: [], confirm: null, error: null, rev: 0 })),
     settingsGet: vi.fn(async () => view()),
     settingsSet: vi.fn(async (patch: Record<string, unknown>) => view({}, patch as Partial<Settings>)),
+    serverSet: vi.fn(async (server_url: string, model: string) => view({}, { provider: 'server', server_url, model })),
     acceptConsent: vi.fn(async () => view()),
     setContext: vi.fn(async () => {}),
     pttPress: vi.fn(async () => {}),

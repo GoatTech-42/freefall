@@ -19,6 +19,51 @@ pub struct Provider {
     pub key_page: Option<&'static str>,
 }
 
+/// A server of the user's own that speaks the OpenAI API.
+pub const OWN_SERVER: &str = "server";
+/// Its key; it may have none. Stored with the address it belongs to (`KeyStore::set_server`).
+pub const SERVER_KEY: &str = "OPENAI_COMPATIBLE_API_KEY";
+/// Where the brain reads the address.
+pub const SERVER_URL_ENV: &str = "FREEFALL_OPENAI_COMPATIBLE_BASE_URL";
+
+/// Why an address cannot be used, as codes the UI translates.
+pub const BAD_ADDRESS: &str = "bad_address";
+pub const OPEN_ADDRESS: &str = "open_address";
+
+/// The address as it is stored: https, or http on this computer only (keys and
+/// screenshots go there), without credentials, a query or anything odd.
+pub fn server_url(text: &str) -> Result<String, &'static str> {
+    let text = text.trim().trim_end_matches('/');
+    let (scheme, rest) = text.split_once("://").ok_or(BAD_ADDRESS)?;
+    let scheme = scheme.to_ascii_lowercase();
+    if text.len() > 200 || !["http", "https"].contains(&scheme.as_str()) {
+        return Err(BAD_ADDRESS);
+    }
+    let (server, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    let server = server.to_ascii_lowercase();
+    let (host, port) = match server.strip_prefix('[').and_then(|s| s.split_once(']')) {
+        Some((v6, "")) => (v6, None),
+        Some((v6, port)) => (v6, Some(port.strip_prefix(':').ok_or(BAD_ADDRESS)?)),
+        None => match server.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (server.as_str(), None),
+        },
+    };
+    let ip = host.parse::<std::net::IpAddr>().ok();
+    let named = !host.is_empty()
+        && !host.starts_with(['.', '-'])
+        && host.chars().all(|c| c.is_ascii_alphanumeric() || ".-".contains(c));
+    let port_ok = port.is_none_or(|p| p.chars().all(|c| c.is_ascii_digit()) && p.parse::<u16>().is_ok_and(|n| n > 0));
+    let path_ok = path.chars().all(|c| c.is_ascii_alphanumeric() || "/._~-".contains(c));
+    if !port_ok || !path_ok || !(named || (server.starts_with('[') && ip.is_some())) {
+        return Err(BAD_ADDRESS);
+    }
+    if scheme == "http" && host != "localhost" && !ip.is_some_and(|ip| ip.is_loopback()) {
+        return Err(OPEN_ADDRESS);
+    }
+    Ok(format!("{scheme}://{server}{path}"))
+}
+
 impl Provider {
     /// The Demo model replays a script without looking at the screen.
     pub fn scripted(&self) -> bool {
@@ -81,6 +126,15 @@ pub const PROVIDERS: &[Provider] = &[
         vendor: "chatgpt",
         key_account: None,
         default_model: "default",
+        key_page: None,
+    },
+    // An address, a model and perhaps a key, all of the user's own (`Settings::server_url`).
+    Provider {
+        id: OWN_SERVER,
+        name: "Your own server",
+        vendor: "openai-compatible",
+        key_account: None,
+        default_model: "",
         key_page: None,
     },
     Provider {
@@ -184,6 +238,47 @@ mod tests {
                 assert!(p.key_page.is_some_and(|u| u.starts_with("https://")), "{}", p.id);
             }
         }
+    }
+
+    #[test]
+    fn an_own_server_is_https_or_on_this_computer() {
+        for (typed, kept) in [
+            (" https://AI.example.com/v1/ ", "https://ai.example.com/v1"),
+            ("https://10.0.0.4:8443", "https://10.0.0.4:8443"),
+            ("http://localhost:8000/v1", "http://localhost:8000/v1"),
+            ("http://127.0.0.1:1234", "http://127.0.0.1:1234"),
+            ("http://[::1]:8000/v1", "http://[::1]:8000/v1"),
+        ] {
+            assert_eq!(server_url(typed).as_deref(), Ok(kept), "{typed}");
+        }
+        for open in [
+            "http://ai.example.com/v1",
+            "http://192.168.1.5:8000",
+            "http://localhost.evil.com",
+            "http://127.1",
+        ] {
+            assert_eq!(server_url(open), Err(OPEN_ADDRESS), "{open}");
+        }
+        for bad in [
+            "",
+            "ai.example.com",
+            "ftp://a.b",
+            "https://",
+            "https://user:pw@a.b",
+            "https://a.b/v1?key=x",
+            "https://a.b/#x",
+            "https://a b",
+            "https://a.b:0",
+            "https://a.b:99999",
+            "https://a.b:80:80",
+            "https://[::1",
+            "https://[a.b]",
+            "http://localhost\\@a.b",
+        ] {
+            assert_eq!(server_url(bad), Err(BAD_ADDRESS), "{bad}");
+        }
+        assert!(spec(OWN_SERVER, "").is_err(), "its model has no default");
+        assert_eq!(spec(OWN_SERVER, "qwen3-vl").unwrap(), "openai-compatible:qwen3-vl");
     }
 
     #[test]

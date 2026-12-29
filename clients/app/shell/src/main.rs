@@ -606,7 +606,8 @@ fn ensure_brain_now(app: &App, start: bool) -> BrainStatus {
         Ok(a) => a,
         Err(e) => return BrainStatus::Disconnected { detail: e },
     };
-    let status = brain.ensure(python.as_deref(), || keys.brain_env(), &extra, brain::START_WAIT);
+    let env = || keys.brain_env(settings.own_server());
+    let status = brain.ensure(python.as_deref(), env, &extra, brain::START_WAIT);
     // Sessions present this brain's owner proof; Drive needs it.
     app.bridge.set_owner(brain.owner());
     app.bridge.set_brain_url(brain.url());
@@ -746,6 +747,7 @@ fn main() {
             extra::mic_test_end,
             extra::open_mic_settings,
             extra::provider_models,
+            extra::server_set,
             extra::onboarding
         ])
         .setup(move |tauri_app| {

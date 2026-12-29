@@ -10,6 +10,8 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
+use crate::models::{SERVER_KEY, SERVER_URL_ENV};
+
 pub const SERVICE: &str = "ai.freefall.app";
 
 /// The env var names the brain reads keys from (`freefall.cli`).
@@ -20,6 +22,7 @@ pub const KEY_NAMES: &[&str] = &[
     "GEMINI_API_KEY",
     "DEEPSEEK_API_KEY",
     "AI_GATEWAY_API_KEY",
+    SERVER_KEY,
 ];
 
 /// Names the brain is told about (`FREEFALL_APP_KEYS`), never values.
@@ -136,6 +139,22 @@ impl KeyStore {
     }
 
     pub fn set(&self, name: &str, value: &str) -> Result<(), String> {
+        if name == SERVER_KEY {
+            return Err("this key is saved together with its address".into());
+        }
+        self.put(name, value)
+    }
+
+    /// The key of the user's own server, kept with its address in one entry: it
+    /// can never go to another address, whatever the settings say later.
+    pub fn set_server(&self, url: &str, key: &str) -> Result<(), String> {
+        if key.trim().is_empty() || key.trim().contains(char::is_whitespace) {
+            return Err("bad key".into());
+        }
+        self.put(SERVER_KEY, &format!("{url} {}", key.trim()))
+    }
+
+    fn put(&self, name: &str, value: &str) -> Result<(), String> {
         Self::check(name)?;
         let value = value.trim();
         if value.is_empty() {
@@ -175,14 +194,27 @@ impl KeyStore {
 
     /// The environment for the brain this app starts: each stored key, and
     /// `FREEFALL_APP_KEYS` with the names only. The one place values leave.
-    pub fn brain_env(&self) -> Result<Vec<(String, Secret)>, String> {
+    /// `server`: the address of the user's own server when it is in use; only
+    /// then its key goes along, and only the one saved for that address.
+    pub fn brain_env(&self, server: Option<&str>) -> Result<Vec<(String, Secret)>, String> {
         let mut env = Vec::new();
+        if let Some(url) = server {
+            env.push((SERVER_URL_ENV.to_string(), Secret::new(url)));
+            // One in the environment was meant for another server.
+            env.push((SERVER_KEY.to_string(), Secret::new("")));
+        }
         let mut names = Vec::new();
         for n in KEY_NAMES {
             let read = self.backing.get(n);
             let set = read.as_ref().map(|v| v.is_some()).map_err(String::clone);
             self.seen.lock().unwrap().insert(n.to_string(), set);
-            if let Some(v) = read? {
+            if let Some(mut v) = read? {
+                if *n == SERVER_KEY {
+                    match v.expose().split_once(' ') {
+                        Some((url, key)) if server == Some(url) => v = Secret::new(key),
+                        _ => continue,
+                    }
+                }
                 env.push((n.to_string(), v));
                 names.push(*n);
             }
@@ -203,12 +235,39 @@ mod tests {
         s.set("OPENAI_API_KEY", "  <OPENAI_KEY>\n").unwrap();
         assert!(s.status().unwrap()["OPENAI_API_KEY"] && s.has("OPENAI_API_KEY").unwrap());
         assert!(!s.has("GEMINI_API_KEY").unwrap() && s.has("PATH").is_err());
-        let env = s.brain_env().unwrap();
+        let env = s.brain_env(None).unwrap();
         let get = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.expose().to_string());
         assert_eq!(get("OPENAI_API_KEY").as_deref(), Some("<OPENAI_KEY>"));
         assert_eq!(get(APP_KEYS_ENV).as_deref(), Some("OPENAI_API_KEY"));
         s.remove("OPENAI_API_KEY").unwrap();
-        assert_eq!(s.brain_env().unwrap().len(), 1, "only the names variable");
+        assert_eq!(s.brain_env(None).unwrap().len(), 1, "only the names variable");
+    }
+
+    #[test]
+    fn the_key_of_an_own_server_goes_only_to_its_own_address() {
+        let s = KeyStore::memory();
+        assert!(s.set(SERVER_KEY, "k").is_err(), "never without its address");
+        s.set_server("https://a.example/v1", " <OWN_KEY> ").unwrap();
+        assert!(s.has(SERVER_KEY).unwrap());
+        // The last value of a name is the one a process gets.
+        let sent = |server: Option<&str>| {
+            let env = s.brain_env(server).unwrap();
+            let last = |k: &str| {
+                env.iter()
+                    .rev()
+                    .find(|(n, _)| n == k)
+                    .map(|(_, v)| v.expose().to_string())
+            };
+            (last(SERVER_KEY), last(SERVER_URL_ENV), last(APP_KEYS_ENV).unwrap())
+        };
+        let a = Some("https://a.example/v1");
+        assert_eq!(
+            sent(a),
+            (Some("<OWN_KEY>".into()), a.map(str::to_string), SERVER_KEY.into())
+        );
+        let b = Some("https://b.example/v1");
+        assert_eq!(sent(b), (Some(String::new()), b.map(str::to_string), String::new()));
+        assert_eq!(sent(None), (None, None, String::new()), "another provider is in use");
     }
 
     /// A store that cannot be read, counting how often it was asked.
@@ -235,7 +294,7 @@ mod tests {
         assert_eq!(locked.0.load(std::sync::atomic::Ordering::SeqCst), 1);
         s.set("OPENAI_API_KEY", "k").unwrap();
         assert_eq!(s.has("OPENAI_API_KEY"), Ok(true));
-        assert!(s.brain_env().is_err(), "a brain start asks the store again");
+        assert!(s.brain_env(None).is_err(), "a brain start asks the store again");
         assert!(s.clone().has(KEY_NAMES[0]).is_err());
     }
 

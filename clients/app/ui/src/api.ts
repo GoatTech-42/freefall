@@ -27,6 +27,7 @@ export const api = {
   onTask: (f: (t: TaskInfo) => void): Promise<UnlistenFn> => listen<TaskInfo>('task-changed', (e) => f(e.payload)),
   settingsGet: () => invoke<SettingsView>('settings_get'),
   settingsSet: (patch: Record<string, unknown>) => invoke<SettingsView>('settings_set', { patch }),
+  serverSet: (url: string, model: string, key: string) => invoke<SettingsView>('server_set', { url, model, key }),
   acceptConsent: () => invoke<SettingsView>('accept_consent'),
   setContext: (mode: string, appName: string | null) => invoke<void>('set_context', { mode, appName }),
   pttPress: () => invoke<void>('ptt_press'),

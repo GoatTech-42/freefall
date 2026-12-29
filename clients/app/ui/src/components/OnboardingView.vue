@@ -33,6 +33,8 @@ const step = computed(() => flow.value?.flow.step ?? 'agent')
 const number = computed(() => STEPS.indexOf(step.value) + 1)
 const model = useProvider(props.api, () => props.view, (v) => emit('settings', v))
 const { id, provider, waiting, checking, signIn } = model
+/** An own server is set up in Settings; here it shows only when it is in use. */
+const offered = computed(() => props.view.providers.filter((p) => p.id !== 'server' || id.value === 'server'))
 const needsKey = computed(() => !!provider.value?.key_account)
 const asksKey = computed(() => needsKey.value && (!props.view.model_ready || props.view.key_state === 'unreadable'))
 // What is fine needs no line; an administrator window is the one limit worth knowing.
@@ -101,7 +103,7 @@ onMounted(() => once(() => act('state')))
             <p class="lede">{{ t(needsKey ? 'onb.agent.text' : 'onb.agent.text.keyless') }}</p>
             <div class="gap-t">
               <span class="lb">{{ t('models.provider') }}</span>
-              <ProviderMenu :providers="view.providers" :model-value="id" @update:model-value="(p) => once(() => model.pick(p))" />
+              <ProviderMenu :providers="offered" :model-value="id" @update:model-value="(p) => once(() => model.pick(p))" />
             </div>
             <div class="panel card">
               <KeyField v-if="provider && needsKey" ref="key" :api="api" :provider="provider" :saved="view.key_state === 'saved'" @saved="saved" @submit="toShare" />

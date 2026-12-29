@@ -39,6 +39,7 @@
     "allow-permissions-check",
     "allow-chatgpt-check",
     "allow-onboarding",
+    "allow-server-set",
     "allow-provider-models",
     "allow-open-mic-settings",
     "allow-mic-test-end",

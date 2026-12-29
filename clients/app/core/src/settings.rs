@@ -19,6 +19,8 @@ pub struct Settings {
     pub onboarding_step: String,
     pub provider: String,
     pub model: String,
+    /// The address of the user's own server, for the provider of that name.
+    pub server_url: String,
     pub default_mode: String,
     /// Talk shortcut, "ctrl+space".
     pub talk_shortcut: String,
@@ -56,6 +58,7 @@ impl Default for Settings {
             onboarding_step: "agent".into(),
             provider: "demo".into(),
             model: String::new(),
+            server_url: String::new(),
             default_mode: "dry-run".into(),
             talk_shortcut: "ctrl+space".into(),
             voice_on: false,
@@ -83,6 +86,9 @@ impl Settings {
             return Err("language is en, nl or empty".into());
         }
         models::spec(&self.provider, &self.model)?;
+        if !self.server_url.is_empty() || self.provider == models::OWN_SERVER {
+            self.server_url = models::server_url(&self.server_url)?;
+        }
         if !["dry-run", "background", "guide"].contains(&self.default_mode.as_str()) {
             return Err("default mode is dry-run, background or guide".into());
         }
@@ -142,9 +148,16 @@ impl Settings {
     /// speech service the brain reports; the session asks again for those.
     pub fn recipients(&self) -> Vec<String> {
         let spec = models::spec(&self.provider, &self.model).unwrap_or_default();
-        freefall_client_core::disclosure::recipient(&spec, &|_| None)
-            .into_iter()
-            .collect()
+        freefall_client_core::disclosure::recipient(&spec, &|vendor| {
+            (vendor == "openai-compatible").then(|| self.server_url.clone())
+        })
+        .into_iter()
+        .collect()
+    }
+
+    /// The user's own server, when it is the provider in use.
+    pub fn own_server(&self) -> Option<&str> {
+        (self.provider == models::OWN_SERVER).then_some(self.server_url.as_str())
     }
 
     /// The accepted consent covers everyone who would receive data now.
@@ -178,7 +191,7 @@ impl Settings {
     pub fn speech(&self, has_key: &dyn Fn(&str) -> bool) -> Speech {
         if self.voice_local() {
             Speech::Here
-        } else if self.provider == "local" {
+        } else if self.provider == "local" || (self.own_server().is_some() && self.recipients().is_empty()) {
             // A model on this computer keeps the voice here too, whatever keys there are.
             Speech::Off
         } else if has_key("OPENAI_API_KEY") {
@@ -409,6 +422,30 @@ mod tests {
         assert!(s.voice_local());
         s.stt.clear();
         assert!(!s.voice_local());
+    }
+
+    #[test]
+    fn an_own_server_is_named_by_its_address_and_a_new_one_asks_again() {
+        let mut s = Settings {
+            provider: models::OWN_SERVER.into(),
+            model: "qwen3-vl".into(),
+            server_url: "https://a.example/v1".into(),
+            consent_given: true,
+            ..Default::default()
+        };
+        s.validate().unwrap();
+        assert_eq!(s.recipients(), ["the OpenAI-compatible server at a.example"]);
+        s.consent_recipients = s.recipients();
+        assert!(s.consent_covered());
+        s.server_url = "https://b.example/v1".into();
+        assert!(!s.consent_covered());
+        s.server_url = "http://localhost:8000/v1".into();
+        assert!(s.recipients().is_empty(), "it stays on this computer");
+        assert_eq!(s.speech(&|_| true), Speech::Off, "and so does the voice");
+        for (url, model) in [("", "m"), ("http://a.example", "m"), ("https://a.example", "")] {
+            (s.server_url, s.model) = (url.into(), model.into());
+            assert!(s.validate().is_err(), "{url} {model}");
+        }
     }
 
     #[test]

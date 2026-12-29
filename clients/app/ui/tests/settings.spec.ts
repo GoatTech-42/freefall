@@ -2,6 +2,7 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import HistoryView from '../src/components/HistoryView.vue'
 import ModelField from '../src/components/ModelField.vue'
+import ModelSettings from '../src/components/ModelSettings.vue'
 import MicSettings from '../src/components/MicSettings.vue'
 import SettingsView from '../src/components/SettingsView.vue'
 import { setLang } from '../src/i18n'
@@ -262,6 +263,45 @@ describe('SettingsView', () => {
     await w.setProps({ view: view({}, { drive_consent: true }) })
     await w.get('[data-testid="drive-switch"]').trigger('click')
     expect(api.settingsSet).toHaveBeenLastCalledWith({ drive_consent: false })
+    w.unmount()
+  })
+})
+
+describe('an own server', () => {
+  const mountModel = (v = view(), over: Record<string, unknown> = {}) => {
+    const m = mockApi(over)
+    return { ...m, w: mount(ModelSettings, { props: { api: m.api, view: v }, attachTo: document.body }) }
+  }
+  it('is used only once its address and model are given', async () => {
+    const { api, w } = mountModel()
+    await w.get('[data-testid="provider"]').trigger('click')
+    await w.get('[data-provider="server"]').trigger('click')
+    expect(api.settingsSet).not.toHaveBeenCalled()
+    expect(w.find('#model').exists()).toBe(false)
+    await w.get('#server-url').setValue(' https://ai.example.com/v1 ')
+    await w.get('#server-model').setValue('qwen3-vl')
+    await w.get('#server-key').setValue('<OWN_KEY>')
+    await w.get('[data-testid="server"]').trigger('submit')
+    await flushPromises()
+    expect(api.serverSet).toHaveBeenCalledWith('https://ai.example.com/v1', 'qwen3-vl', '<OWN_KEY>')
+    expect(w.emitted('changed')).toHaveLength(1)
+    expect((w.get('#server-key').element as HTMLInputElement).value).toBe('')
+    w.unmount()
+  })
+  it('says what is wrong with an address, and puts the focus there', async () => {
+    const { w } = mountModel(view({}, { provider: 'server', server_url: 'http://a.b', model: 'm' }), { serverSet: vi.fn(async () => { throw 'open_address' }) })
+    await w.get('[data-testid="server"]').trigger('submit')
+    await flushPromises()
+    expect(w.get('#server-problem').text()).toContain('Use https')
+    expect(document.activeElement?.id).toBe('server-url')
+    w.unmount()
+  })
+  it('a new address says that the saved key goes', async () => {
+    const { w } = mountModel(view({ server_key: true }, { provider: 'server', server_url: 'https://a.example', model: 'm' }))
+    expect(w.find('[data-testid="server-key-saved"]').exists()).toBe(true)
+    await w.get('#server-url').setValue('https://b.example')
+    expect(w.find('[data-testid="server-key-saved"]').exists()).toBe(false)
+    expect(w.text()).toContain('A new address removes the key')
     w.unmount()
   })
 })

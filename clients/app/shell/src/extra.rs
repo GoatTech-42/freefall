@@ -45,6 +45,8 @@ pub struct SettingsView {
     recording: bool,
     /// There is a log folder to open.
     logs: bool,
+    /// A key is saved for the user's own server.
+    server_key: bool,
 }
 
 pub fn view(app: &App) -> SettingsView {
@@ -70,6 +72,7 @@ pub fn view(app: &App) -> SettingsView {
         mic: app.mic_label,
         recording: app.ptt.recording(),
         logs: app.log.dir().is_some(),
+        server_key: app.keys.has(models::SERVER_KEY).unwrap_or(false),
         settings: s,
     }
 }
@@ -94,10 +97,49 @@ pub fn settings_set(handle: AppHandle, app: State<'_, Arc<App>>, patch: Value) -
         if !obj.contains_key(&k) {
             return Err(format!("unknown setting {k}"));
         }
+        // Its key has to go first: only `server_set` changes the address.
+        if k == "server_url" && v != before.server_url.as_str() {
+            return Err("the address is changed on its own".into());
+        }
         obj.insert(k, v);
     }
     let merged: Settings = serde_json::from_value(current).map_err(|e| format!("bad setting: {e}"))?;
     let after = app.settings.update(|s| *s = merged)?;
+    apply_change(&handle, &app, &before, &after);
+    Ok(view(&app))
+}
+
+/// Use the user's own server: its address, model and, when typed, its key. A
+/// new address first removes the key of the one before.
+#[tauri::command(async)]
+pub fn server_set(
+    handle: AppHandle,
+    app: State<'_, Arc<App>>,
+    url: String,
+    model: String,
+    key: String,
+) -> Result<SettingsView, String> {
+    let url = models::server_url(&url)?;
+    let _one = app.changing.lock().unwrap();
+    let before = app.settings.get();
+    let mut next = Settings {
+        provider: models::OWN_SERVER.into(),
+        model: model.trim().into(),
+        server_url: url.clone(),
+        ..before.clone()
+    };
+    next.validate().map_err(|_| "bad_model")?;
+    if before.server_url != url {
+        app.keys.remove(models::SERVER_KEY)?;
+    }
+    if !key.trim().is_empty() {
+        app.keys.set_server(&url, &key).map_err(|e| format!("bad_key: {e}"))?;
+    }
+    let after = app.settings.update(|s| *s = next)?;
+    if !key.trim().is_empty() && before.server_url == url && before.brain_args().ok() == after.brain_args().ok() {
+        // Only the key is new; the brain reads it at its start.
+        crate::restart_brain(&handle, &app);
+    }
     apply_change(&handle, &app, &before, &after);
     Ok(view(&app))
 }
@@ -120,6 +162,8 @@ fn apply_change(handle: &AppHandle, app: &Arc<App>, before: &Settings, after: &S
     }
     if before.brain_args().ok() != after.brain_args().ok() || before.auto_start_brain != after.auto_start_brain {
         // The brain this app started restarts with the new model or speech settings.
+        crate::restart_brain(handle, app);
+    } else if after.own_server().is_some() && before.server_url != after.server_url {
         crate::restart_brain(handle, app);
     }
     crate::system::apply(app, before, after);

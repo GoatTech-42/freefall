@@ -46,6 +46,7 @@ from .open_links import instant_link, link_error
 
 REPEAT_WINDOW_S = 15.0
 NOTCH_PX = 120  # one scroll notch: 3 lines of 40 px in screenshot space
+LINE_PX = NOTCH_PX // 3
 DEFAULT_NOTCHES = 3
 MAX_NOTCHES = 30
 MAX_OPEN_CHARS = 60
@@ -68,7 +69,7 @@ _POLITE = re.compile(r"^(?:please\s+|hey\s+freefall[,\s]+|freefall[,\s]+|can you
 # separator and strip the rest. On a miss, \s+ retries at every space in a run.
 _PLEASE_SUFFIX = re.compile(r"\splease[.!]*$", re.I)
 _SCROLL = re.compile(
-    r"^scroll\s+(up|down)(?:\s+(?:by\s+)?(\d{1,3})(?:\s+(?:times|notches|steps|lines))?|\s+(a\s+(?:little\s+)?bit|a\s+little|a\s+lot|more))?$",
+    r"^scroll\s+(up|down)(?:\s+(?:by\s+)?(\d{1,3})(?:\s+(times|notches|steps|lines?))?|\s+(a\s+(?:little\s+)?bit|a\s+little|a\s+lot|more))?$",
 )
 _NUM = {"a": 1, "one": 1, "1": 1, "two": 2, "three": 3, "four": 4, "five": 5}
 _PAGE_SCROLL = re.compile(
@@ -153,11 +154,17 @@ _BROWSER_FAMILY = re.compile(
 )
 
 
+_PROGRAM_PATH = re.compile(r"[a-z]:[\\/].*\.exe$")
+
+
 def is_browser(app: str | None) -> bool:
     """True when `app` (a reported or target app name) is a known web browser."""
     if not isinstance(app, str):
         return False
-    name = re.sub(r"\.exe$", "", app.strip().lower()).strip()
+    name = app.strip().lower()
+    if _PROGRAM_PATH.match(name):  # the Windows client's target app can be a full path
+        name = re.split(r"[\\/]", name)[-1]
+    name = re.sub(r"\.exe$", "", name).strip()
     return name in _BROWSER_NAMES or bool(_BROWSER_FAMILY.match(name))
 
 
@@ -394,15 +401,17 @@ def match(
     m = _SCROLL.match(low)
     if m:
         sign = 1 if m.group(1) == "down" else -1
-        notches = DEFAULT_NOTCHES
+        notches, unit = DEFAULT_NOTCHES, NOTCH_PX
         if m.group(2):
             notches = int(m.group(2))
             if not 1 <= notches <= MAX_NOTCHES:
                 return None
-        elif m.group(3):
-            word = m.group(3)
+            if (m.group(3) or "").startswith("line"):
+                unit = LINE_PX
+        elif m.group(4):
+            word = m.group(4)
             notches = 8 if "lot" in word else DEFAULT_NOTCHES if word == "more" else 1
-        return Intent("scroll", dy=sign * notches * NOTCH_PX)
+        return Intent("scroll", dy=sign * notches * unit)
 
     m = _PAGE_SCROLL.match(low)
     if m:

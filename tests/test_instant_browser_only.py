@@ -167,3 +167,10 @@ def test_the_target_app_decides_over_the_frontmost_report(monkeypatch, target, f
     asyncio.run(run())
     assert seen == [target]
     assert bool(models) is not instant_reload
+
+
+def test_a_full_windows_path_names_its_program():
+    assert instant.is_browser(r"C:\Program Files\Google\Chrome\Application\chrome.exe")
+    assert instant.is_browser("c:/apps/Firefox.EXE")
+    assert not instant.is_browser(r"C:\chrome.exe\notepad.exe")
+    assert not instant.is_browser(r"C:\firefox\notes.exe")

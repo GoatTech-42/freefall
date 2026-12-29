@@ -191,6 +191,16 @@ pub struct Envelope {
     pub data: Value,
 }
 
+impl Envelope {
+    /// serde also reads a struct from an array; the wire schema says object.
+    pub(crate) fn parse(text: &str) -> Result<Envelope, String> {
+        if !text.trim_start().starts_with('{') {
+            return Err("bad envelope: expected an object".into());
+        }
+        serde_json::from_str(text).map_err(|e| format!("bad envelope: {e}"))
+    }
+}
+
 // ------------------------------------------------------------------ client -> brain
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -559,7 +569,10 @@ pub enum BrainEvent {
 
 impl BrainEvent {
     pub fn parse(text: &str) -> Result<BrainEvent, String> {
-        let env: Envelope = serde_json::from_str(text).map_err(|e| format!("bad envelope: {e}"))?;
+        let env = Envelope::parse(text)?;
+        if !env.data.is_object() && BRAIN_TO_CLIENT.contains(&env.kind.as_str()) {
+            return Err(format!("bad {} data: expected an object", env.kind));
+        }
         fn data<T: serde::de::DeserializeOwned>(env: &Envelope) -> Result<T, String> {
             serde_json::from_value(env.data.clone()).map_err(|e| format!("bad {} data: {e}", env.kind))
         }

@@ -65,6 +65,7 @@ export function mockApi(over: Record<string, unknown> = {}) {
     openMicSettings: vi.fn(async () => {}),
     openLogs: vi.fn(async () => {}),
     permissionsCheck: vi.fn(async () => []),
+    providerModels: vi.fn(async () => [] as string[]),
     chatgptCheck: vi.fn(async () => 'missing'),
     onboarding: vi.fn(async () => step('agent')),
     onTask: vi.fn(async (f: (p: never) => void) => { handlers.task = f; return () => {} }),

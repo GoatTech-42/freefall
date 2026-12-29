@@ -745,6 +745,7 @@ fn main() {
             extra::mic_test_begin,
             extra::mic_test_end,
             extra::open_mic_settings,
+            extra::provider_models,
             extra::onboarding
         ])
         .setup(move |tauri_app| {

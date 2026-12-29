@@ -47,6 +47,7 @@ export const api = {
   openMicSettings: () => invoke<void>('open_mic_settings'),
   openLogs: () => invoke<void>('open_logs'),
   permissionsCheck: () => invoke<PermissionRow[]>('permissions_check'),
+  providerModels: (provider: string) => invoke<string[]>('provider_models', { provider }),
   chatgptCheck: () => invoke<ChatgptSignIn>('chatgpt_check'),
   onboarding: (action: 'state' | 'next' | 'back' | 'later' | 'restart') => invoke<OnboardingView>('onboarding', { action }),
   onSpeech: (f: (p: SpeechProgress) => void): Promise<UnlistenFn> =>

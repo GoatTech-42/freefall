@@ -1,10 +1,11 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import HistoryView from '../src/components/HistoryView.vue'
+import ModelField from '../src/components/ModelField.vue'
 import MicSettings from '../src/components/MicSettings.vue'
 import SettingsView from '../src/components/SettingsView.vue'
 import { setLang } from '../src/i18n'
-import type { HistoryEntry, SettingsTab } from '../src/types'
+import type { HistoryEntry, Provider, SettingsTab } from '../src/types'
 import { mockApi, view } from './fixtures'
 
 beforeEach(() => setLang('en'))
@@ -261,6 +262,44 @@ describe('SettingsView', () => {
     await w.setProps({ view: view({}, { drive_consent: true }) })
     await w.get('[data-testid="drive-switch"]').trigger('click')
     expect(api.settingsSet).toHaveBeenLastCalledWith({ drive_consent: false })
+    w.unmount()
+  })
+})
+
+describe('ModelField', () => {
+  const local = { id: 'local', name: 'Local', vendor: 'ollama', key_account: null, default_model: 'qwen2.5vl:7b', key_page: null }
+  const mountField = async (provider: Provider, model: string, over: Record<string, unknown> = {}) => {
+    const m = mockApi(over)
+    const w = mount(ModelField, { props: { api: m.api, provider, model }, attachTo: document.body })
+    await flushPromises()
+    return { ...m, w }
+  }
+  it('lists the installed models, and another can still be typed', async () => {
+    const { w } = await mountField(local, '', { providerModels: vi.fn(async () => ['llava:13b', 'qwen2.5vl:7b']) })
+    expect(w.find('#model').exists()).toBe(false)
+    await w.get('[data-testid="model-choice"]').trigger('click')
+    expect(w.findAll('[role^="menuitem"]').map((o) => o.text())).toEqual(['Default (qwen2.5vl:7b)', 'llava:13b', 'qwen2.5vl:7b', 'Another model'])
+    await w.get('[data-option="llava:13b"]').trigger('click')
+    expect(w.emitted('set')).toEqual([['llava:13b']])
+    await w.get('[data-testid="model-choice"]').trigger('click')
+    await w.get('[data-option=" other"]').trigger('click')
+    await w.get('#model').setValue(' mine:1b ')
+    expect(w.emitted('set')!.at(-1)).toEqual(['mine:1b'])
+    w.unmount()
+  })
+  it('a typed model that is not in the list stays visible', async () => {
+    const { w } = await mountField(local, 'mine:1b', { providerModels: vi.fn(async () => ['llava:13b']) })
+    expect((w.get('#model').element as HTMLInputElement).value).toBe('mine:1b')
+    expect(w.get('[data-testid="model-choice"]').text()).toContain('Another model')
+    w.unmount()
+  })
+  it('without a list the name is typed, and Ollama that does not answer is said', async () => {
+    const down = await mountField(local, '', { providerModels: vi.fn(async () => { throw 'no' }) })
+    expect(down.w.text()).toContain('Ollama did not answer')
+    down.w.unmount()
+    const { api, w } = await mountField(view().providers[0]!, '')
+    expect(api.providerModels).not.toHaveBeenCalled()
+    expect(w.find('#model').exists()).toBe(true)
     w.unmount()
   })
 })

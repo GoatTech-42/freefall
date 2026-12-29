@@ -7,12 +7,13 @@ import { useProvider } from '../useProvider'
 import Icon from './Icon.vue'
 import ConfirmRemove from './ConfirmRemove.vue'
 import KeyField from './KeyField.vue'
+import ModelField from './ModelField.vue'
 import ModelNotes from './ModelNotes.vue'
 import ProviderMenu from './ProviderMenu.vue'
 
 // Settings, Model: who plans the steps, its key, and which of its models.
 const props = defineProps<{
-  api: Pick<Api, 'settingsSet' | 'settingsGet' | 'chatgptCheck' | 'keyStatus' | 'keySet' | 'keyCheck' | 'keyRemove' | 'openKeyPage'>
+  api: Pick<Api, 'settingsSet' | 'settingsGet' | 'chatgptCheck' | 'keyStatus' | 'keySet' | 'keyCheck' | 'keyRemove' | 'openKeyPage' | 'providerModels'>
   view: SettingsView
 }>()
 const emit = defineEmits<{ changed: [SettingsView]; failed: [string] }>()
@@ -56,7 +57,7 @@ const remove = (account: string) =>
     // The removed row is gone: the key field, or the provider above it, is the next place.
     ;(document.getElementById('key') ?? document.querySelector<HTMLElement>('[data-testid="provider"]'))?.focus()
   })
-const setModel = (e: Event) => attempt(async () => emit('changed', await props.api.settingsSet({ model: (e.target as HTMLInputElement).value.trim() })))
+const setModel = (model: string) => attempt(async () => emit('changed', await props.api.settingsSet({ model })))
 onMounted(() => {
   void loadKeys()
   if (id.value === 'chatgpt') void recheck()
@@ -85,9 +86,7 @@ onMounted(() => {
     <ModelNotes v-else :id="id" :sign-in="signIn" :checking="checking" @recheck="attempt(recheck)" />
   </div>
   <div v-if="provider && !waiting && provider.vendor !== 'fake'" class="fld">
-    <label class="lb" for="model">{{ t('models.model') }}</label>
-    <input id="model" class="in" type="text" maxlength="100" spellcheck="false" :value="view.settings.model" :placeholder="provider.default_model" @change="setModel" />
-    <p class="mute sm gap-ts">{{ t('models.model.hint') }}</p>
+    <ModelField :key="provider.id" :api="api" :provider="provider" :model="view.settings.model" @set="setModel" />
   </div>
   <div v-if="others.length" class="fld" data-testid="other-keys">
     <h2 class="grph">{{ t('key.others') }}</h2>

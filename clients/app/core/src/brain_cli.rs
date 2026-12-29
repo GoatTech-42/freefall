@@ -277,6 +277,21 @@ impl BrainCli {
         Ok(chatgpt::sign_in(&out))
     }
 
+    /// The models `provider` can be used with now, for the list in Settings;
+    /// None for a provider whose models only its own site lists.
+    pub fn provider_models(&self, provider: &str) -> Option<Result<Vec<String>, String>> {
+        let word = match provider {
+            "chatgpt" => "models",
+            "local" => "ollama",
+            _ => return None,
+        };
+        Some(match self.codex(word, Duration::from_secs(60)) {
+            Ok((0, out)) => Ok(chatgpt::models(&out)),
+            Ok(_) => Err("no list of models was given".into()),
+            Err(e) => Err(e),
+        })
+    }
+
     fn codex(&self, word: &str, timeout: Duration) -> Result<(i32, String), String> {
         self.finish(self.python(&["-c", chatgpt::SCRIPT, word]), None, timeout)
     }
@@ -442,6 +457,14 @@ mod tests {
         std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o700)).unwrap();
         assert_eq!(BrainCli::new(&tool).chatgpt_check(), Ok(SignIn::Chatgpt));
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn only_providers_on_this_computer_have_a_list_of_models() {
+        let cli = BrainCli::new(Path::new("freefall-no-such-python"));
+        assert!(cli.provider_models("local").unwrap().is_err());
+        assert!(cli.provider_models("chatgpt").unwrap().is_err());
+        assert!(cli.provider_models("openai").is_none());
     }
 
     #[test]

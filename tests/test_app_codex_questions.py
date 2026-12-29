@@ -1,7 +1,9 @@
 """clients/app/core/src/codex.py: what the desktop app asks about the Codex CLI."""
 
+import http.server
 import importlib.util
 import json
+import threading
 from pathlib import Path
 
 import pytest
@@ -66,3 +68,30 @@ def test_the_list_is_asked_without_a_turn_and_the_app_server_is_closed(ask, monk
     ask.main("models")
     assert json.loads(capsys.readouterr().out) == ["gpt-a"]
     assert calls == ["model/list", "closed"]
+
+
+def test_ollamas_models_are_asked_only_on_this_computer(ask, monkeypatch, capsys):
+    class Tags(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            asked.append(self.path)
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"models": [{"name": "qwen2.5vl:7b"}, {"size": 1}, "junk"]}')
+
+        def log_message(self, *args):
+            pass
+
+    asked = []
+    server = http.server.HTTPServer(("127.0.0.1", 0), Tags)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        monkeypatch.setenv("FREEFALL_OLLAMA_BASE_URL", f"http://127.0.0.1:{server.server_port}/v1")
+        ask.main("ollama")
+        assert json.loads(capsys.readouterr().out) == ["qwen2.5vl:7b"]
+        monkeypatch.setenv("FREEFALL_OLLAMA_BASE_URL", "https://ollama.example.com/v1")
+        ask.main("ollama")
+        assert json.loads(capsys.readouterr().out) == []
+        assert asked == ["/api/tags"]
+    finally:
+        server.shutdown()
+        server.server_close()

@@ -461,6 +461,15 @@ pub async fn chatgpt_check(app: State<'_, Arc<App>>) -> Result<SignIn, String> {
         .map_err(|e| e.to_string())?
 }
 
+/// The models to choose from; empty when there is no list, and a name is typed.
+#[tauri::command]
+pub async fn provider_models(app: State<'_, Arc<App>>, provider: String) -> Result<Vec<String>, String> {
+    let app = app.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || cli(&app)?.provider_models(&provider).unwrap_or(Ok(Vec::new())))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
 #[derive(Serialize)]
 pub struct OnboardingView {
     flow: Flow,

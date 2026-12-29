@@ -536,7 +536,7 @@ def to_frame(cmd, width: int, height: int):
             # A tiny frame (1x1, say) or tiny moves: the stroke would be a dot.
             return Rejected(cmd.as_written, f"{cmd.verb} needs a path longer than one pixel", cmd.index)
         a["moves"] = moves
-    out = Command(cmd.verb, a, cmd.raw, cmd.index, source=cmd.source or cmd.raw)
+    out = Command(cmd.verb, a, cmd.raw, cmd.index, source=cmd.source or cmd.raw, comment=cmd.comment)
     out.raw = format_line(out)
     return out
 

@@ -290,18 +290,166 @@ pub fn to_bgr24(src: &Bgra) -> (u32, Vec<u8>) {
     (stride as u32, out)
 }
 
+/// A registry hive the capture consent is read from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Hive {
+    /// HKEY_LOCAL_MACHINE: the whole PC.
+    Machine,
+    /// HKEY_CURRENT_USER: this user.
+    User,
+}
+
+/// Which Windows setting denied screen capture. The messages name the
+/// setting only, never this executable's path or the PC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConsentDenial {
+    /// An AppPrivacy Group Policy set to Force Deny.
+    GroupPolicy,
+    /// ConsentStore "Deny" for the whole PC (all apps or desktop apps).
+    MachineConsent,
+    /// ConsentStore "Deny" for this user (all apps or desktop apps).
+    UserConsent,
+    /// ConsentStore "Deny" for this executable.
+    AppConsent,
+}
+
+impl ConsentDenial {
+    pub fn capture_message(self) -> &'static str {
+        match self {
+            ConsentDenial::GroupPolicy => {
+                "capture: Windows screen capture is turned off by Group Policy \
+                 (AppPrivacy LetAppsAccessGraphicsCaptureProgrammatic = 2, Force Deny); ask the administrator \
+                 of this PC to change the policy before running freefall-windows"
+            }
+            ConsentDenial::MachineConsent => {
+                "capture: Windows screen capture is turned off for apps on this PC in Settings > Privacy & \
+                 security (graphicsCaptureProgrammatic is denied for all users); allow it there \
+                 (ms-settings:privacy-graphicscaptureprogrammatic) before running freefall-windows"
+            }
+            ConsentDenial::UserConsent => {
+                "capture: screen capture is turned off for apps in Windows Settings > Privacy & security \
+                 (graphicsCaptureProgrammatic is denied); allow it there \
+                 (ms-settings:privacy-graphicscaptureprogrammatic) before running freefall-windows"
+            }
+            ConsentDenial::AppConsent => {
+                "capture: Windows screen capture is turned off for this freefall-windows executable in \
+                 Settings > Privacy & security (graphicsCaptureProgrammatic is denied for this desktop app); \
+                 allow it there (ms-settings:privacy-graphicscaptureprogrammatic) before running freefall-windows"
+            }
+        }
+    }
+}
+
+/// The name of a desktop app's own ConsentStore key under `NonPackaged`:
+/// its executable's full path with each `\` or `/` written `#` (a UNC path
+/// starts `##`, a `\\?\` prefix is dropped). None for no path.
+pub fn nonpackaged_exe_key(exe: &str) -> Option<String> {
+    let exe = exe.trim();
+    let (unc, body) = if exe.len() >= 8 && exe.as_bytes()[..8].eq_ignore_ascii_case(br"\\?\UNC\") {
+        (true, &exe[8..])
+    } else if let Some(rest) = exe.strip_prefix(r"\\?\") {
+        (false, rest)
+    } else if let Some(rest) = exe.strip_prefix(r"\\").or_else(|| exe.strip_prefix("//")) {
+        (true, rest)
+    } else {
+        (false, exe)
+    };
+    let body = body.trim_matches(['\\', '/']);
+    if body.is_empty() || exe == r"\\?" || exe.eq_ignore_ascii_case(r"\\?\UNC") {
+        return None;
+    }
+    let key = body.replace(['\\', '/'], "#");
+    Some(if unc { format!("##{key}") } else { key })
+}
+
+/// Why Windows denies `capability` (`graphicsCaptureProgrammatic`) to the
+/// executable `exe`, from `read_sz` (a key's string `Value`) and `read_dword`
+/// (a key's DWORD value). Denied when any of these says so, whatever the
+/// others say:
+/// - the AppPrivacy Group Policy is 2 (Force Deny), for the PC or this user;
+/// - the ConsentStore `Value` is "Deny", for the PC or this user, for all
+///   apps, for desktop (non-packaged) apps, or for this executable.
+///
+/// A missing or unreadable value denies nothing: that is Windows' default.
+pub fn consent_status(
+    capability: &str,
+    exe: Option<&str>,
+    read_sz: impl Fn(Hive, &str) -> Option<String>,
+    read_dword: impl Fn(Hive, &str, &str) -> Option<u32>,
+) -> Result<(), ConsentDenial> {
+    const POLICY: &str = r"SOFTWARE\Policies\Microsoft\Windows\AppPrivacy";
+    let policy = match capability {
+        "graphicsCaptureProgrammatic" => Some("LetAppsAccessGraphicsCaptureProgrammatic"),
+        _ => None,
+    };
+    if let Some(name) = policy
+        && [Hive::Machine, Hive::User]
+            .into_iter()
+            .any(|h| read_dword(h, POLICY, name) == Some(2))
+    {
+        return Err(ConsentDenial::GroupPolicy);
+    }
+    let base = format!(r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\{capability}");
+    let nonpackaged = format!(r"{base}\NonPackaged");
+    let denied = |hive: Hive, key: &str| read_sz(hive, key).is_some_and(|v| v.trim().eq_ignore_ascii_case("Deny"));
+    for (hive, why) in [
+        (Hive::Machine, ConsentDenial::MachineConsent),
+        (Hive::User, ConsentDenial::UserConsent),
+    ] {
+        if denied(hive, &base) || denied(hive, &nonpackaged) {
+            return Err(why);
+        }
+    }
+    if let Some(app) = exe.and_then(nonpackaged_exe_key).map(|k| format!(r"{nonpackaged}\{k}"))
+        && [Hive::Machine, Hive::User].into_iter().any(|h| denied(h, &app))
+    {
+        return Err(ConsentDenial::AppConsent);
+    }
+    Ok(())
+}
+
+/// True when a Windows capture error is E_ACCESSDENIED (0x80070005), which
+/// Windows.Graphics.Capture also returns as "the appropriate capability has
+/// not been declared".
+pub fn is_access_denied_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("0x80070005")
+        || lower.contains("e_accessdenied")
+        || lower.contains("access is denied")
+        || lower.contains("appropriate capability")
+}
+
+/// `err` with what to check when it is E_ACCESSDENIED (0x80070005); any
+/// other error, or one already explained, is returned unchanged.
+pub fn annotate_wgc_runtime_error(err: String, private: bool) -> String {
+    if !is_access_denied_error(&err) || err.contains("ms-settings:privacy-graphicscaptureprogrammatic") {
+        return err;
+    }
+    let check = "Windows refused screen capture: check Settings > Privacy & security \
+                 (ms-settings:privacy-graphicscaptureprogrammatic), the AppPrivacy Group Policy, screen-capture \
+                 protection in antivirus or endpoint software, and that freefall-windows runs on the signed-in \
+                 desktop of this PC";
+    if private {
+        format!("{err}. {check} (Private mode captures only through Windows.Graphics.Capture and never falls back)")
+    } else {
+        format!("{err}. {check}, or use --fake to check the rest")
+    }
+}
+
 /// Why Windows.Graphics.Capture cannot start, or None when it can. Every
 /// answer but None fails the run closed: there is no other way to capture.
-/// `session` is this process's Windows session id; `consent_allowed` is false
-/// when Windows' privacy settings deny programmatic screen capture (the
-/// `graphicsCaptureProgrammatic` consent); `supported` is what
-/// `GraphicsCaptureSession::IsSupported` returned. Session 0 (an SSH or
+/// `session` is this process's Windows session id; `consent` is Windows'
+/// privacy and policy answer for programmatic screen capture
+/// (`consent_status`); `supported` is what
+/// `GraphicsCaptureSession::IsSupported` returned; `private` is true in
+/// Private mode. Session 0 (an SSH or
 /// service logon) has no desktop and no DWM, so the call fails there with
 /// "the specified service is not installed": that is not an old Windows.
 pub fn capture_unavailable(
     session: Option<u32>,
-    consent_allowed: bool,
+    consent: Result<(), ConsentDenial>,
     supported: Result<bool, String>,
+    private: bool,
 ) -> Option<String> {
     if session == Some(0) {
         return Some(
@@ -310,12 +458,8 @@ pub fn capture_unavailable(
                 .into(),
         );
     }
-    if !consent_allowed {
-        return Some(
-            "capture: screen capture is turned off for apps in Windows Settings > Privacy & security \
-             (graphicsCaptureProgrammatic is denied); allow it there before running freefall-windows"
-                .into(),
-        );
+    if let Err(denial) = consent {
+        return Some(denial.capture_message().into());
     }
     match supported {
         Ok(true) => None,
@@ -326,6 +470,10 @@ pub fn capture_unavailable(
              off. Run freefall-windows from the signed-in desktop of this PC, or use --fake to check the rest"
                 .into(),
         ),
+        Err(e) if is_access_denied_error(&e) => Some(annotate_wgc_runtime_error(
+            format!("capture: the Windows.Graphics.Capture check failed: {e}"),
+            private,
+        )),
         Err(e) => Some(format!(
             "capture: the Windows.Graphics.Capture check failed: {e}. Run freefall-windows from the signed-in \
              desktop of this PC, and include this line if you report it"
@@ -406,21 +554,21 @@ mod tests {
 
     #[test]
     fn capture_reports_the_real_error_and_what_to_try() {
-        assert_eq!(capture_unavailable(Some(7), true, Ok(true)), None);
-        assert_eq!(capture_unavailable(None, true, Ok(true)), None);
-        let off = capture_unavailable(Some(7), true, Ok(false)).unwrap();
+        assert_eq!(capture_unavailable(Some(7), Ok(()), Ok(true), false), None);
+        assert_eq!(capture_unavailable(None, Ok(()), Ok(true), false), None);
+        let off = capture_unavailable(Some(7), Ok(()), Ok(false), false).unwrap();
         assert!(
             off.contains("not available in this session") && off.contains("--fake"),
             "{off}"
         );
-        let why = capture_unavailable(Some(7), true, Err("Class not registered (0x80040154)".into())).unwrap();
+        let why = capture_unavailable(Some(7), Ok(()), Err("Class not registered (0x80040154)".into()), false).unwrap();
         assert!(
             why.contains("0x80040154") && why.contains("check failed") && !why.contains("1903"),
             "{why}"
         );
         // A session id that cannot be read does not count as session 0.
         assert!(
-            capture_unavailable(None, true, Ok(false))
+            capture_unavailable(None, Ok(()), Ok(false), false)
                 .unwrap()
                 .contains("not available")
         );
@@ -781,38 +929,282 @@ mod tests {
 
     #[test]
     fn capture_in_session_zero_names_the_session_not_the_windows_version() {
-        for consent in [true, false] {
+        for consent in [Ok(()), Err(ConsentDenial::UserConsent), Err(ConsentDenial::GroupPolicy)] {
             for supported in [
                 Ok(true),
                 Ok(false),
                 Err("the specified service is not installed".to_string()),
             ] {
-                let why = capture_unavailable(Some(0), consent, supported).unwrap();
+                let why = capture_unavailable(Some(0), consent, supported, false).unwrap();
                 assert!(why.contains("session 0"), "{why}");
                 assert!(!why.contains("1903"), "{why}");
             }
         }
     }
 
+    const DENIALS: [ConsentDenial; 4] = [
+        ConsentDenial::GroupPolicy,
+        ConsentDenial::MachineConsent,
+        ConsentDenial::UserConsent,
+        ConsentDenial::AppConsent,
+    ];
+
     #[test]
     fn denied_capture_consent_fails_closed_even_when_capture_is_supported() {
-        for session in [Some(1), None] {
-            for supported in [Ok(true), Ok(false), Err("0x80070005".to_string())] {
-                let why = capture_unavailable(session, false, supported).unwrap();
-                assert!(
-                    why.contains("Privacy & security") && why.contains("graphicsCaptureProgrammatic"),
-                    "{why}"
+        for denial in DENIALS {
+            for session in [Some(1), None] {
+                for private in [false, true] {
+                    for supported in [Ok(true), Ok(false), Err("0x80070005".to_string())] {
+                        let why = capture_unavailable(session, Err(denial), supported, private).unwrap();
+                        assert_eq!(why, denial.capture_message());
+                        assert!(
+                            why.to_ascii_lowercase().contains("graphicscaptureprogrammatic"),
+                            "{why}"
+                        );
+                    }
+                }
+            }
+        }
+        let user = ConsentDenial::UserConsent.capture_message();
+        assert!(
+            user.contains("Privacy & security") && user.contains("graphicsCaptureProgrammatic"),
+            "{user}"
+        );
+    }
+
+    const CAP: &str = "graphicsCaptureProgrammatic";
+    const POLICY: &str = r"SOFTWARE\Policies\Microsoft\Windows\AppPrivacy";
+    const POLICY_NAME: &str = "LetAppsAccessGraphicsCaptureProgrammatic";
+    const BASE: &str =
+        r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\graphicsCaptureProgrammatic";
+    const EXE: &str = r"C:\Program Files\Freefall\freefall-windows.exe";
+
+    /// A fake registry: (hive, key) to a string `Value`, (hive, key, name) to a DWORD.
+    #[derive(Default, Clone)]
+    struct Reg {
+        sz: Vec<(Hive, String, String)>,
+        dword: Vec<(Hive, String, String, u32)>,
+    }
+
+    impl Reg {
+        fn sz(mut self, hive: Hive, key: &str, value: &str) -> Reg {
+            self.sz.push((hive, key.into(), value.into()));
+            self
+        }
+        fn policy(mut self, hive: Hive, value: u32) -> Reg {
+            self.dword.push((hive, POLICY.into(), POLICY_NAME.into(), value));
+            self
+        }
+        fn status(&self, exe: Option<&str>) -> Result<(), ConsentDenial> {
+            consent_status(
+                CAP,
+                exe,
+                |h, k| {
+                    self.sz
+                        .iter()
+                        .find(|(eh, ek, _)| *eh == h && ek == k)
+                        .map(|e| e.2.clone())
+                },
+                |h, k, n| {
+                    self.dword
+                        .iter()
+                        .find(|(eh, ek, en, _)| *eh == h && ek == k && en == n)
+                        .map(|e| e.3)
+                },
+            )
+        }
+    }
+
+    /// Every ConsentStore level: its key, hive and what a "Deny" there gives.
+    fn consent_levels() -> Vec<(Hive, String, ConsentDenial)> {
+        let np = format!(r"{BASE}\NonPackaged");
+        let app = format!(r"{np}\C:#Program Files#Freefall#freefall-windows.exe");
+        vec![
+            (Hive::Machine, BASE.to_string(), ConsentDenial::MachineConsent),
+            (Hive::Machine, np.clone(), ConsentDenial::MachineConsent),
+            (Hive::Machine, app.clone(), ConsentDenial::AppConsent),
+            (Hive::User, BASE.to_string(), ConsentDenial::UserConsent),
+            (Hive::User, np, ConsentDenial::UserConsent),
+            (Hive::User, app, ConsentDenial::AppConsent),
+        ]
+    }
+
+    #[test]
+    fn a_missing_registry_allows_capture_as_windows_does() {
+        assert_eq!(Reg::default().status(Some(EXE)), Ok(()));
+        assert_eq!(Reg::default().status(None), Ok(()));
+    }
+
+    #[test]
+    fn a_deny_at_any_consent_level_denies_whatever_the_other_levels_say() {
+        for (i, (hive, key, why)) in consent_levels().into_iter().enumerate() {
+            // Deny here, every other level missing.
+            let alone = Reg::default().sz(hive, &key, "Deny");
+            assert_eq!(alone.status(Some(EXE)), Err(why), "{hive:?} {key}");
+            // Deny here, every other level and both policies Allow / Force Allow.
+            let mut others = Reg::default().policy(Hive::Machine, 1).policy(Hive::User, 1);
+            for (j, (h, k, _)) in consent_levels().into_iter().enumerate() {
+                if j != i {
+                    others = others.sz(h, &k, "Allow");
+                }
+            }
+            assert_eq!(
+                others.clone().sz(hive, &key, "Deny").status(Some(EXE)),
+                Err(why),
+                "{hive:?} {key}"
+            );
+            assert_eq!(
+                others.clone().sz(hive, &key, " deny ").status(Some(EXE)),
+                Err(why),
+                "{hive:?} {key}"
+            );
+            // Allow, Prompt or missing here: as allowed as before.
+            assert_eq!(
+                others.clone().sz(hive, &key, "Allow").status(Some(EXE)),
+                Ok(()),
+                "{hive:?} {key}"
+            );
+            assert_eq!(
+                others.clone().sz(hive, &key, "Prompt").status(Some(EXE)),
+                Ok(()),
+                "{hive:?} {key}"
+            );
+            assert_eq!(others.status(Some(EXE)), Ok(()), "{hive:?} {key}");
+        }
+    }
+
+    #[test]
+    fn group_policy_force_deny_in_either_hive_denies() {
+        for hive in [Hive::Machine, Hive::User] {
+            let other = if hive == Hive::Machine {
+                Hive::User
+            } else {
+                Hive::Machine
+            };
+            assert_eq!(
+                Reg::default().policy(hive, 2).status(Some(EXE)),
+                Err(ConsentDenial::GroupPolicy)
+            );
+            // "User in control" (0) or Force Allow (1) in the other hive does not mask it.
+            for v in [0, 1] {
+                assert_eq!(
+                    Reg::default().policy(other, v).policy(hive, 2).status(None),
+                    Err(ConsentDenial::GroupPolicy)
                 );
+            }
+            // 0 and 1 deny nothing by themselves, and Force Allow never overrides a Deny.
+            for v in [0, 1] {
+                assert_eq!(Reg::default().policy(hive, v).status(Some(EXE)), Ok(()));
+                assert_eq!(
+                    Reg::default()
+                        .policy(hive, v)
+                        .sz(Hive::User, BASE, "Deny")
+                        .status(Some(EXE)),
+                    Err(ConsentDenial::UserConsent)
+                );
+            }
+        }
+        // The policy is only read for screen capture.
+        let other_cap = consent_status("microphone", None, |_, _| None, |_, _, _| Some(2));
+        assert_eq!(other_cap, Ok(()));
+    }
+
+    #[test]
+    fn the_per_exe_key_is_only_read_for_this_executable() {
+        let app = |exe: &str| format!(r"{BASE}\NonPackaged\{}", nonpackaged_exe_key(exe).unwrap());
+        let other = Reg::default().sz(Hive::User, &app(r"C:\Other\app.exe"), "Deny");
+        assert_eq!(other.status(Some(EXE)), Ok(()));
+        assert_eq!(other.status(None), Ok(()));
+        let unc = r"\\server\share\freefall-windows.exe";
+        let denied = Reg::default().sz(Hive::Machine, &app(unc), "Deny");
+        assert_eq!(denied.status(Some(unc)), Err(ConsentDenial::AppConsent));
+        assert_eq!(denied.status(Some(EXE)), Ok(()));
+    }
+
+    #[test]
+    fn exe_keys_follow_windows_nonpackaged_naming() {
+        let key = |p: &str| nonpackaged_exe_key(p);
+        assert_eq!(
+            key(r"C:\Program Files\Freefall\freefall-windows.exe").as_deref(),
+            Some("C:#Program Files#Freefall#freefall-windows.exe")
+        );
+        assert_eq!(
+            key(r"\\?\C:\Apps\freefall.exe").as_deref(),
+            Some("C:#Apps#freefall.exe")
+        );
+        assert_eq!(
+            key(r"\\?\C:\Apps\中文\freefall.exe").as_deref(),
+            Some("C:#Apps#中文#freefall.exe")
+        );
+        assert_eq!(
+            key("中文\\freefall.exe").as_deref(),
+            Some("中文#freefall.exe"),
+            "no panic on UTF-8"
+        );
+        for unc in [
+            r"\\?\UNC\server\share\f.exe",
+            r"\\?\unc\server\share\f.exe",
+            r"\\server\share\f.exe",
+        ] {
+            assert_eq!(key(unc).as_deref(), Some("##server#share#f.exe"), "{unc}");
+        }
+        for empty in ["", "   ", r"\\?\", r"\\?", r"\\?\UNC\", r"\\?\UNC", r"\\", "//"] {
+            assert_eq!(key(empty), None, "{empty:?}");
+        }
+    }
+
+    #[test]
+    fn denial_messages_never_name_the_executable_path_or_the_pc() {
+        for denial in DENIALS {
+            let why = denial.capture_message();
+            for private in ["Program Files", "freefall-windows.exe", "C:", "#", "\\\\"] {
+                assert!(!why.contains(private), "{why}");
             }
         }
     }
 
     #[test]
+    fn access_denied_at_startup_or_runtime_says_what_to_check() {
+        let declared = "Please check to see if the appropriate capability has been declared. (0x80070005)";
+        for (err, private) in [
+            (declared, false),
+            ("Zugriff verweigert (0x80070005)", false),
+            (declared, true),
+        ] {
+            let why = capture_unavailable(Some(1), Ok(()), Err(err.into()), private).unwrap();
+            assert!(why.contains(err) && why.contains("check failed"), "{why}");
+            assert!(why.contains("ms-settings:privacy-graphicscaptureprogrammatic"), "{why}");
+            assert!(why.contains("AppPrivacy Group Policy"), "{why}");
+            assert_eq!(why.contains("Private mode"), private, "{why}");
+            assert_eq!(why.contains("--fake"), !private, "{why}");
+            // Explained once only.
+            assert_eq!(annotate_wgc_runtime_error(why.clone(), private), why);
+        }
+        let runtime = annotate_wgc_runtime_error("capture: window item: Access is denied. (0x80070005)".into(), true);
+        assert!(
+            runtime.starts_with("capture: window item: Access is denied. (0x80070005). Windows refused"),
+            "{runtime}"
+        );
+        // Other errors, such as a refused secondary window (public #2538), are left as they are.
+        for other in [
+            "capture: window item: The parameter is incorrect. (0x80070057)",
+            "capture: monitor item: Unspecified error (0x80004005)",
+        ] {
+            assert_eq!(annotate_wgc_runtime_error(other.into(), true), other);
+            assert_eq!(annotate_wgc_runtime_error(other.into(), false), other);
+        }
+    }
+
+    #[test]
     fn capture_reports_the_real_error_and_the_version_only_when_unsupported() {
-        assert_eq!(capture_unavailable(Some(7), true, Ok(true)), None);
-        assert_eq!(capture_unavailable(None, true, Ok(true)), None);
-        assert!(capture_unavailable(Some(7), true, Ok(false)).unwrap().contains("1903"));
-        let why = capture_unavailable(Some(7), true, Err("0x80070424".into())).unwrap();
+        assert_eq!(capture_unavailable(Some(7), Ok(()), Ok(true), false), None);
+        assert_eq!(capture_unavailable(None, Ok(()), Ok(true), false), None);
+        assert!(
+            capture_unavailable(Some(7), Ok(()), Ok(false), false)
+                .unwrap()
+                .contains("1903")
+        );
+        let why = capture_unavailable(Some(7), Ok(()), Err("0x80070424".into()), false).unwrap();
         assert!(why.contains("0x80070424") && !why.contains("1903"), "{why}");
     }
 }

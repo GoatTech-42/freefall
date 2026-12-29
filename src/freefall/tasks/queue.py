@@ -33,6 +33,14 @@ new" is the task "read new", and an item already checked ("- [x] ...") is
 done, so it is not run again. It still counts as a list line, so a
 checklist with one open item runs that item alone, and one with every item
 checked runs nothing (the caller says so).
+
+A list line indented under an item belongs to that item (public #3528):
+"1. make a note with:" and its indented "- milk", "- eggs" (or its own
+"1. Open Settings", "2. Select Wi-Fi") are one task, the note with its
+lines, and the next outer item ("2. Open Calendar") is a task of its own.
+An indented box ("  - [ ] milk") is still an item of its own, so an open
+item under a checked parent runs. Indented prose is not a list line: the
+text stays one task, as before.
 """
 
 from __future__ import annotations
@@ -47,6 +55,17 @@ ITEM = re.compile(r"^\s*(?:\d{1,2}[.)]|[-*•])\s+(?P<text>\S.*?)\s*$")
 BOX = re.compile(r"^\[(?P<mark>[ xX])\]\s+(?P<text>\S.*)$")
 # Said when every item of a checklist is already checked (public #3324).
 ALL_CHECKED = "nothing to do: every task in the list is already checked off"
+
+
+class AllChecked(ValueError):
+    """A checklist with every item checked: no task to start. The brain
+    answers it with error `nothing_to_do`, so a client ends the request at
+    once instead of waiting for a task that never starts (public #3591)."""
+
+    def __init__(self, message: str = ALL_CHECKED):
+        super().__init__(message)
+
+
 # A heading that only says "here are separate tasks": nothing in it a task
 # would need. "Steps:" or "In order:" introduce one procedure: not a list.
 HEADING = re.compile(
@@ -78,9 +97,13 @@ CJK_DEPENDENCY = re.compile(
 )
 # A numbered line can introduce the next lines as content, even without
 # a colon. Keep the whole request when an instruction needs that context.
+CJK_COUNT = r"[0-9０-９一二三四五六七八九十两兩]{1,2}\s*"
 CJK_REFERENCE = re.compile(
     r"下列|如下|下記|上記|原样|原樣|上一[行条條项項]|前の行"
-    r"|(?:下面|[后後]面|以下|次の|下の)(?:的|の)?\s*(?:[0-9０-９一二三四五六七八九十两兩]{1,2}\s*)?"
+    # Require a count for 点/點 (points) so a price limit followed by 点赞 (likes)
+    # still splits, and exclude clock times such as 下面2点半 or 后面3点钟.
+    rf"|(?:下面|[后後]面|以下)的?\s*{CJK_COUNT}[点點](?![钟鐘半整0-9０-９])"
+    rf"|(?:下面|[后後]面|以下|次の|下の)(?:的|の)?\s*(?:{CJK_COUNT})?"
     r"(?:[行句条條项項段文]|内容|內容|テキスト|リスト|$)"
 )
 
@@ -149,12 +172,26 @@ def split(text: str) -> TaskList | None:
     lines = [ln for ln in (text or "").splitlines() if ln.strip()]
     if lines and CJK_HEADING.fullmatch(lines[0].strip()):
         return _cjk_list(lines[1:], japanese=lines[0].lstrip().startswith("タスク"))
+    owner: list[str] | None = None  # the list the last task-starting item went to
+    owner_indent = 0
     for i, line in enumerate(lines):
         if m := ITEM.match(line):
-            if box := BOX.match(m["text"]):
-                (items if box["mark"] == " " else checked).append(box["text"])
+            indent = len(line) - len(line.lstrip())
+            box = BOX.match(m["text"])
+            if owner is not None and indent > owner_indent and not box:
+                # A list line indented under an item is that item's content
+                # (public #3528): the bullets of its note, the steps it writes
+                # down. A box is a task of its own, so an open one under a
+                # checked parent still runs.
+                owner[-1] += "\n" + line.rstrip()
+                continue
+            if box:
+                owner = items if box["mark"] == " " else checked
+                owner.append(box["text"])
             else:
-                items.append(m["text"])
+                owner = items
+                owner.append(m["text"])
+            owner_indent = indent
         elif KEEP_GOING.match(line):
             keep_going = True
         elif i == 0 and HEADING.match(line):

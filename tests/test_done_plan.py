@@ -4,6 +4,8 @@ part is not set as asked yet. The words of recorded runs are the cases."""
 
 import asyncio
 
+import pytest
+
 from freefall.brain import done_plan
 from freefall.decide.base import Answer
 from test_brain import _live, _screen_moves_after_each_action
@@ -101,3 +103,49 @@ def test_an_early_done_after_plain_words_is_taken_as_before():
     result, events, provider = run(script, "put Dentist in my calendar the day after tomorrow at 15:00")
     assert not [1 for k, _ in events if k == "early_done_refused"]
     assert result.status == "done" and "without another planner turn" in result.summary, result
+
+
+@pytest.mark.parametrize("apos", ["'", "\u2019", "\u2018"])
+def test_curly_apostrophes_match_pending_steps_like_ascii(apos):
+    check = [f"The event looks added, but I{apos}ll confirm via the accessibility list."]
+    assert "check the result" in (done_plan.pending_step([check]) or "")
+
+    not_yet = [f"The title is fine, so I{apos}ll open the time button to adjust."]
+    assert "not done yet" in (done_plan.pending_step([not_yet, []]) or "")
+
+    # Same-sentence action checks and plain words stay allowed with curly apostrophes too.
+    kept = [
+        (
+            f"The draft window is already open with the recipient and subject filled, so I{apos}ll confirm "
+            "the To field and save the draft."
+        ),
+        f"The label checkbox appears checked already; I{apos}ll confirm by pressing escape to close the dropdown.",
+        f"I{apos}ll click the Add Event button.",
+    ]
+    for words in kept:
+        assert done_plan.pending_step([[words]]) is None, words
+
+
+@pytest.mark.parametrize("words", ["I'll", "I\u2019ll", "I\u2018ll", "I will"])
+def test_early_done_allows_correcting_turn_for_ascii_and_curly_apostrophes(words):
+    script = [
+        f"The event looks added, but {words} confirm via the accessibility list.\nclick 40 40\n",
+        "It's on Tuesday. I'll click Wednesday.\nclick 80 80\n",
+        'done "Added Dentist on Wednesday at 15:00."\n',
+    ]
+    result, events, _ = run(script, "put Dentist in my calendar the day after tomorrow at 15:00")
+    refused = [f for k, f in events if k == "early_done_refused"]
+    assert len(refused) == 1 and "check the result" in refused[0]["reason"], events
+    assert result.status == "done" and result.turns == 2, result
+    assert [t.command for t in result.timings] == ["click 40 40", "click 80 80"]
+
+
+def test_early_done_still_taken_when_curly_apostrophe_check_runs_in_same_reply():
+    script = [
+        "The label checkbox appears checked already; I\u2019ll confirm by pressing escape to close the dropdown.\n"
+        + "click 40 40\n",
+        'done "x"\n',
+    ]
+    result, events, _ = run(script, "put Dentist in my calendar the day after tomorrow at 15:00")
+    assert not [1 for k, _ in events if k == "early_done_refused"]
+    assert result.status == "done" and result.turns == 1 and "without another planner turn" in result.summary, result

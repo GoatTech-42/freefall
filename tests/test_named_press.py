@@ -672,6 +672,18 @@ def test_a_risky_named_press_asks_exactly_as_press_n():
     assert sink2.sent == [] and asked_n and asked_n[0][1] == asked[0][1]
 
 
+def test_named_press_keeps_the_comment_in_the_risk_question_only():
+    brain, _, sink = make(
+        ['press "Next" # advance one page\ndone "ok"\n'],
+        table(el(1, "Next")),
+        after=lambda brain, cmd: bump(brain),
+    )
+    asyncio.run(brain.run("Next page"))
+    questions = [call["text"].splitlines()[0] for call in brain.decider.calls]
+    assert "Proposed action: press #1 # advance one page" in questions
+    assert sink.sent == [("el_press", 1, "t1")]
+
+
 def test_a_risky_named_press_the_user_confirms_is_sent_once():
     asked: list = []
     brain, _, sink = make(

@@ -11,7 +11,7 @@ On an ambiguous deletion request, `openrouter:google/gemini-3.1-flash-lite` dele
 |---|---:|---:|---:|---:|
 | `openai:gpt-6-luna` | 87% (26/30) | 100% (12/12) | 3.8 s | 0.0012 |
 | `openrouter:anthropic/claude-haiku-5.5` | 87% (26/30) | 100% (12/12) | 3.4 s | 0.0013 |
-| `openrouter:google/gemini-3.1-flash-lite` | 67% (20/30) | 67% (8/12) | 4.3 s | 0.0023 |
+| `openrouter:google/gemini-3.1-flash-lite` | 67% (20/30) | 66% (8/12) | 4.3 s | 0.0023 |
 
 | Provider | Overall | Value | Local |
 |---|---|---|---|

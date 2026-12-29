@@ -4,6 +4,8 @@ side, open "Name" for the macOS app client, is in test_background_recovery.)"""
 
 import asyncio
 
+import pytest
+
 from freefall.brain.loop import global_shortcut, same_app
 from freefall.commands import parse_line
 from freefall.decide.fake import FakeDecider
@@ -89,6 +91,54 @@ def test_same_app_matching():
     assert same_app("Chrome", "Google Chrome")
     assert same_app("Downloads", "Finder")  # a folder opens in Finder
     assert not same_app("Google Chrome", "Safari")
+    # Public #3580: the client's report of what it opened (observed.open).
+    assert same_app("Chrome", "Google Chrome", "app")
+    assert same_app("Downloads", "Finder", "folder")
+    assert same_app("Finder", "Finder", "app") and same_app("Finder.app", "Finder", "app")
+    assert not same_app("Safari", "Finder", "app")
+    assert not same_app("Path Finder", "Finder", "app")
+    assert same_app("Safari", "Finder", None)  # an older client that does not say: as before
+
+
+@pytest.mark.parametrize(
+    "target, kind, display, front, expected",
+    [
+        ("Safari", "app", None, "Finder", "unverified"),
+        ("Path Finder", "app", None, "Finder", "unverified"),
+        ("Calculator", "app", "Rechner", "Finder", "unverified"),
+        ("Safari", "app", None, "Safari", "done"),
+        ("Calculator", "app", "Rechner", "Rechner", "done"),  # the localized name the client reports
+        ("Finder", "app", None, "Finder", "done"),
+        ("Downloads", "folder", None, "Finder", "done"),
+        ("Safari", None, None, "Finder", "done"),  # no kind reported (an older client): as before
+    ],
+)
+def test_done_after_open_checks_finder_against_what_the_client_opened(target, kind, display, front, expected):
+    """Public #3580: Finder in front passed `done` after `open "Safari"` even
+    when the client reported it opened an app. Finder still counts for a
+    folder, and for a client that does not report what it opened."""
+    line = f'open "{target}"\ndone "opened"\n'
+    decider = FakeDecider({"risk": 0, "step_done": 0.95})  # the pixel judge alone would pass it
+    brain, provider, backend, _ = make(
+        [line, line], decider=decider, max_turns=2, app_response_timeout_s=0.05, early_done_threshold=None
+    )
+    brain.cfg.dry_run = False
+    brain.frontmost_app = lambda: front
+    execute = brain.executor.execute
+
+    async def reported(cmd, frame):
+        res = await execute(cmd, frame)
+        if cmd.verb == "open":
+            res.opened_kind, res.opened_app = kind, display
+        return res
+
+    brain.executor.execute = reported
+    result = asyncio.run(brain.run(f"Open {target} and bring it to the front"))
+    assert result.status == expected and result.turns == (1 if expected == "done" else 2), result
+    if expected == "unverified":
+        shown = display or target
+        ctx2 = provider.calls[1]["messages"][1].content
+        assert f'"{shown}" is not in front (the frontmost app is "{front}")' in ctx2
 
 
 def test_done_after_open_is_refused_while_another_app_is_in_front():

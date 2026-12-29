@@ -62,9 +62,11 @@ def test_switch_to_an_app_is_an_instant_open():
 
 def test_switch_to_never_reads_a_folder_of_home(tmp_path):
     (tmp_path / "Projects").mkdir()
-    assert instant.match("open my Projects folder", home=tmp_path) == instant.Intent("open", text="~/Projects")
+    assert instant.match("open my Projects folder", home=tmp_path) == instant.Intent(
+        "open", text="~/Projects", local=True
+    )
     assert instant.match("switch to my Projects folder", home=tmp_path) == instant.Intent(
-        "open", text="Projects", switch=True
+        "open", text="Projects", switch=True, local=True
     )
 
 

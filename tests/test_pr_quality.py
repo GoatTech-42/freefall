@@ -284,17 +284,25 @@ def test_a_pr_past_the_api_file_limit_is_treated_as_maintainer_only(q):
         ("https://m.youtube.com/watch?v=abc", True),
         ("https://www.loom.com/share/abc", True),
         ("https://vimeo.com/123456", True),
-        ("https://asciinema.org/a/123", True),
-        ("https://drive.google.com/file/d/abc/view", True),
-        ("https://www.dropbox.com/scl/fi/abc/demo", True),
+        ("https://asciinema.org/a/123", False),
+        ("https://drive.google.com/file/d/abc/view", False),
+        ("https://www.dropbox.com/scl/fi/abc/demo", False),
         ("https://github.com/user-attachments/assets/1b2c3d4e-0000-4000-8000-000000000000", True),
         ("https://example.com/files/demo.MP4", True),
         ("https://cdn.example.com/a/demo.webm", True),
-        ("https://example.com/a/demo.gif", True),
+        ("https://example.com/a/demo.gif", False),
         ("https://user-images.githubusercontent.com/1/demo.mov", True),
         ("https://www.youtube.com/", False),
         ("https://www.youtube.com/@channel", False),
         ("https://www.loom.com/", False),
+        ("https://www.loom.com/share/", False),
+        ("https://www.loom.com/share/screen.png", False),
+        ("https://streamable.com/abc123", True),
+        ("https://youtube.com/watch?preview=1", False),
+        ("https://youtu.be/", False),
+        ("https://github.com/user-attachments/assets/", False),
+        ("https://github.com/user-attachments/assets/screen.png", False),
+        ("https://www.dropbox.com/scl/fi/abc/demo.mp4?dl=0", True),
         ("https://example.com/demo", False),
         ("https://example.com/screenshot.png", False),
         ("https://github.com/o/r/pull/1", False),
@@ -302,6 +310,29 @@ def test_a_pr_past_the_api_file_limit_is_treated_as_maintainer_only(q):
 )
 def test_video_links(q, url, ok):
     assert q.is_video_link(url) is ok
+
+
+def test_screenshots_cannot_stand_in_for_a_recording(q):
+    upload = "https://github.com/user-attachments/assets/1b2c3d4e-0000-4000-8000-000000000000"
+    for image in (f"![screen]({upload})", f'<img alt="screen" src="{upload}">', f"```\n{upload}\n```"):
+        assert ev(q, body(video=image)).missing == ["video"]
+        assert ev(q, body(video=f"{image}\n{upload}")).missing == []
+        assert ev(q, body(mac=f"{image}\nmacOS 26 M3"), FILES + [file("app/Sources/Overlay.swift")]).missing == ["mac"]
+
+
+def test_small_code_change_still_needs_a_recording(q):
+    v = ev(q, body(video="", impact="No issue"), [file("src/cli.py", changes=4), TEST])
+    assert v.missing == ["issue", "video"]
+
+
+def test_policy_is_clear_in_triage_and_both_close_notes(q):
+    v = ev(q, body(video="a screenshot"))
+    for note in (q.missing_comment(v, NOW, NOW), q.typo_close_comment(v), q.stale_close_comment()):
+        assert "high-impact" in note and "core bottlenecks" in note and "small tweaks" in note
+    assert "Loom" in q.BULLETS["video"] and "screen recording" in q.BULLETS["video"]
+    for path in (TEMPLATE, ROOT / "CONTRIBUTING.md"):
+        text = " ".join(path.read_text().split())
+        assert "real demo video" in text and "screen recording" in text and "Loom" in text
 
 
 def test_a_markdown_video_link_is_found(q):

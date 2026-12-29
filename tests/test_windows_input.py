@@ -540,3 +540,353 @@ def test_unicode_newlines_and_tabs_use_virtual_keys(monkeypatch):
     assert dispatched[7].ki.wVk == W.VK_NAMES["tab"] and dispatched[7].ki.dwFlags == W.KEYEVENTF_KEYUP
     assert dispatched[8].ki.wScan == ord("c") and dispatched[8].ki.dwFlags == W.KEYEVENTF_UNICODE
     assert [d.ki.wScan for d in dispatched[10:]] == [0xD83D, 0xD83D, 0xDE00, 0xDE00]
+
+
+# public #2493 (patitoj), #3566 (YichengQiao): Windows 11 Notepad coalesces queued
+# KEYEVENTF_UNICODE records when its UI thread stalls, so plain and Shift
+# characters go as real virtual keys from VkKeyScanExW. Everything that would
+# make a real key press type the wrong thing falls back to KEYEVENTF_UNICODE.
+
+SPANISH = 0x040A
+# US-International (KLID 00020409); its HKL carries a layout id in the high word.
+US_INTL = 0xF0010409
+PINYIN = 0x08040804
+
+# VkKeyScanExW results (shift state << 8 | vk) as the Windows box reported them.
+# VkKeyScanExW does not return -1 for a dead key.
+SPANISH_KEYS = {
+    "a": 0x41,
+    "A": 0x0141,
+    "1": 0x31,
+    "!": 0x0131,
+    "@": 0x0632,
+    "´": 0xDE,
+    "¨": 0x01DE,
+    "`": 0xBA,
+    "^": 0x01BA,
+}
+SPANISH_DEAD = {(0xDE, 0), (0xDE, 1), (0xBA, 0), (0xBA, 1)}
+US_INTL_KEYS = {"a": 0x41, "A": 0x0141, "`": 0xC0, "~": 0x01C0, "'": 0xDE, '"': 0x01DE, "^": 0x0136, "6": 0x36}
+US_INTL_DEAD = {(0xC0, 0), (0xC0, 1), (0xDE, 0), (0xDE, 1), (0x36, 1)}
+CONTROL_KEYS = {"\b": 0x08, "\x1b": 0x1B, "\x7f": 0x0208, "\x01": 0x0241}
+
+
+class FakeUser32:
+    """user32 for one layout. Dead keys answer -1 from ToUnicodeEx;
+    MapVirtualKeyExW only flags unshifted ones, as Windows does."""
+
+    def __init__(self, hkl, keys, dead=frozenset(), caps=False, live_down=()):
+        self.hkl, self.keys, self.dead, self.caps, self.live_down = hkl, keys, dead, caps, set(live_down)
+        self.scanned: list[str] = []
+        self.to_unicode_calls: list[tuple[int, bool, int, int]] = []
+
+    def GetForegroundWindow(self):
+        return 123
+
+    def GetWindowThreadProcessId(self, hwnd, pid):
+        return 456
+
+    def GetKeyboardLayout(self, tid):
+        return self.hkl
+
+    def GetKeyState(self, vk):
+        from freefall.act import windows as W
+
+        return 1 if self.caps and vk == W.VK_NAMES["capslock"] else 0
+
+    def GetAsyncKeyState(self, vk):
+        return -0x8000 if vk in self.live_down else 0
+
+    def VkKeyScanExW(self, ch, hkl):
+        assert hkl == self.hkl
+        self.scanned.append(ch)
+        return self.keys.get(ch, -1)
+
+    def MapVirtualKeyW(self, vk, mode):
+        return 0x2A if vk == 0xA0 else 0x1E
+
+    def MapVirtualKeyExW(self, vk, mode, hkl):
+        if mode == 2:  # MAPVK_VK_TO_CHAR
+            return (0x80000000 | 0x27) if (vk, 0) in self.dead else 0x61
+        return 0x1E
+
+    def ToUnicodeEx(self, vk, scan, state, buf, n, flags, hkl):
+        shifted = bool(state[0x10] & 0x80)
+        self.to_unicode_calls.append((vk, shifted, flags, hkl))
+        return -1 if (vk, int(shifted)) in self.dead else 1
+
+
+def _typing_backend(monkeypatch, user32):
+    from freefall.act import windows as W
+
+    monkeypatch.setattr(W.time, "sleep", lambda _: None)
+    b = W.WindowsBackend.__new__(W.WindowsBackend)
+    b._user32 = user32
+    sent: list = []
+    b._dispatch = sent.extend
+    return b, sent
+
+
+def _typed(sent):
+    """Each dispatched record as ('u', char) for KEYEVENTF_UNICODE or ('vk', vk, up)."""
+    from freefall.act import windows as W
+
+    out = []
+    for d in sent:
+        if d.ki.dwFlags & W.KEYEVENTF_UNICODE:
+            out.append(("u", chr(d.ki.wScan)))
+        else:
+            out.append(("vk", d.ki.wVk, bool(d.ki.dwFlags & W.KEYEVENTF_KEYUP)))
+    return out
+
+
+def _unicode(text):
+    return [("u", ch) for ch in text for _ in (0, 1)]
+
+
+def _press(vk):
+    return [("vk", vk, False), ("vk", vk, True)]
+
+
+def _shifted(vk):
+    return [("vk", 0xA0, False), *_press(vk), ("vk", 0xA0, True)]
+
+
+def test_plain_and_shift_characters_use_real_keys_and_emoji_falls_back(monkeypatch):
+    from freefall.act.events import OSEvent
+
+    user32 = FakeUser32(SPANISH, SPANISH_KEYS, SPANISH_DEAD)
+    b, sent = _typing_backend(monkeypatch, user32)
+    b.post(OSEvent("unicode", text="aA1!\U0001f600"))
+
+    assert _typed(sent) == [*_press(0x41), *_shifted(0x41), *_press(0x31), *_shifted(0x31)] + [
+        ("u", "\ud83d"),
+        ("u", "\ud83d"),
+        ("u", "\ude00"),
+        ("u", "\ude00"),
+    ]
+    assert user32.scanned == ["a", "A", "1", "!"]  # never a non-BMP character
+    # The dead-key probe keeps the keyboard state and passes Shift for shifted keys.
+    assert user32.to_unicode_calls == [(0x41, False, 4, SPANISH), (0x41, True, 4, SPANISH)] + [
+        (0x31, False, 4, SPANISH),
+        (0x31, True, 4, SPANISH),
+    ]
+
+
+@pytest.mark.parametrize(
+    "hkl, keys, dead, text",
+    [
+        (SPANISH, SPANISH_KEYS, SPANISH_DEAD, "´`^¨"),
+        (US_INTL, US_INTL_KEYS, US_INTL_DEAD, "`^~'\""),
+    ],
+    ids=["spanish", "us-international"],
+)
+def test_dead_keys_fall_back_to_unicode(monkeypatch, hkl, keys, dead, text):
+    from freefall.act.events import OSEvent
+
+    b, sent = _typing_backend(monkeypatch, FakeUser32(hkl, keys, dead))
+    b.post(OSEvent("unicode", text=text + "a"))
+
+    # A dead key pressed for real would combine with the next character.
+    assert _typed(sent) == _unicode(text) + _press(0x41)
+
+
+def test_shifted_dead_key_is_caught_by_to_unicode_not_map_virtual_key(monkeypatch):
+    from freefall.act.events import OSEvent
+
+    # US-International ^ is Shift+6: MapVirtualKeyExW sees a plain "6", only
+    # ToUnicodeEx with Shift in the key state reports the dead key.
+    user32 = FakeUser32(US_INTL, US_INTL_KEYS, US_INTL_DEAD)
+    b, sent = _typing_backend(monkeypatch, user32)
+    b.post(OSEvent("unicode", text="6^"))
+
+    assert _typed(sent) == _press(0x36) + _unicode("^")
+    assert user32.to_unicode_calls[-1] == (0x36, True, 4, US_INTL)
+
+
+def test_missing_to_unicode_falls_back(monkeypatch):
+    from freefall.act.events import OSEvent
+
+    user32 = FakeUser32(SPANISH, SPANISH_KEYS)
+    user32.ToUnicodeEx = None
+    b, sent = _typing_backend(monkeypatch, user32)
+    b.post(OSEvent("unicode", text="a"))
+    assert _typed(sent) == _unicode("a")
+
+
+def test_held_control_never_turns_typing_into_a_shortcut(monkeypatch):
+    from freefall.act.events import OSEvent
+    from freefall.act.keys import flags_for
+
+    b, sent = _typing_backend(monkeypatch, FakeUser32(SPANISH, SPANISH_KEYS))
+
+    # The backend's own held key: hold control, then type "w" (not Ctrl+W).
+    b.post(OSEvent("key_down", key="control"))
+    sent.clear()
+    b.post(OSEvent("unicode", text="w"))
+    assert _typed(sent) == _unicode("w")
+    b.post(OSEvent("key_up", key="control"))
+    sent.clear()
+    b.post(OSEvent("unicode", text="a"))
+    assert _typed(sent) == _press(0x41)
+
+    # The planner's held flags on the event.
+    sent.clear()
+    b.post(OSEvent("unicode", text="a", flags=flags_for(["control"])))
+    assert _typed(sent) == _unicode("a")
+
+
+@pytest.mark.parametrize("vk", [0x10, 0x11, 0x12, 0x5B, 0x5C])
+def test_a_modifier_the_user_holds_falls_back(monkeypatch, vk):
+    from freefall.act.events import OSEvent
+
+    b, sent = _typing_backend(monkeypatch, FakeUser32(SPANISH, SPANISH_KEYS, live_down={vk}))
+    b.post(OSEvent("unicode", text="aA"))
+    assert _typed(sent) == _unicode("aA")
+
+
+def test_held_shift_is_not_released_by_a_shifted_character(monkeypatch):
+    from freefall.act.events import OSEvent
+    from freefall.act.keys import flags_for
+
+    b, sent = _typing_backend(monkeypatch, FakeUser32(SPANISH, SPANISH_KEYS))
+    b.post(OSEvent("key_down", key="shift"))
+    sent.clear()
+    b.post(OSEvent("unicode", text="a!A", flags=flags_for(["shift"])))
+
+    # No LSHIFT up in the middle of the agent's hold, and "a" stays lower case.
+    assert _typed(sent) == _unicode("a!A")
+    b.post(OSEvent("key_up", key="shift"))
+    assert _typed(sent)[-1] == ("vk", 0xA0, True)
+
+
+@pytest.mark.parametrize("hkl", [PINYIN, 0x0411, 0x0412, 0xE0200804, 0xE0010409], ids=hex)
+def test_cjk_and_ime_layouts_fall_back(monkeypatch, hkl):
+    from freefall.act.events import OSEvent
+
+    user32 = FakeUser32(hkl, SPANISH_KEYS)
+    b, sent = _typing_backend(monkeypatch, user32)
+    b.post(OSEvent("unicode", text="aA1"))
+
+    # Real keys would start an IME composition instead of inserting the text.
+    assert _typed(sent) == _unicode("aA1")
+    assert user32.scanned == []
+
+
+# 64-bit Windows sign-extends HKL: the box reported US-International as
+# 0xfffffffff0010409. VkKeyScanExW needs the whole handle, or it answers -1
+# for every character and typing silently goes back to KEYEVENTF_UNICODE.
+US_INTL_64 = 0xFFFFFFFFF0010409
+IME_64 = 0xFFFFFFFFE0200804
+
+
+@pytest.mark.parametrize("hkl", [US_INTL_64, IME_64], ids=hex)
+def test_foreground_hkl_keeps_the_upper_bits_of_a_sign_extended_handle(monkeypatch, hkl):
+    b, _ = _typing_backend(monkeypatch, FakeUser32(hkl, {}))
+    assert b._foreground_hkl() == hkl
+
+
+def test_foreground_hkl_is_none_without_a_layout(monkeypatch):
+    b, _ = _typing_backend(monkeypatch, FakeUser32(0, {}))
+    assert b._foreground_hkl() is None
+
+
+def test_sign_extended_us_international_types_real_keys_and_falls_back_on_dead_keys(monkeypatch):
+    from freefall.act.events import OSEvent
+
+    user32 = FakeUser32(US_INTL_64, US_INTL_KEYS, US_INTL_DEAD)
+    b, sent = _typing_backend(monkeypatch, user32)
+    b.post(OSEvent("unicode", text="aA`"))
+
+    assert _typed(sent) == [*_press(0x41), *_shifted(0x41)] + _unicode("`")
+    assert user32.scanned == ["a", "A", "`"]
+    assert {call[3] for call in user32.to_unicode_calls} == {US_INTL_64}
+
+
+def test_sign_extended_ime_layout_still_falls_back(monkeypatch):
+    from freefall.act.events import OSEvent
+
+    user32 = FakeUser32(IME_64, SPANISH_KEYS)
+    b, sent = _typing_backend(monkeypatch, user32)
+    b.post(OSEvent("unicode", text="aA1"))
+
+    assert _typed(sent) == _unicode("aA1")
+    assert user32.scanned == []
+
+
+def test_control_characters_are_never_real_key_presses(monkeypatch):
+    from freefall.act.events import OSEvent
+
+    keys = {**SPANISH_KEYS, **CONTROL_KEYS}
+    user32 = FakeUser32(SPANISH, keys)
+    b, sent = _typing_backend(monkeypatch, user32)
+    b.post(OSEvent("unicode", text="\b\x1b\x7f\x01a"))
+
+    # "\b" and "\x1b" would press a real Backspace and Escape.
+    assert _typed(sent) == _unicode("\b\x1b\x7f\x01") + _press(0x41)
+    assert user32.scanned == ["a"]
+
+
+def test_caps_lock_falls_back_and_keeps_line_breaks(monkeypatch):
+    from freefall.act import windows as W
+    from freefall.act.events import OSEvent
+
+    user32 = FakeUser32(SPANISH, SPANISH_KEYS, caps=True)
+    b, sent = _typing_backend(monkeypatch, user32)
+    b.post(OSEvent("unicode", text="aA1!\r\n\t"))
+
+    # Real keys would invert letter case under Caps Lock.
+    assert _typed(sent) == _unicode("aA1!") + _press(W.VK_NAMES["return"]) + _press(W.VK_NAMES["tab"])
+    assert user32.scanned == []
+
+    user32.caps = False
+    sent.clear()
+    b.post(OSEvent("unicode", text="aA"))
+    assert _typed(sent) == _press(0x41) + _shifted(0x41)
+
+
+def test_altgr_and_ctrl_characters_fall_back(monkeypatch):
+    from freefall.act.events import OSEvent
+
+    keys = {**SPANISH_KEYS, "€": 0x0645, "#": 0x0733, "x": 0x0258}
+    b, sent = _typing_backend(monkeypatch, FakeUser32(SPANISH, keys))
+    b.post(OSEvent("unicode", text="@€#xa"))
+
+    # Synthetic Ctrl+Alt would trigger application shortcuts.
+    assert _typed(sent) == _unicode("@€#x") + _press(0x41)
+
+
+def test_init_sets_types_for_every_user32_call(monkeypatch):
+    from freefall.act import windows as W
+
+    class Fn:
+        argtypes = restype = None
+
+    class Dll:
+        def __init__(self, *a, **k):
+            pass
+
+        def __getattr__(self, name):
+            fn = Fn()
+            object.__setattr__(self, name, fn)
+            return fn
+
+    monkeypatch.setattr(W.ctypes, "WinDLL", Dll, raising=False)
+    monkeypatch.setattr(W, "ensure_dpi_aware", lambda: None)
+    b = W.WindowsBackend()
+    for name in (
+        "SendInput",
+        "MapVirtualKeyW",
+        "MapVirtualKeyExW",
+        "GetForegroundWindow",
+        "GetWindowThreadProcessId",
+        "GetKeyboardLayout",
+        "VkKeyScanExW",
+        "GetKeyState",
+        "GetAsyncKeyState",
+        "ToUnicodeEx",
+    ):
+        fn = getattr(b._user32, name)
+        assert fn.argtypes is not None and fn.restype is not None, name
+    assert len(b._user32.ToUnicodeEx.argtypes) == 7
+    assert b._held_vks == set()

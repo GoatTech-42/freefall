@@ -77,7 +77,8 @@ async def run_case(case: Case, monkeypatch, timeout: float = 20.0) -> tuple[Fake
     monkeypatch.setattr("freefall.server.session.get_provider", lambda *a, **k: model)
     monkeypatch.setenv("OPENAI_API_KEY", "test-key")  # never used: the stub plans
     mac = FakeMac(front=case.front, running=set(case.running), page_scrolls=case.page_scrolls)
-    config = Config(provider="openai:gpt-6-luna", decider="local", stt="fake:search", app_response_timeout_s=0.4)
+    # decider fake: its step_done passes (the offline local checker gives no verdict, so done ends unverified).
+    config = Config(provider="openai:gpt-6-luna", decider="fake", stt="fake:search", app_response_timeout_s=0.4)
     hub = Hub(config, owner_token=APP_OWNER_TOKEN)
     t0 = time.monotonic()
     seq = 0

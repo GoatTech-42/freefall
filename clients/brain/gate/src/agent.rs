@@ -147,12 +147,14 @@ pub fn agent_search(text: &str) -> Result<Option<Action>, fancy_regex::Error> {
     for &t in texts {
         let masked = mask_quoted(t)?;
         for (start, m_end) in agent_matches(t)? {
-            let end = p
-                .command_end
-                .find_from_pos(&masked, m_end)?
-                .map_or(t.len(), |e| e.start());
-            if at_command_position(t, start) && p.checks_off.is_match(&t[m_end..end])? {
-                return Ok(Some(Action::Deny));
+            if at_command_position(t, start) {
+                let end = p
+                    .command_end
+                    .find_from_pos(&masked, m_end)?
+                    .map_or(t.len(), |e| e.start());
+                if p.checks_off.is_match(&t[m_end..end])? {
+                    return Ok(Some(Action::Deny));
+                }
             }
             found = Some(Action::Confirm);
         }

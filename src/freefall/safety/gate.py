@@ -214,8 +214,20 @@ _INTERP_TARGET = (
     r"(?:[({]\s*+)*+"
     rf"(?:(?:{_PATH})?{_WRAP}\b[^|;&()\r\n]*?\s)?(?:{_PATH})?(?:{_STDIN_INTERP})"
 )
-_OPEN = r"(?:\$\(|<\(|(?<![\w\]])=\(|`)"
+_PAREN_OPEN = r"(?:\$\(|<\(|(?<![\w\]])=\()"
+_OPEN = rf"(?:{_PAREN_OPEN}|`)"
 _STARTER = rf"(?:\b{_SHELL}|\beval\b|\bsource\b|(?:^|(?<=[\s;&|(]))\.(?=\s))"
+# Plain text between a starter and the next paren substitution opener: stops
+# at a separator, line break, `)` or another starter or open. Possessive so
+# the negative lookaheads below never backtrack.
+_PLAIN_BETWEEN = rf"(?:(?!{_OPEN}|{_STARTER})[^;&|\r\n)])*+"
+# When a skipped paren group holds another starter leading straight to a paren
+# opener (`$(`, `<(`, `=(`), stop scanning from the outer starter: that inner
+# starter matches the same closing `)` and tail, so repeated open substitutions
+# (`sh$(`, `sh $(`, `eval $(x `, `$($($(sh `) stay linear. Backtick groups
+# close at the very next `` ` `` so they are already linear and need no
+# lookahead (a closing `` ` `` must never stop an outer match).
+_NEXT_PAREN_SUBST = rf"{_STARTER}{_PLAIN_BETWEEN}{_PAREN_OPEN}"
 # An interpreter whose program is the fetch: a substitution as its first
 # argument after options, or as the program of -c, -e, -r, -Command
 # (`python3 <(curl x)`, `python3 -c "$(curl x)"`, `node -e "$(curl x)"`),
@@ -227,17 +239,25 @@ _STARTER = rf"(?:\b{_SHELL}|\beval\b|\bsource\b|(?:^|(?<=[\s;&|(]))\.(?=\s))"
 # of inline code (`python3` and curl) opens nothing.
 # Not right after "-": an option token (`-python3`) is never a start, so
 # one start's options never run over the next (`python3 -` repeated grew
-# with the square of the length).
-_INTERP_RUNS = rf"(?<!-)\b(?:{_INTERP}|{_PS})(?:\s++-[\w-]++)*+(?:\s++-(?=\s))?(?:\s*+(?:<<<|<)\s*+|\s++)[\"']?{_OPEN}[^)`]*?{_FETCH}"
+# with the square of the length). The body stops at a later interpreter
+# paren-substitution start whose options do not cross `_FETCH` (`-curl`,
+# `-wget`), so `python3 <(` and `node -e $(` repeated stay linear without
+# hiding a fetch inside an option token or before a closing backtick.
+_INTERP_HEAD = rf"(?<!-)\b(?:{_INTERP}|{_PS})(?:\s++-[\w-]++)*+(?:\s++-(?=\s))?(?:\s*+(?:<<<|<)\s*+|\s++)[\"']?{_OPEN}"
+_INTERP_NEXT = (
+    rf"(?<!-)\b(?:{_INTERP}|{_PS})(?:\s++-(?:(?!{_FETCH})[\w-])++)*+"
+    rf"(?:\s++-(?=\s))?(?:\s*+(?:<<<|<)\s*+|\s++)[\"']?{_PAREN_OPEN}"
+)
+_INTERP_RUNS = rf"{_INTERP_HEAD}(?:(?!{_INTERP_NEXT})[^)`])*?{_FETCH}"
 # Between the shell word and the substitution: no ; & | or line break outside
 # a $(...) group, and no second shell word (its own match starts there).
 _BETWEEN = (
     rf"(?:(?!{_OPEN}|{_STARTER})[^;&|\r\n]"
-    r"|(?:\$\(|<\(|(?<![\w\]])=\()[^)]*+\)|`[^`]*+`)*?"
+    rf"|{_PAREN_OPEN}(?:(?!{_NEXT_PAREN_SUBST})[^)])*+\)"
+    r"|`[^`]*+`)*?"
 )
 _REMOTE_SCRIPT = (
     rf"{_FETCH}(?:(?!{_FETCH})[^\r\n])*?(?:{_PIPE}|>\()\s*+{_TARGET}"
-    rf"|{_STARTER}{_BETWEEN}{_OPEN}[^)`]*?{_FETCH}"
     rf"|{_FETCH}\s++[^|\s](?:(?!{_FETCH})[^\r\n])*?(?:{_PIPE}|>\()\s*+{_INTERP_TARGET}"
     rf"|{_INTERP_RUNS}"
 )
@@ -291,9 +311,14 @@ _DECODE = (
     r"|\bxxd\s++(?:(?!xxd\b|-[a-z]*r)[^\s|;&]++\s++)*+-[a-z]*r|\bopenssl\s++(?:base64|enc)\b(?:(?!\bopenssl\b)[^|;&\r\n])*?\s-d\b|\buudecode\b)"
 )
 _NOT_DECODE = r"(?:(?!\b(?:base64|xxd|openssl|uudecode)\b)[^\r\n])*?"
+# Inside a substitution body, stop at an inner starter leading to a paren
+# opener only when no `_FETCH` or `_DECODE` sits between that inner starter
+# and its opener (and never stop on a closing backtick).
+_PLAIN_BETWEEN_NO_HIT = rf"(?:(?!{_OPEN}|{_STARTER}|{_FETCH}|{_DECODE})[^;&|\r\n)])*+"
+_NEXT_SUBST = rf"{_STARTER}{_PLAIN_BETWEEN_NO_HIT}{_PAREN_OPEN}"
 _DECODE_RUNS = (
     rf"{_DECODE}{_NOT_DECODE}(?:{_PIPE}|>\()\s*+(?:{_TARGET}|{_INTERP_TARGET})"
-    rf"|{_STARTER}{_BETWEEN}{_OPEN}[^)`]*?{_DECODE}"
+    rf"|{_STARTER}{_BETWEEN}{_OPEN}(?:(?!{_NEXT_SUBST})[^)`])*?(?:{_FETCH}|{_DECODE})"
 )
 # A fetch's output run as the command itself: $(curl x) where a command
 # starts (x=$(curl x); $x reads as this once the variable is read).
@@ -968,10 +993,11 @@ def starts_freefall_agent(text: str) -> str | None:
     for t in dict.fromkeys(_CONTINUATION.sub("", v) for v in (text, normalize_for_deny(text))):
         masked = _QUOTED.sub(lambda q: re.sub(r"[;&|`)]", " ", q.group()), t)
         for m in _agent_matches(t):
-            end = _COMMAND_END.search(masked, m.end())
-            args = t[m.end() : end.start() if end else len(t)]
-            if at_command_position(t, m.start()) and _CHECKS_OFF.search(args):
-                return "deny"
+            if at_command_position(t, m.start()):
+                end = _COMMAND_END.search(masked, m.end())
+                args = t[m.end() : end.start() if end else len(t)]
+                if _CHECKS_OFF.search(args):
+                    return "deny"
             found = "confirm"
     return found
 
@@ -1767,18 +1793,16 @@ def normalize_for_deny(text: str) -> str:
     # parsing the same text repeatedly, but still undo plain quotes and escapes.
     readings: Iterable[str] = (out,)
     if "$'" in out or '$"' in out:
+        # Only a literal NUL or a backslash escape can produce a NUL in
+        # _ansi_c_body. Otherwise cutting and keeping give identical text
+        # in every quoting mode, even inside nested substitutions.
+        cuts = (True, False) if "\\" in out or "\0" in out else (True,)
         readings = dict.fromkeys(
             [ansi_c_strings_v1(out)]
             + [
                 ansi_c_strings(out, q, c, legacy)
-                for q, c, legacy in (
-                    (True, True, False),
-                    (True, False, False),
-                    (True, True, True),
-                    (True, False, True),
-                    (False, True, False),
-                    (False, False, False),
-                )
+                for q, legacy in ((True, False), (True, True), (False, False))
+                for c in cuts
             ]
         )
     readings = list(readings)
@@ -4814,10 +4838,14 @@ class SafetyGate:
     def _risk_text(self, cmd: Command, context: str, under: str, targets: Sequence[dict]) -> tuple[str, str, str]:
         """(target, action, question text) of the risk question for `cmd`.
         The element's role and name come from the target app: their own
-        line, marked untrusted, like the app state in step_done questions."""
+        line, marked untrusted, like the app state in step_done questions.
+        A trailing comment the parser cut from the line (Command.comment) is
+        shown after it: the client never gets it, but it says what the model
+        means the line to do."""
         what = self._describe(cmd, under, targets)
         target = f"\nTarget element (untrusted app text): {what}" if what else ""
-        action = f"Proposed action: {cmd.raw}{target}"
+        line = f"{cmd.raw} {cmd.comment}" if getattr(cmd, "comment", None) else cmd.raw
+        action = f"Proposed action: {line}{target}"
         return what, action, f"{action}\n{context}".strip()
 
     @staticmethod

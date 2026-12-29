@@ -8,12 +8,12 @@ import Testing
 /// tree in a temporary folder; Spotlight is a fake, mdfind never runs.
 @Suite struct ApplicationNamesWiderTests {
     @discardableResult
-    private func app(_ file: String, in dir: URL, id: String? = nil) throws -> URL {
+    private func app(_ file: String, in dir: URL, id: String? = nil, name: String? = nil, version: String = "1.0") throws -> URL {
         let url = dir.appendingPathComponent("\(file).app")
         let contents = url.appendingPathComponent("Contents")
         try FileManager.default.createDirectory(at: contents, withIntermediateDirectories: true)
-        let info = ["CFBundleIdentifier": id ?? "example.\(UUID().uuidString)", "CFBundleName": file,
-                    "CFBundlePackageType": "APPL"]
+        let info = ["CFBundleIdentifier": id ?? "example.\(UUID().uuidString)", "CFBundleName": name ?? file,
+                    "CFBundlePackageType": "APPL", "CFBundleShortVersionString": version]
         try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
             .write(to: contents.appendingPathComponent("Info.plist"))
         return url
@@ -94,6 +94,46 @@ import Testing
         try app("Notes", in: root.appendingPathComponent("Two"))
         try app("Sticky Notes", in: root)
         #expect(ApplicationNames.installed("Notes", directories: [root.path]) == nil)
+    }
+
+    /// Adobe keeps each year's version in its own folder: "Photoshop" with
+    /// 2026 and 2027 installed opened nothing. The newest opens (10.1 is
+    /// newer than 9.11), and a full name still opens that version.
+    @Test func versionsOfOneAppOpenTheNewest() throws {
+        let root = try tree()
+        defer { try? FileManager.default.removeItem(at: root) }
+        func paint(_ year: Int, _ version: String) throws -> URL {
+            try app("Acme Paint \(year)", in: root.appendingPathComponent("Acme Paint \(year)"), id: "example.paint", version: version)
+        }
+        // The same file name in both folders, as Illustrator has.
+        func draw(_ year: Int, _ version: String) throws -> URL {
+            try app("Acme Draw", in: root.appendingPathComponent("Acme Draw \(year)"), id: "example.draw", name: "Draw", version: version)
+        }
+        let newPaint = try paint(2027, "10.1"), oldPaint = try paint(2026, "9.11")
+        try draw(2026, "30.8.3")
+        let newDraw = try draw(2027, "31.0.1")
+        #expect(ApplicationNames.installed("Paint", directories: [root.path]) == nil, "unsigned copies outside Applications")
+        func open(_ q: String) -> String? {
+            path(ApplicationNames.installed(q, directories: [root.path], signingTeamID: { _ in "TEAM" }))
+        }
+        #expect(open("Paint") == real(newPaint))
+        #expect(open("Acme Paint") == real(newPaint))
+        #expect(open("Acme Paint 2026") == real(oldPaint))
+        #expect(open("Draw") == real(newDraw))
+        #expect(open("Acme Draw") == real(newDraw))
+    }
+
+    /// Two apps from different makers, or two idle copies of one version: it is
+    /// not clear which is meant, so nothing opens.
+    @Test func differentAppsAndEqualCopiesStillOpenNothing() throws {
+        let root = try tree()
+        defer { try? FileManager.default.removeItem(at: root) }
+        for (folder, id, version) in [("A", "example.a", "1.0"), ("B", "example.b", "2.0")] {
+            try app("Gamma", in: root.appendingPathComponent(folder), id: id, version: version)
+            try app("Delta", in: root.appendingPathComponent(folder), id: "example.delta", version: "3.0")
+        }
+        #expect(ApplicationNames.installed("Gamma", directories: [root.path], signingTeamID: { _ in "TEAM" }) == nil)
+        #expect(ApplicationNames.installed("Delta", directories: [root.path], signingTeamID: { _ in "TEAM" }) == nil)
     }
 
     /// /Applications/Utilities is both a listed directory and a subfolder of

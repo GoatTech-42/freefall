@@ -1,6 +1,53 @@
 import Foundation
 import Testing
 @testable import FreefallApp
+@testable import FreefallClient
+@testable import FreefallCore
+
+/// Public #3576: History's "Replay in Dry-run" sends a saved title, not the
+/// Ask field, so an unsent draft stays until the user submits it. The macOS
+/// grants are stubbed, so the readiness check passes and the replay really
+/// goes out (it would return before sending without them).
+@MainActor
+func replayState() -> AppState {
+    let s = onboardingState()
+    s.readPermissions = { .init(screenRecording: true, accessibility: true, microphone: .allowed) }
+    s.recordReadiness = { _ in }
+    return s
+}
+
+@MainActor
+@Test func replayKeepsTheUnsentAskDraft() {
+    let state = replayState()
+    let session = ClientSession(config: SessionConfig())
+    var sent: [Envelope] = []
+    session.connection.sentTap = { sent.append($0) }
+    state.session = session
+    state.status = .connected
+    state.draft = "Compare the reports"
+
+    state.ask("Open Calendar", replay: true)
+    #expect(sent.count == 1 && sent.first?.type == EventType.inputTextAppend)
+    #expect(sent.first?.data["text"]?.string == "Open Calendar" && sent.first?.data["replay"]?.bool == true)
+    #expect(state.draft == "Compare the reports")
+
+    // Submitting the draft sends it once, as a typed request, and clears the field.
+    state.ask(state.draft)
+    #expect(sent.count == 2 && sent.last?.data["text"]?.string == "Compare the reports")
+    #expect(sent.last?.data["replay"] == nil)
+    #expect(state.draft.isEmpty)
+}
+
+@MainActor
+@Test func aReplayQueuedForTheConnectionKeepsTheDraft() {
+    let state = replayState()
+    state.status = .connecting  // queued without starting a session
+    state.draft = "Compare the reports"
+
+    state.ask("Open Calendar", replay: true)
+    #expect(state.pendingText == [PendingText(text: "Open Calendar", replay: true)])
+    #expect(state.draft == "Compare the reports")
+}
 
 @Test func historyDetailIgnoresASelectionHiddenBySearch() {
     let date = Date(timeIntervalSince1970: 0)

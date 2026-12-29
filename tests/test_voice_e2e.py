@@ -232,7 +232,9 @@ def wire(cfg, body, monkeypatch):
 
 
 def local(lang):
-    return Config(provider="fake:scripted", decider="local", stt="whisper-local", stt_language=lang, max_seconds=20)
+    # decider fake: its step_done passes. The offline local checker gives no
+    # step_done verdict, so a done would end unverified; these tests are about voice.
+    return Config(provider="fake:scripted", decider="fake", stt="whisper-local", stt_language=lang, max_seconds=20)
 
 
 @pytest.mark.parametrize("lang", ["en", "fr", "ar"])
@@ -363,7 +365,7 @@ def test_cloud_speech_names_openai_and_sends_the_audio_once(offline, monkeypatch
         "freefall.audio.stt.client", lambda base_url="": httpx.AsyncClient(transport=httpx.MockTransport(handler))
     )
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test-0000000000000000")
-    cfg = Config(provider="fake:scripted", decider="local", stt="openai:gpt-4o-mini-transcribe", stt_language="en")
+    cfg = Config(provider="fake:scripted", decider="fake", stt="openai:gpt-4o-mini-transcribe", stt_language="en")
     line, _ = voice_check(cfg)
     assert "sent to https://api.openai.com/v1" in line and posts == []
 

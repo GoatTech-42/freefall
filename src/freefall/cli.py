@@ -165,12 +165,32 @@ def _key_vendor(spec: str) -> str | None:
     }.get(vendor, vendor)
 
 
-def _vendor_has_key(cfg: Config, spec: str) -> bool:
+def _key_vendors(spec: str) -> list[str]:
+    """Every vendor whose key `spec` needs, in order, each once ([] = none).
+    One for most specs; split:<done spec>|<other spec> needs each half's."""
     vendor, rest = split_spec(spec)
-    if vendor == "split":  # each half reads its own key
-        return all(_vendor_has_key(cfg, half) for half in rest.split("|"))
+    if vendor == "split":
+        out: list[str] = []
+        for half in rest.split("|"):
+            out += [v for v in _key_vendors(half) if v not in out]
+        return out
     key_vendor = _key_vendor(spec)
-    return key_vendor is None or cfg.api_key(key_vendor) is not None
+    return [] if key_vendor is None else [key_vendor]
+
+
+def _vendor_has_key(cfg: Config, spec: str) -> bool:
+    return all(cfg.api_key(v) is not None for v in _key_vendors(spec))
+
+
+def _missing_key_envs(cfg: Config, spec: str) -> list[str]:
+    """The variable each key `spec` needs and lacks reads, each once."""
+    envs: list[str] = []
+    for vendor in _key_vendors(spec):
+        if cfg.api_key(vendor) is None:
+            env = (cfg.key_envs.get(vendor) or [KEY_ENV_FOR.get(vendor, "OPENAI_API_KEY")])[0]
+            if env not in envs:
+                envs.append(env)
+    return envs
 
 
 # ---------------------------------------------------------------------- doctor
@@ -674,7 +694,8 @@ def _model_fixes(
     usable = bool(key_vendors) or bool(local_up)
     if not usable and sys.platform == "win32":
         fixes.append(
-            "No model is reachable. Set $env:OPENROUTER_API_KEY in PowerShell or start Ollama. "
+            "No model is reachable. Set $env:OPENROUTER_API_KEY in PowerShell, start Ollama, or use your "
+            "ChatGPT plan: install the Codex CLI, run codex login, then --provider chatgpt:. "
             "For an offline demo run freefall run --provider fake:demo --text hi"
         )
     elif not usable:
@@ -727,9 +748,9 @@ def doctor_notes(cfg: Config) -> list[str]:
     """Things that work but could be better. Not problems."""
     notes = []
     if not _vendor_has_key(cfg, cfg.decider):
-        # The variable this checker reads (GEMINI_API_KEY for gemini-decision).
-        vendor = _key_vendor(cfg.decider) or "openai"
-        env = (cfg.key_envs.get(vendor) or [KEY_ENV_FOR.get(vendor, "OPENAI_API_KEY")])[0]
+        # The variables this checker reads (GEMINI_API_KEY for gemini-decision;
+        # each missing half's for split:).
+        env = " and ".join(_missing_key_envs(cfg, cfg.decider))
         notes.append(
             f"The safety checker {cfg.decider} has no key, so Freefall uses the offline 'local' checker. "
             f"That works; set {env} for a smarter one."
@@ -868,10 +889,12 @@ def voice_check(cfg: Config, probe=None) -> tuple[str, str | None]:
     )
 
 
-def chatgpt_plan_check(cfg: Config, find=None, status=None) -> tuple[str, str | None]:
+def chatgpt_plan_check(cfg: Config, find=None, status=None, refusals=None, env=None) -> tuple[str, str | None]:
     """(status line, fix or None) for "Use my ChatGPT plan". Runs only
     `codex login status` and reports its category: never a token, never the
-    CLI's own output, and Codex's credential files are never opened."""
+    CLI's own output, and Codex's credential files are never opened. A Codex
+    the lookup refused is named with the reason, not hidden as "not found"
+    (public #3567)."""
     from .providers import chatgpt
 
     codex = (find or chatgpt.find_codex)(cfg)
@@ -880,6 +903,25 @@ def chatgpt_plan_check(cfg: Config, find=None, status=None) -> tuple[str, str | 
         if chatgpt.ownership_issue():
             line = "Codex CLI lookup skipped (file ownership checks unavailable on this platform)"
             fix = "Freefall cannot verify Codex CLI file ownership. Choose another provider."
+            return line, fix if selected else None
+        refused = (refusals or chatgpt.codex_refusals)(cfg)
+        if refused:
+            line = "Codex CLI found but not used: " + "; ".join(refused)
+            if sys.platform == "win32":
+                who = "you, SYSTEM or Administrators"
+                install = (
+                    "only you, SYSTEM and Administrators can change it (npm i -g "
+                    "@openai/codex in your own profile, or the Codex installer)"
+                )
+            else:
+                who = "you or root"
+                install = "only you or root can change it (for example, npm i -g @openai/codex)"
+            fix = (
+                f"Freefall runs only a Codex CLI it can check that nobody but {who} can change: "
+                + "; ".join(refused)
+                + f". Install Codex where {install}, or have the other account's entry "
+                "taken off that folder's permissions. codex_bin / FREEFALL_CODEX_BIN gets the same check."
+            )
             return line, fix if selected else None
         return (
             "Codex CLI not found (optional: lets Freefall use your ChatGPT plan, provider chatgpt:)",
@@ -895,7 +937,7 @@ def chatgpt_plan_check(cfg: Config, find=None, status=None) -> tuple[str, str | 
     line = f"Codex CLI at {codex}, {words}" + ("; selected" if selected else "; use it with --provider chatgpt:")
     fix = None
     if selected and state in ("signed-out", "unknown"):
-        fix = f"The ChatGPT plan is selected but the Codex CLI is {words}. {chatgpt.SIGN_IN_HINT}"
+        fix = f"The ChatGPT plan is selected but the Codex CLI is {words}. {chatgpt.sign_in_hint(codex, env)}"
     return line, fix
 
 
@@ -1185,6 +1227,8 @@ async def _run_async(args, cfg: Config) -> int:
                 coordinate_space=cfg.coordinate_space,
                 language=cfg.stt_language,
                 dry_run=not live,
+                # The CLI previews draw lines in a dry run but has no overlay to show them live.
+                draw=not live,
                 show_events=not args.quiet,
                 named_press=getattr(cfg, "named_press", True),
                 read_back=read_back[0],
@@ -1317,7 +1361,11 @@ async def _run_async(args, cfg: Config) -> int:
         killswitch.trigger("Ctrl+C")
         raise
     finally:
-        executor.release_all()
+        released = executor.release_all()
+        if released:
+            out(f"released held input: {' '.join(e.describe() for e in released)}")
+        if executor.release_errors:
+            out(f"failed to release held input: {'; '.join(executor.release_errors)}")
         capturer.stop()
         if monitor:
             monitor.stop()

@@ -63,9 +63,8 @@ jobs:
   python:
     name: python-${{ matrix.name }}
     runs-on: ${{ matrix.os }}
-    # The whole suite, one process, under coverage: 26 to 28 min on these
-    # runners at about 15,000 tests, so 45 leaves room as it grows.
-    timeout-minutes: 45
+    # The full suite can take over 45 minutes on hosted runners.
+    timeout-minutes: 65
     strategy:
       fail-fast: false
       matrix:
@@ -229,7 +228,8 @@ jobs:
   gitleaks:
     name: gitleaks
     runs-on: ${{ fromJSON((github.event.repository.private && github.actor != 'dependabot[bot]' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.LINUX_RUNNER) || '"ubuntu-latest"') }}
-    timeout-minutes: 10
+    # Full-history scan (fetch-depth: 0); 30 min gives headroom on large histories.
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:

@@ -56,6 +56,52 @@ def test_install_downloads_a_pinned_revision_and_reports_progress(files):
     assert not local_speech.installed(SPEC)
 
 
+def test_install_rejects_insufficient_space_before_first_download(files, monkeypatch):
+    folder = local_speech.model_dir(SPEC)
+    seen = []
+    progress = []
+
+    def capacity(path):
+        assert path == folder and path.is_dir()
+        return Mock(free=3000)
+
+    monkeypatch.setattr("shutil.disk_usage", capacity)
+    with web(files, seen) as client:
+        with pytest.raises(local_speech.LocalSpeechError) as exc:
+            local_speech.install(SPEC, progress.append, http=client)
+        assert not client.is_closed
+    message = str(exc.value)
+    assert all(str(size) in message for size in (5010, 3000, 2010))
+    assert not seen and not progress and not list(folder.iterdir())
+
+
+@pytest.mark.parametrize("free", [5010, None])
+def test_install_accepts_exact_or_unknown_free_space(files, monkeypatch, free):
+    def capacity(path):
+        if free is None:
+            raise OSError("volume unavailable")
+        return Mock(free=free)
+
+    monkeypatch.setattr("shutil.disk_usage", capacity)
+    with web(files) as client:
+        local_speech.install(SPEC, http=client)
+    assert local_speech.installed(SPEC)
+
+
+def test_install_counts_missing_files_even_if_another_file_is_present(files, monkeypatch):
+    folder = local_speech.model_dir(SPEC)
+    folder.mkdir(parents=True)
+    existing = folder / "a.onnx"
+    existing.write_bytes(files["a.onnx"])
+    seen = []
+    monkeypatch.setattr("shutil.disk_usage", lambda _: Mock(free=9))
+    with web(files, seen) as client:
+        with pytest.raises(local_speech.LocalSpeechError, match="10 bytes"):
+            local_speech.install(SPEC, http=client)
+    assert existing.read_bytes() == files["a.onnx"]
+    assert not seen and not list(folder.glob("*.part"))
+
+
 def test_overlapping_speech_installs_keep_each_download_intact(files):
     second_folder = None
 
@@ -257,6 +303,36 @@ def test_install_reuses_a_verified_copy(files, tmp_path):
 
 def no_client(*_, **__):
     raise AssertionError("an HTTP client was built for a local install")
+
+
+@pytest.mark.parametrize(
+    "needed, free, shortfall",
+    [
+        (5010, 3000, "2010 more bytes"),
+        (640_100_010, 500_000_000, "140100010 more bytes (140.1 MB)"),
+        (640_100_010, 640_100_000, "10 more bytes"),
+    ],
+)
+def test_speech_model_command_reports_space_shortfall_before_creating_a_client(
+    files, monkeypatch, capsys, needed, free, shortfall
+):
+    # Set the advertised size without allocating or downloading a large model.
+    model = local_speech.MODELS[SPEC]
+    monkeypatch.setitem(model.files, "a.onnx", ("onnx/a.onnx", needed - len(files["vocab.txt"]), "unused"))
+    monkeypatch.setattr(local_speech, "python_supported", lambda: True)
+    monkeypatch.setattr(local_speech, "runtime_available", lambda: True)
+    monkeypatch.setattr("shutil.disk_usage", lambda _: Mock(free=free))
+    monkeypatch.setattr(httpx, "Client", no_client)
+    monkeypatch.setattr("signal.signal", lambda *_: None)
+    assert main(["speech-model", "install", SPEC]) == 1
+    out = capsys.readouterr().out
+    assert out.startswith("error Not enough disk space")
+    assert f"Free at least {shortfall} and try again." in out
+    assert "ready" not in out
+    assert "(0.0 MB)" not in out
+    if free == 500_000_000:
+        assert "640100010 bytes (640.1 MB)" in out
+        assert "500000000 bytes (500.0 MB)" in out
 
 
 def test_a_local_install_builds_no_client_even_when_the_ca_file_is_missing(files, tmp_path, monkeypatch):

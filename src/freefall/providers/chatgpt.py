@@ -41,6 +41,8 @@ import json
 import os
 import platform
 import re
+import shlex
+import struct
 import subprocess
 import sys
 import time
@@ -50,12 +52,16 @@ from pathlib import Path
 from typing import Any, AsyncIterator, Callable, Sequence
 
 from .. import __version__
+from ..commands import MAX_TYPE_CHARS
 from . import winacl
 from .base import Delta, Frame, Message, ProviderError, StreamTiming, ToolSpec
 
 TOOL_NAME = "freefall_commands"
 MAX_LINES_PER_CALL = 24
-MAX_LINE_CHARS = 2000
+# Room for a full-length `type`: one escape per character of its text, plus
+# the verb, an element id, the quotes and a list number. The parser enforces
+# each verb's own text limit.
+MAX_LINE_CHARS = 2 * MAX_TYPE_CHARS + 32
 
 TOOL_DESCRIPTION = (
     "Hand Freefall the next command lines to run on the user's Mac. Each string is one command in the "
@@ -325,50 +331,142 @@ def _acl_lets_others_write(path: Path) -> bool:
 def _safe_owner(path: Path) -> bool:
     """Owned by root or this user, not writable by others, and not writable by a
     group unless it is wheel/admin or (for this user's own files) their private group."""
+    return _owner_refusal(path) is None
+
+
+def _owner_refusal(path: Path) -> str | None:
+    """Why `_safe_owner` says no, naming `path` ("C:\\tools lets Users change
+    it"), or None when it says yes. One rule for both: the lookup trusts
+    exactly what this does not refuse, and doctor shows the refusal."""
     if ownership_issue():
-        return False
+        return f"Freefall cannot check who owns {path}"
     if _windows():
         acl = winacl.read(str(path))
         user = winacl.current_user()
-        return acl is not None and user is not None and winacl.trusted(acl[0], acl[1], user, folder=path.is_dir())
+        if acl is None or user is None:
+            return f"Freefall cannot read who may change {path}"
+        why = winacl.refusal(acl[0], acl[1], user, folder=path.is_dir())
+        return f"{path} {why}" if why else None
     try:
         st = path.stat()
     except OSError:
-        return False
-    if st.st_uid not in (0, os.getuid()) or st.st_mode & 0o002:
-        return False
+        return f"Freefall cannot read {path}"
+    if st.st_uid not in (0, os.getuid()):
+        return f"{path} is owned by another account (uid {st.st_uid}), not by you or root"
+    if st.st_mode & 0o002:
+        return f"{path} lets every account change it"
     if _acl_lets_others_write(path):
-        return False
+        return f"{path} has an access list entry that lets another account change it"
     if not (st.st_mode & 0o020) or st.st_gid in _TRUSTED_GIDS:
-        return True
-    return st.st_uid == os.getuid() and _private_group(st.st_gid)
+        return None
+    if st.st_uid == os.getuid() and _private_group(st.st_gid):
+        return None
+    return f"{path} lets its group (gid {st.st_gid}) change it"
+
+
+# A Store app's execution alias in %LOCALAPPDATA%\Microsoft\WindowsApps: a
+# reparse point that only CreateProcess follows, so resolving it fails.
+APPEXECLINK = 0x8000001B
+
+
+def _reparse_tag(p: Path) -> int:
+    try:
+        return getattr(os.lstat(p), "st_reparse_tag", 0)
+    except OSError:
+        return 0
+
+
+def appexeclink_target(data: bytes | None) -> str | None:
+    """The program an execution alias starts, from its reparse data, or None.
+    Layout: tag (u32), data length (u16), reserved (u16), version (u32, 3),
+    then NUL-terminated UTF-16 strings: package family name, app user model
+    ID, the program's absolute path, the app type."""
+    if not data or len(data) < 12:
+        return None
+    tag, length = struct.unpack_from("<IH", data)
+    if tag != APPEXECLINK or struct.unpack_from("<I", data, 8)[0] != 3:
+        return None
+    if length < 4 or 8 + length > len(data):
+        return None
+    try:
+        parts = data[12 : 8 + length].decode("utf-16-le").split("\0")
+    except UnicodeDecodeError:
+        return None
+    target = parts[2] if len(parts) > 3 else ""
+    return target if target and os.path.isabs(target) else None
 
 
 def trusted_executable(path: str | Path) -> str | None:
     """`path` itself (absolute, unresolved) when it is an executable file that
     nobody but root, admins or this user can replace: the file, its folder,
-    and the file and folder a symlink points to. Else None."""
+    and the file and folder a symlink points to. A Store execution alias is
+    trusted only when the alias, its folder and the program it starts pass
+    the same check. Else None."""
+    return _executable_check(path)[0]
+
+
+def executable_refusal(path: str | Path) -> str | None:
+    """Why `trusted_executable` refuses `path`, in words for doctor, or None."""
+    return _executable_check(path)[1]
+
+
+def _executable_check(path: str | Path) -> tuple[str | None, str | None]:
+    """(trusted path, None) or (None, why not)."""
     p = Path(path)
     if not p.is_absolute():
-        return None
+        return None, f"{p} is not an absolute path"
     if _windows() and p.suffix.lower() not in _WIN_EXTS:
-        return None
+        return None, f"{p} is not a program (.exe, .cmd or .bat)"
+    if _windows() and _reparse_tag(p) == APPEXECLINK:
+        return _alias_check(p)
     try:
         real = p.resolve(strict=True)
-    except (OSError, RuntimeError):
-        return None
+    except (OSError, RuntimeError) as e:
+        return None, f"{p} cannot be opened ({getattr(e, 'strerror', None) or e})"
     if not real.is_file() or not os.access(real, os.X_OK):
-        return None
+        return None, f"{real} is not an executable file"
     checked = {p.parent, real, real.parent}
     programs: list[Path] = []
     if _windows() and real.suffix.lower() == ".cmd":
         folders, programs, complete = _npm_codex_parts(real.parent)
         if not complete:
-            return None
+            return None, (
+                f"{p} is npm's Codex launcher, but the @openai/codex-win32-{_win_arch()} package with its "
+                f"codex.exe is not installed beside it (reinstall: npm i -g @openai/codex)"
+            )
         checked |= folders
-    if all(_safe_owner(x) for x in checked) and all(trusted_executable(x) for x in programs):
-        return str(p)
-    return None
+    for x in sorted(checked):
+        why = _owner_refusal(x)
+        if why:
+            return None, why
+    for program in programs:
+        why = executable_refusal(program)
+        if why:
+            return None, why
+    return str(p), None
+
+
+def _alias_check(alias: Path) -> tuple[str | None, str | None]:
+    """A Store execution alias: the alias file and its folder (whoever can
+    change them picks the program), then the program it names, with the
+    same check as any other program. An alias to another alias is refused."""
+    target = appexeclink_target(winacl.reparse_data(str(alias)))
+    if target is None:
+        return None, (
+            f"{alias} is a Windows Store app alias, and Freefall could not read which program it starts; "
+            "set codex_bin or FREEFALL_CODEX_BIN to that program's own path"
+        )
+    for x in (alias.parent, alias):
+        why = _owner_refusal(x)
+        if why:
+            return None, why
+    program = Path(target)
+    if _reparse_tag(program) == APPEXECLINK:
+        return None, f"{alias} is a Windows Store app alias for another alias ({program})"
+    why = executable_refusal(program)
+    if why:
+        return None, f"{alias} is a Windows Store app alias for {program}, and {why}"
+    return str(alias), None
 
 
 def _win_arch() -> str:
@@ -520,6 +618,68 @@ def find_codex(
         if works(exe, left):
             return exe
     return found[0]
+
+
+def codex_refusals(config: Any = None, env: dict[str, str] | None = None, home: Path | None = None) -> list[str]:
+    """For doctor, when find_codex finds nothing: each Codex file the same
+    search saw and refused, with the reason (the folder or file another
+    account may change, a Store alias it could not follow). Runs nothing and
+    trusts nothing: the rules are find_codex's own."""
+    if ownership_issue():
+        return []
+    env = os.environ if env is None else env
+    explicit = (getattr(config, "codex_bin", "") or env.get("FREEFALL_CODEX_BIN") or "").strip()
+    if explicit:
+        p = os.path.expanduser(explicit)
+        if not os.path.isabs(p):
+            return [f"codex_bin / FREEFALL_CODEX_BIN is {explicit!r}, which is not an absolute path"]
+        if not os.path.lexists(p):
+            return [f"codex_bin / FREEFALL_CODEX_BIN names {p}, which does not exist"]
+        why = executable_refusal(p)
+        return [f"{p} is not used: {why}"] if why else []
+    out: list[str] = []
+    seen: set[str] = set()
+    names = _codex_names(env)
+    for folder in [*_candidate_dirs(home or Path.home()), *_path_dirs(env)]:
+        if folder in seen:
+            continue
+        seen.add(folder)
+        here = [os.path.join(folder, n) for n in names if os.path.lexists(os.path.join(folder, n))]
+        if not here:
+            continue
+        why = _owner_refusal(Path(folder))
+        if why:
+            out.append(f"{here[0]} is not used: {why}")
+            continue
+        for exe in here:
+            why = executable_refusal(exe)
+            if why:
+                out.append(f"{exe} is not used: {why}")
+    return out
+
+
+def _on_path(codex: str, env: dict[str, str]) -> bool:
+    """Whether typing `codex` in a new terminal reaches this file's folder."""
+    folder = os.path.normcase(os.path.normpath(os.path.dirname(codex)))
+    return any(
+        os.path.normcase(os.path.normpath(entry)) == folder for entry in env.get("PATH", "").split(os.pathsep) if entry
+    )
+
+
+def sign_in_hint(codex: str, env: dict[str, str] | None = None) -> str:
+    """How to sign in to the Codex CLI at `codex`. `codex login` only works
+    when its folder is on PATH: npm's %APPDATA%\\npm is put on the PATH of
+    whoever installed Node.js, so another Windows account finds codex.cmd
+    there yet cannot type `codex` (public #3567). Then the full path."""
+    env = os.environ if env is None else env
+    if _on_path(codex, env):
+        return SIGN_IN_HINT
+    folder = os.path.dirname(codex)
+    if _windows():
+        how = f'& "{codex}" login in PowerShell (or "{codex}" login in Command Prompt)'
+    else:
+        how = f"{shlex.quote(codex)} login in Terminal"
+    return f"Run {how} and choose Sign in with ChatGPT: {folder} is not on your PATH, so `codex` alone is not found."
 
 
 # Environment the Codex CLI gets: what it needs to run and reach the network,
@@ -1080,8 +1240,14 @@ def split_lines(raw: Any) -> list[str]:
             continue
         for line in item.replace("\r", "\n").split("\n"):
             line = line.strip()
-            if line:
-                out.append(line[:MAX_LINE_CHARS])
+            if not line:
+                continue
+            if len(line) > MAX_LINE_CHARS:
+                # Never run a shortened line: a cut `type` could still parse as
+                # a shorter text. It ends the call, as a rejected line skips the
+                # rest of a reply: the lines after it assumed it ran.
+                return out[:MAX_LINES_PER_CALL]
+            out.append(line)
     return out[:MAX_LINES_PER_CALL]
 
 

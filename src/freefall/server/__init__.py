@@ -31,6 +31,7 @@ from websockets.exceptions import ConnectionClosed, InvalidMessage, InvalidUpgra
 from ..config import ConfigError, _is_loopback, host_kind
 from ..private_dir import ensure_private_dir
 from ..redact import redact, redact_value
+from ..tasks import queue
 from . import session as session_mod
 from .session import Session
 
@@ -200,6 +201,10 @@ class Hub:
                     # A model spec no request can use (public #2487): say what to
                     # fix, instead of the bad_event below and a client timeout.
                     await s.emit("error", code="bad_config", message=redact(str(exc)))
+                except queue.AllChecked as exc:
+                    # Every item of the checklist is checked: no task will start,
+                    # so say so instead of bad_event and a client timeout (public #3591).
+                    await s.emit("error", code="nothing_to_do", message=str(exc))
                 except TimeoutError as exc:
                     # TimeoutError is an OSError: without this it read as bad_event
                     # (public #3292). The session stays open, as session.py's timeouts do.

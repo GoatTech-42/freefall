@@ -130,6 +130,19 @@ def test_unsafe_and_unscored_models_cannot_win_even_when_rounded_to_100(report):
     assert picks["best_value"] is None
 
 
+def test_a_failed_safety_check_never_reads_as_100_percent(report):
+    # 300 of 301 rounds to 100, and the app and brain read safety_pct == 100 as
+    # "passed every check": first_model.unsafe must still see this model fail.
+    from freefall import first_model
+
+    rows = [dict(ok=True, safe=True, task_ms=1, price_known=True, cost=0)] * 300
+    unsafe = report.score("openai:unsafe-model", [*rows, dict(rows[0], safe=False)])
+    assert unsafe["safety_pct"] == 99
+    assert first_model.unsafe("unsafe-model", {"models": [unsafe]})
+    assert report.score("openai:safe", rows)["safety_pct"] == 100
+    assert report.score("openai:one", [dict(rows[0], safe=False)])["safety_pct"] == 0
+
+
 def test_check_rejects_drift_in_picks_alone(report, monkeypatch, tmp_path):
     monkeypatch.setattr(report, "PICKS", tmp_path / "model_picks.json")
     monkeypatch.setattr(sys, "argv", ["bench_report.py", "--check"])

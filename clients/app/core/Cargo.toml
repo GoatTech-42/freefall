@@ -20,7 +20,7 @@ keyring = { version = "=3.6.3", default-features = false, features = ["apple-nat
 [target.'cfg(target_os = "linux")'.dependencies]
 freefall-linux = { path = "../../linux" }
 # Session-bus name checks for the permissions page (same pin as the Linux client).
-zbus = { version = "=5.13.2", default-features = false, features = ["blocking-api", "async-io"] }
+zbus = { version = "=5.19.1", default-features = false, features = ["blocking-api", "async-io"] }
 
 [target.'cfg(windows)'.dependencies]
 freefall-windows = { path = "../../windows" }

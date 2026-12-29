@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+from time import monotonic
 from typing import Any, AsyncIterator, Callable
+from weakref import WeakKeyDictionary
 
 import httpx
 
@@ -42,6 +44,9 @@ USER_AGENT = "freefall/0.1"
 KEEPALIVE_S = 120.0
 LIMITS = httpx.Limits(keepalive_expiry=KEEPALIVE_S)
 WARM_TIMEOUT = httpx.Timeout(5.0)
+WARM_REUSE_S = 10.0
+_warmed_until: WeakKeyDictionary[httpx.AsyncClient, float] = WeakKeyDictionary()
+_warming: set[httpx.AsyncClient] = set()
 
 # base URL -> (event loop, pooled client). An httpx.AsyncClient belongs to
 # the loop that first used it (its pool holds loop-owned sockets and locks),
@@ -80,15 +85,28 @@ async def warm(base_url: str) -> bool:
     from the screen, so the next real request skips DNS, TCP and TLS setup.
     Servers on this computer gain nothing and are left alone. Any answer
     counts; any failure is ignored (the real request reports its own).
-    True when the connection was opened."""
+    True when the probe succeeded or the pool was warmed recently."""
     if not base_url:
         return False
     try:
         target = httpx.URL(base_url)
         if target.scheme != "https" or not target.host or _is_loopback(target.host):
             return False
-        resp = await client(base_url).head(_origin(base_url) + "/", timeout=WARM_TIMEOUT)
-        await resp.aclose()
+        pool = client(base_url)
+        # Another HEAD can occupy the only idle socket just as a POST starts.
+        if monotonic() < _warmed_until.get(pool, 0.0):
+            return True
+        if pool in _warming:
+            return False
+        _warming.add(pool)
+        try:
+            resp = await pool.head(_origin(base_url) + "/", timeout=WARM_TIMEOUT)
+            await resp.aclose()
+        finally:
+            _warming.discard(pool)
+        options = resp.headers.get_list("connection", split_commas=True)
+        if resp.http_version in ("HTTP/1.1", "HTTP/2") and all(opt.strip().lower() != "close" for opt in options):
+            _warmed_until[pool] = monotonic() + WARM_REUSE_S
         return True
     except asyncio.CancelledError:
         raise

@@ -25,6 +25,8 @@ import FreefallCore
         var children: [Int: Read<Int>] = [:]  // unset: one child
         var kids: [Int: Read<[Int]>] = [:]  // the page walk; unset: none
         var search: [Int: Read<[Int]>] = [:]  // unset: not supported
+        var window: [Int: Read<Int>] = [:]  // unset: fails
+        var number: [Int: Read<Double>] = [:]  // unset: fails
         var focusedApp: Read<Int> = .value(1)
         var topOwner: pid_t?  // the process whose window is on top (frontIsOnTop's answer)
         var secureInput = false
@@ -52,7 +54,9 @@ import FreefallCore
                 emptyPage: { self.log.append("emptyPage \($0)") },
                 children: { self.log.append("children \($0)"); return self.kids[$0] ?? .value([]) },
                 search: { self.log.append("search \($0)"); return self.search[$0] ?? .absent },
-                now: { self.clock += self.tick; return self.clock })
+                now: { self.clock += self.tick; return self.clock },
+                window: { self.window[$0] ?? .failed(.failure) },
+                number: { self.number[$0] ?? .failed(.failure) })
         }
 
         func field(_ id: Int, secure: Bool, at f: CGRect = CGRect(x: 5, y: 6, width: 70, height: 20)) {
@@ -320,11 +324,23 @@ import FreefallCore
 
     // MARK: Web page focus
 
+    static let windowFrame = CGRect(x: 0, y: 25, width: 1200, height: 800)
+    static let pageFrame = CGRect(x: 0, y: 100, width: 1200, height: 2400)
+
+    /// Page 2 focused in app 42, in window 99, with no scroll area around it.
     func page() -> Tree {
         let t = Tree()
         t.focused[42] = .value(2)
         t.role[2] = .value("AXWebArea")
+        t.window[2] = .value(99)
+        t.frame[99] = .value(Self.windowFrame)
+        t.frame[2] = .value(Self.pageFrame)
         return t
+    }
+
+    /// What `checkPage` finds for page() with these password fields.
+    static func found(_ fields: [CGRect], scroll: [Double] = []) -> SecureFieldMask.PageCheck {
+        .found(.init(window: windowFrame, page: pageFrame, scroll: scroll, fields: fields))
     }
 
     @Test func aPagesOwnFocusIsThePasswordField() {
@@ -514,7 +530,7 @@ import FreefallCore
 
     @Test func eachPageCheckOutcomeHolds() {
         let cases: [(SecureFieldMask.PageCheck, SecureFieldMask.Hold)] = [
-            (.found, .webFieldUnknown), (.failed, .webFieldUnknown), (.capped, .webPageTooLarge),
+            (Self.found([Self.box]), .webFieldUnknown), (.failed, .webFieldUnknown), (.capped, .webPageTooLarge),
         ]
         for (result, hold) in cases {
             let (m, c) = mask()
@@ -522,7 +538,8 @@ import FreefallCore
             _ = m.verdict(.app(42))
             runAll(c)
             #expect(m.verdict(.app(42)) == .hold(hold), "\(result)")
-            #expect(m.verdict(.screen(front: nil)) == .hold(hold))
+            // Drive masks the fields a check found (SecureFieldPageRectsTests); the rest hold there too.
+            if result.fields.isEmpty { #expect(m.verdict(.screen(front: nil)) == .hold(hold)) }
         }
     }
 
@@ -555,7 +572,7 @@ import FreefallCore
         t.field(10, secure: false)
         t.field(11, secure: true)
         t.search[2] = .value([10, 11])
-        #expect(SecureFieldMask.checkPage(2, t.ops) == .found)
+        #expect(SecureFieldMask.checkPage(2, t.ops) == Self.found([Self.box]))
         t.search[2] = .value([10])
         #expect(SecureFieldMask.checkPage(2, t.ops) == .clean)
         t.search[2] = .value([])
@@ -587,7 +604,7 @@ import FreefallCore
         #expect(t.log.contains("search 2"))
         t.kids[4] = .value([11])
         t.field(11, secure: true)
-        #expect(SecureFieldMask.checkPage(2, t.ops) == .found)
+        #expect(SecureFieldMask.checkPage(2, t.ops) == Self.found([Self.box]))
         t.kids[4] = .value([])
         t.kids[3] = .failed(.cannotComplete)  // a read that fails anywhere in the page
         #expect(SecureFieldMask.checkPage(2, t.ops) == .failed)

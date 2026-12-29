@@ -97,7 +97,8 @@ def _writable(folder: Path) -> str:
 
 def _notes_problem(path: Path) -> str:
     try:
-        text = path.read_text(encoding="utf-8")
+        # utf-8-sig, as AppNotes reads it: a leading BOM is not an error.
+        text = path.read_text(encoding="utf-8-sig")
     except FileNotFoundError:
         return ""
     except OSError as exc:
@@ -117,7 +118,10 @@ def _tasks_problem(path: Path) -> str:
     if not path.exists():
         return ""
     try:
-        db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        # as_uri() percent-encodes the path: a raw "#", "?" or "%" in the data
+        # folder would end or change the path, drop mode=ro and create an empty
+        # database outside the folder instead of reading this one.
+        db = sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True)
     except sqlite3.Error as exc:
         return f"cannot be opened ({exc})"
     try:

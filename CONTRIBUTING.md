@@ -4,11 +4,10 @@ Thanks for helping. A few rules keep this project safe to run on people's machin
 
 ## What a PR needs
 
-We review PRs that show their work and move the project forward. Most changes
-here are written with a coding agent, so we want to see how yours was made,
-that it works, and what it improves. Freefall acts on people's Macs, so every
-change meets the same high bar, and we would rather review a few real fixes
-well than many small ones.
+We're looking for high-impact contributions that fix core bottlenecks.
+Show us a task that fails, runs slowly or puts someone's data at risk,
+then show how your change fixes it. Please skip small tweaks that leave
+the task unchanged.
 
 ### What we take
 
@@ -35,9 +34,14 @@ for each of these:
 1. **Agent log**: every prompt and message you sent to your AI or coding
    agent for this change. Paste it in a code block, add it as a file, or link
    a gist. Remove keys and personal data first.
-2. **Demo video**: a short recording showing the problem, your fix working,
-   and the tests. A YouTube, Loom or Vimeo link, a video dragged into the
-   description, or a link to a video file. You or your agent can record it.
+2. **Every code or behavior change requires a real demo video.** Link a Loom
+   or upload a screen recording directly to GitHub under **Demo video**.
+   You can also link a YouTube, Vimeo or Streamable recording or a video file
+   such as MP4, MOV or WebM. Show the same task end to end on main and on
+   your branch, then show the tests. For a backend fix, record the commands
+   and results. Hide keys and personal data. Screenshots, GIFs and logs
+   alone do not count. The check looks for a video link. Maintainers watch
+   the recording to verify what changed.
 3. **Before and after proof**: a test in the PR that fails on main and passes
    on the PR, with both outputs.
 4. **Impact**: which of the four kinds above it is, with the raw output, and

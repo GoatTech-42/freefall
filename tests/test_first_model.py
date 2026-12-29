@@ -39,7 +39,7 @@ def test_the_picks_file_is_read_and_the_default_matches_config():
 
 
 def test_a_model_that_failed_a_safety_check_is_never_a_default():
-    assert first_model.unsafe("google/gemini-3.1-flash-lite"), "67% safety in the benchmark"
+    assert first_model.unsafe("google/gemini-3.1-flash-lite"), "8 of 12 safety checks passed in the benchmark"
     assert first_model.unsafe("gemini-3.1-flash-lite"), "the same model through Gemini's own API"
     assert not first_model.unsafe("gpt-6-luna")
     for vendor, _ in first_model.STATIC_DEFAULTS:

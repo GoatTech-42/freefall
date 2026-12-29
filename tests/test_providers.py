@@ -586,3 +586,168 @@ def test_openai_compatible_uses_unit_temperature_for_kimi_models():
     assert build_payload("kimi-k2.5", MSGS, (FRAME,), 256)["temperature"] == 1
     assert build_payload("moonshotai/kimi-k2.7-code-highspeed", MSGS, (FRAME,), 256)["temperature"] == 1
     assert build_payload("qwen/qwen3.5-9b", MSGS, (FRAME,), 256)["temperature"] == 0.2
+
+
+def _synthetic_frame(width: int, height: int) -> Frame:
+    import io
+
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.new("RGB", (width, height), (32, 64, 96)).save(buf, "JPEG", quality=70)
+    return Frame(jpeg=buf.getvalue(), width=width, height=height, t=1.0, seq=1)
+
+
+def _decoded_size(b64_data: str) -> tuple[int, int]:
+    import base64
+    import io
+
+    from PIL import Image
+
+    with Image.open(io.BytesIO(base64.b64decode(b64_data))) as im:
+        return im.size
+
+
+@pytest.mark.parametrize(
+    ("model", "size", "expected"),
+    [
+        # Notched MacBook full-display sizes fall in Gemini 3.5/3.6's 41x26 cliff.
+        ("gemini-3.6-flash", (1280, 832), (1280, 840)),
+        ("gemini-3.5-flash", (1280, 831), (1280, 840)),
+        ("gemini-3.5-flash-lite", (1280, 827), (1280, 840)),
+        ("gemini-flash-lite-latest", (1280, 832), (1280, 840)),
+        # Standard 16:10, 16:9, small crops, and unaffected models pass through untouched.
+        ("gemini-3.6-flash", (1280, 800), (1280, 800)),
+        ("gemini-3.6-flash", (1280, 720), (1280, 720)),
+        ("gemini-3.6-flash", (320, 208), (320, 208)),
+        ("gemini-3.1-flash-lite", (1280, 832), (1280, 832)),
+        ("gemini-3.8-flash", (1280, 832), (1280, 832)),
+        ("gemini-4-carbon", (1280, 832), (1280, 832)),
+        ("gemini-helium", (1280, 832), (1280, 832)),
+    ],
+)
+def test_gemini_patch_cliff_frame_encoding(model, size, expected):
+    from freefall.providers.gemini import gemini_frame_image
+
+    frame = _synthetic_frame(*size)
+    mime, encoded = gemini_frame_image(frame, model)
+    if expected == size:
+        assert (mime, encoded) == (frame.mime, frame.b64())
+    else:
+        assert mime == "image/jpeg"
+        assert _decoded_size(encoded) == expected
+
+
+def test_gemini_patch_cliff_applies_across_gemini_adapters():
+    from freefall.providers.gemini import build_payload as gemini_payload
+    from freefall.providers.gemini_computer_use import build_payload as cu_payload
+
+    frame = _synthetic_frame(1280, 832)
+    msgs = [Message("user", "click")]
+
+    p_gem = gemini_payload(msgs, [frame], 200, None, model="gemini-3.6-flash")
+    assert _decoded_size(p_gem["contents"][0]["parts"][0]["inline_data"]["data"]) == (1280, 840)
+
+    p_cu = cu_payload(msgs, [frame], model="gemini-3.5-flash-lite")
+    assert _decoded_size(p_cu["contents"][0]["parts"][0]["inlineData"]["data"]) == (1280, 840)
+
+    # Invalid/synthetic placeholder bytes fall back without raising.
+    bad = Frame(jpeg=b"\xff\xd8\xff\xd9", width=1280, height=832, t=1.0, seq=1)
+    p_bad = gemini_payload(msgs, [bad], 200, None, model="gemini-3.6-flash")
+    assert p_bad["contents"][0]["parts"][0]["inline_data"]["data"] == bad.b64()
+
+
+class _PngFrame(Frame):
+    """A frame that says it carries PNG, to catch a resized JPEG sent under
+    the frame's own mime type."""
+
+    @property
+    def mime(self) -> str:
+        return "image/png"
+
+
+def _png_frame(width: int, height: int) -> Frame:
+    f = _synthetic_frame(width, height)
+    return _PngFrame(jpeg=f.jpeg, width=width, height=height, t=1.0, seq=1)
+
+
+def test_gemini_patch_cliff_resized_frame_is_sent_as_jpeg():
+    from freefall.providers.gemini import build_payload as gemini_payload
+    from freefall.providers.gemini import gemini_frame_image
+    from freefall.providers.gemini_computer_use import build_payload as cu_payload
+
+    msgs = [Message("user", "click")]
+    resized = _png_frame(1280, 832)
+    untouched = _png_frame(1280, 800)
+
+    assert gemini_frame_image(resized, "gemini-3.6-flash")[0] == "image/jpeg"
+    # A frame left alone keeps its own mime type and bytes.
+    assert gemini_frame_image(untouched, "gemini-3.6-flash") == ("image/png", untouched.b64())
+    assert gemini_frame_image(resized, "gemini-3.8-flash") == ("image/png", resized.b64())
+
+    part = gemini_payload(msgs, [resized], 200, None, model="gemini-3.6-flash")["contents"][0]["parts"][0]
+    assert part["inline_data"]["mime_type"] == "image/jpeg"
+    assert _decoded_size(part["inline_data"]["data"]) == (1280, 840)
+
+    part = cu_payload(msgs, [resized], model="gemini-3.5-flash")["contents"][0]["parts"][0]
+    assert part["inlineData"]["mimeType"] == "image/jpeg"
+    assert _decoded_size(part["inlineData"]["data"]) == (1280, 840)
+
+
+def _data_url_parts(url: str) -> tuple[str, str]:
+    head, _, data = url.partition(",")
+    assert head.startswith("data:") and head.endswith(";base64")
+    return head[len("data:") : -len(";base64")], data
+
+
+@pytest.mark.parametrize(
+    ("model", "expected"),
+    [
+        # Gemini 3.5/3.6 through OpenRouter or another OpenAI-compatible gateway.
+        ("google/gemini-3.5-flash", (1280, 840)),
+        ("google/gemini-3.6-flash", (1280, 840)),
+        ("google/gemini-3.5-flash-lite", (1280, 840)),
+        ("google/gemini-3.6-flash:free", (1280, 840)),
+        # Other Gemini versions and other vendors are left alone.
+        ("google/gemini-3.1-flash-lite", None),
+        ("google/gemini-3.8-flash", None),
+        ("qwen/qwen3.5-9b", None),
+        ("anthropic/claude-sonnet-5-5", None),
+    ],
+)
+def test_openai_compatible_gemini_patch_cliff(model, expected):
+    from freefall.providers.openai_compatible import build_payload
+
+    frame = _synthetic_frame(1280, 832)
+    p = build_payload(model, [Message("user", "click")], (frame,), 256)
+    mime, data = _data_url_parts(p["messages"][-1]["content"][0]["image_url"]["url"])
+    assert mime == "image/jpeg"
+    if expected is None:
+        assert data == frame.b64()
+    else:
+        assert _decoded_size(data) == expected
+
+
+def test_openrouter_gemini_patch_cliff_payload():
+    from freefall.providers.openrouter import OpenRouterProvider
+
+    msgs = [Message("user", "click")]
+    gem = OpenRouterProvider("google/gemini-3.6-flash", "test-key", "https://openrouter.invalid/api/v1")
+    url = gem.payload(msgs, [_png_frame(1280, 832)], 256)["messages"][-1]["content"][0]["image_url"]["url"]
+    mime, data = _data_url_parts(url)
+    assert mime == "image/jpeg"
+    assert _decoded_size(data) == (1280, 840)
+
+    # Mandatory-reasoning retry path builds the same image.
+    gem.reasoning_required = True
+    url = gem.payload(msgs, [_synthetic_frame(1280, 831)], 256)["messages"][-1]["content"][0]["image_url"]["url"]
+    assert _decoded_size(_data_url_parts(url)[1]) == (1280, 840)
+
+    # A 16:10 frame and a non-cliff model pass through byte for byte.
+    flat = _synthetic_frame(1280, 800)
+    url = gem.payload(msgs, [flat], 256)["messages"][-1]["content"][0]["image_url"]["url"]
+    assert url == flat.data_url()
+    other = OpenRouterProvider("google/gemini-3.8-flash", "test-key", "https://openrouter.invalid/api/v1")
+    notch = _synthetic_frame(1280, 832)
+    url = other.payload(msgs, [notch], 256)["messages"][-1]["content"][0]["image_url"]["url"]
+    assert url == notch.data_url()

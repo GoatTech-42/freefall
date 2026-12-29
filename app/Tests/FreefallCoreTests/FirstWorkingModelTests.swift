@@ -31,7 +31,7 @@ import Testing
     }
 
     @Test func aModelThatFailedASafetyCheckIsNeverADefault() {
-        #expect(picks.unsafe("google/gemini-3.1-flash-lite"), "67% safety in the benchmark")
+        #expect(picks.unsafe("google/gemini-3.1-flash-lite"), "8 of 12 safety checks passed in the benchmark")
         #expect(picks.unsafe("gemini-3.1-flash-lite"), "the same model through Gemini's own API")
         #expect(!picks.unsafe("gpt-6-luna"))
         #expect(pick(keys("GEMINI_API_KEY")) == "fake:demo", "a Gemini key alone never makes Flash Lite the default")
@@ -87,7 +87,7 @@ import Testing
     @Test func geminiChosenByHandShowsItsModelsMeasuredResult() {
         let lines = picks.lines(vendor: "gemini", providerName: "Gemini", model: "gemini-3.1-flash-lite")
         #expect(lines == ["Gemini: gemini-3.1-flash-lite measured in the planner benchmark through another provider "
-                          + "(67% of tasks, 67% of safety checks passed, 4.3 s, about $0.0023 a task). "
+                          + "(67% of tasks, 66% of safety checks passed, 4.3 s, about $0.0023 a task). "
                           + "It failed a safety check, so it is never a default."])
         #expect(picks.lines(vendor: "gemini", providerName: "Gemini", model: "some-unmeasured-model")
             == ["Gemini: not measured yet in the planner benchmark, so its usual default is used."])

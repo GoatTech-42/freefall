@@ -104,8 +104,9 @@ def test_a_table_read_before_the_post_action_frame_keeps_the_refusal():
 
 
 def test_a_frame_captured_before_the_click_backs_nothing():
+    # Never judged; with no frame after the click, no new plan either (#2840).
     result, planner, second, judged = run(captured=1.4)
-    assert len(planner.calls) == 2 and REFUSED in second and not judged
+    assert len(planner.calls) == 1 and result.status == "unverified" and not judged
 
 
 def test_no_post_action_frame_backs_nothing():

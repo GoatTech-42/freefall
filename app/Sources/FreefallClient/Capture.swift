@@ -501,7 +501,12 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     /// Password fields to black out of every frame (SecureFieldMask): the
     /// shared app's in Private mode, the whole screen's otherwise. A held
     /// verdict sends nothing. Replaceable in tests.
-    var secureFields: (SecureFieldMask.Scope) -> SecureFieldMask.Verdict = { SecureFieldMask.shared.verdict($0) }
+    lazy var secureFields: (SecureFieldMask.Scope) -> SecureFieldMask.Verdict = { [weak self] in
+        SecureFieldMask.shared.verdict($0, pixelsAt: self?.framePixelsAt)
+    }
+    /// When the frame being emitted was on screen (uptime nanoseconds), for
+    /// `secureFields`: nil when its time is not known.
+    var framePixelsAt: UInt64?
     /// The last reason frames were held, so the log says it once per change.
     var lastHold: SecureFieldMask.Hold?
     /// When the current hold began (session clock), and whether it was
@@ -783,6 +788,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         // picture. Only a successfully validated heartbeat can retain it.
         let previous = lastEncoded
         lastEncoded = nil
+        framePixelsAt = captured.map { clock.uptimeNanos(at: $0) }
         // Read fresh for every frame, a heartbeat on an unchanged picture
         // included: a hold, an exited process or a password manager window
         // that just opened counts even when no pixel changed.

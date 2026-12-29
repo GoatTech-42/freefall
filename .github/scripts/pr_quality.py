@@ -81,10 +81,11 @@ CLOSED_REASON = re.compile(r"<!-- pr-quality:closed reason=(\w+) -->")
 
 # ---------------------------------------------------------------- the comment
 
-INTRO = (
-    "Thanks for opening this. Freefall only reviews PRs that show their work and move the project forward, "
-    "so we can spend review time on real fixes."
+FOCUS = (
+    "We focus on high-impact contributions that fix core bottlenecks in reliability, speed, safety or task completion. "
+    "Please skip small tweaks that leave the task unchanged."
 )
+INTRO = "Thanks for opening this. " + FOCUS
 OUTRO = (
     "What we merge: real bugs with a repro, measured speed or accuracy gains on our own benchmark and "
     "100-case suite, and safety fixes. We do not take docs-only, typo, format, rename or small changes that "
@@ -96,7 +97,11 @@ BULLETS = {
         "- **Agent log:** every prompt and message you sent to your AI or coding agent for this change "
         "(paste it, attach a file or link a gist; remove keys and personal data)."
     ),
-    "video": "- **Demo video:** a short recording showing the problem, your fix working, and the tests.",
+    "video": (
+        "- **Demo video:** Please link a Loom or upload a screen recording to GitHub under **Demo video**. "
+        "Every code or behavior change requires a real demo video showing the same task end to end before and "
+        "after the change, plus the tests. Screenshots, GIFs and logs alone do not count."
+    ),
     "evidence": "- **Before and after proof:** a test that fails on main and passes on this PR.",
     "impact": (
         "- **Impact:** one of these, with raw output attached: a linked bug with a repro; a speed gain from "
@@ -140,7 +145,7 @@ FENCE = re.compile(r"^\s*(`{3,}|~{3,})")
 HTML_COMMENT = re.compile(r"<!--.*?-->", re.S)
 URL = re.compile(r"https?://[^\s<>()\[\]\"'`]+")
 ISSUE_REF = re.compile(r"(?<![\w&/])#(\d{1,7})\b|github\.com/([\w.-]+/[\w.-]+)/issues/(\d{1,7})\b")
-VIDEO_EXT = (".mp4", ".mov", ".webm", ".m4v", ".mkv", ".avi", ".gif")
+VIDEO_EXT = (".mp4", ".mov", ".webm", ".m4v", ".mkv", ".avi")
 RAW_OUTPUT = re.compile(r"^\s*(`{3,}|~{3,})|https?://", re.M)  # a fenced block or a link to it
 BENCH = re.compile(r"latency_bench|e2e_suite")
 SAFETY = re.compile(r"(?i)\b(safety|security)\b")
@@ -271,27 +276,29 @@ def is_video_link(url: str) -> bool:
     for prefix in ("www.", "m."):
         host = host.removeprefix(prefix)
     path = p.path
+    if p.scheme not in ("http", "https") or not host:
+        return False
     if host in ("youtube.com", "youtube-nocookie.com"):
-        return (path == "/watch" and "v=" in p.query) or path.startswith(("/shorts/", "/embed/", "/live/"))
-    if host == "youtu.be":
-        return len(path) > 1
+        return (path == "/watch" and bool(urllib.parse.parse_qs(p.query).get("v"))) or bool(
+            re.fullmatch(r"/(?:shorts|embed|live)/[\w-]+/?", path)
+        )
+    if host in ("youtu.be", "streamable.com"):
+        return re.fullmatch(r"/[\w-]+/?", path) is not None
     if host == "loom.com":
-        return path.startswith(("/share/", "/embed/"))
+        return re.fullmatch(r"/(?:share|embed)/[\w-]+/?", path) is not None
     if host in ("vimeo.com", "player.vimeo.com"):
-        return re.match(r"^/(?:video/)?\d+", path) is not None
-    if host == "asciinema.org":
-        return path.startswith("/a/")
-    if host == "drive.google.com":
-        return path.startswith("/file/")
-    if host == "dropbox.com":
-        return path.startswith(("/s/", "/scl/"))
+        return re.fullmatch(r"/(?:video/)?\d+(?:/\w+)?/?", path) is not None
     if host == "github.com" and path.startswith("/user-attachments/assets/"):
-        return True  # a video uploaded into the description
+        # GitHub uses opaque IDs for both videos and images. Never fetch contributor URLs.
+        asset = r"/user-attachments/assets/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
+        return re.fullmatch(asset, path, re.I) is not None
     return path.lower().endswith(VIDEO_EXT)
 
 
 def has_video(text: str) -> bool:
-    return any(is_video_link(u) for u in urls(text))
+    # Ignore screenshots even when the image source is an opaque GitHub attachment.
+    visible = re.sub(r"!\[[^\]\n]*\]\([^)\n]*\)|<img\b[^>]*>", "", prose(text), flags=re.I)
+    return any(is_video_link(u) for u in urls(visible))
 
 
 def log_ok(text: str, files: list[str]) -> bool:
@@ -516,8 +523,12 @@ def evaluate(body: str, files: list[dict], repo: str = "", lookup: IssueLookup |
     checks["issue"] = linked or not small
     text_ok = all(checks[k] for k in ("log", "video", "impact", "commands", "secret")) and evidence and mac_ok
     if not checks["issue"]:
-        # A small change with no issue: only "open an issue first" applies.
-        missing = ["issue"] + (["secret"] if not checks["secret"] else [])
+        # Ask for an issue first, but still flag missing recordings for code changes.
+        missing = ["issue"]
+        if code_lines(files) and not checks["video"]:
+            missing.append("video")
+        if not checks["secret"]:
+            missing.append("secret")
         section_missing = False
     else:
         missing = [k for k in ORDER if k in checks and not checks[k]]
@@ -586,6 +597,8 @@ def stale_close_comment() -> str:
             "Closing this for now: it still does not meet the bar listed above. No problem: edit the description "
             "to add what is missing and this PR reopens for review on its own, or open a new one any time. "
             "Thanks for your work on it.",
+            FOCUS,
+            "For code or behavior changes, link a Loom or upload a screen recording of the task before and after.",
             f"{CLOSED} reason=stale -->",
         ]
     )

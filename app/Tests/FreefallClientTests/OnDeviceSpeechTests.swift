@@ -26,6 +26,48 @@ final class FakeRecognizer: OnDeviceRecognizer {
     }
 }
 
+/// Holds each permission request and each transcription until the test lets it
+/// go, so a Stop can land while Apple's recognizer is still working.
+final class HeldRecognizer: OnDeviceRecognizer, @unchecked Sendable {
+    private let lock = NSLock()
+    private let holdsPermission: Bool
+    private var permission: [CheckedContinuation<Bool, Never>] = []
+    private var running: [Int: CheckedContinuation<String, Error>] = [:]
+    private var _heard: [Data] = []
+
+    init(holdsPermission: Bool = false) { self.holdsPermission = holdsPermission }
+
+    var heard: [Data] { lock.withLock { _heard } }
+    var asking: Bool { lock.withLock { !permission.isEmpty } }
+    func transcribing(_ n: Int) -> Bool { lock.withLock { running[n] != nil } }
+
+    func supportsOnDevice(_ locale: Locale) -> Bool { true }
+
+    func authorize() async -> Bool {
+        guard holdsPermission else { return true }
+        return await withCheckedContinuation { c in lock.withLock { permission.append(c) } }
+    }
+
+    func transcribe(_ pcm: Data, locale: Locale) async throws -> String {
+        try await withCheckedThrowingContinuation { c in
+            lock.withLock {
+                running[_heard.count] = c
+                _heard.append(pcm)
+            }
+        }
+    }
+
+    func allow() {
+        let c = lock.withLock { permission.isEmpty ? nil : permission.removeFirst() }
+        c?.resume(returning: true)
+    }
+
+    func finish(_ n: Int, _ result: Result<String, Error>) {
+        let c = lock.withLock { running.removeValue(forKey: n) }
+        c?.resume(with: result)
+    }
+}
+
 @MainActor @Suite struct OnDeviceSpeechTests {
     @Test func theOrderIsConfiguredThenDownloadedThenAppleThenSetUp() {
         #expect(SpeechFallback.order == [.configured, .downloadedLocal, .appleOnDevice, .setUp])
@@ -74,7 +116,7 @@ final class FakeRecognizer: OnDeviceRecognizer {
 
     // MARK: - Through the session
 
-    func session(_ r: FakeRecognizer?) -> (ClientSession, () -> [Envelope], () -> [ErrorEvent]) {
+    func session(_ r: OnDeviceRecognizer?) -> (ClientSession, () -> [Envelope], () -> [ErrorEvent]) {
         var cfg = SessionConfig()
         cfg.mode = .dryRun
         cfg.inputTap = false
@@ -103,6 +145,19 @@ final class FakeRecognizer: OnDeviceRecognizer {
 
     func waitFor(_ done: () -> Bool) async throws {
         for _ in 0..<200 where !done() { try await Task.sleep(nanoseconds: 5_000_000) }
+    }
+
+    /// Gives a released transcription time to reach the session, for checks
+    /// that something did not happen.
+    func settle() async throws {
+        for _ in 0..<10 {
+            await Task.yield()
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+    }
+
+    func appended(_ sent: [Envelope]) -> [String] {
+        sent.filter { $0.type == EventType.inputTextAppend }.compactMap { $0.data["text"]?.string }
     }
 
     @Test func aRecordingTheBrainCouldNotTranscribeIsSentAsTextFromAppleOnDevice() async throws {
@@ -155,5 +210,154 @@ final class FakeRecognizer: OnDeviceRecognizer {
         s.endAudio()
         s.sendAudio(PCMChunker.littleEndian([8]), seq: 4)  // after release (Live streams this way): not kept
         #expect(s.talkPCM == PCMChunker.littleEndian([7]))
+    }
+
+    // MARK: - A Stop while Apple is still transcribing (public #1812)
+
+    /// One recording the brain could not transcribe, now with Apple.
+    func transcribing(_ r: HeldRecognizer) async throws -> (ClientSession, () -> [Envelope], () -> [ErrorEvent]) {
+        let (s, sent, errors) = session(r)
+        talk(s)
+        audioError(s, fallback: true)
+        try await waitFor { r.transcribing(0) }
+        try #require(r.transcribing(0))
+        return (s, sent, errors)
+    }
+
+    @Test func aTranscriptThatArrivesAfterStopIsDropped() async throws {
+        let r = HeldRecognizer()
+        let (s, sent, errors) = try await transcribing(r)
+        s.userStop()
+        r.finish(0, .success("open safari"))
+        try await settle()
+        #expect(appended(sent()).isEmpty)
+        #expect(s.stopped)  // the late text did not resume input
+        #expect(errors().isEmpty)
+        #expect(!s.saidOnDeviceNotice)
+        #expect(s.overlay?.model.bubble == nil)
+    }
+
+    @Test func aFailureThatArrivesAfterStopShowsNoError() async throws {
+        let r = HeldRecognizer()
+        let (s, sent, errors) = try await transcribing(r)
+        s.userStop()
+        r.finish(0, .failure(OnDeviceSpeechError.nothingHeard))
+        try await settle()
+        #expect(appended(sent()).isEmpty)
+        #expect(errors().isEmpty)
+        #expect(s.overlay?.model.state == .paused)
+    }
+
+    @Test func doubleEscapeDropsTheTranscriptAndStaysStopped() async throws {
+        let r = HeldRecognizer()
+        let (s, sent, errors) = try await transcribing(r)
+        s.userInput(.killAll)
+        r.finish(0, .success("open safari"))
+        try await settle()
+        #expect(appended(sent()).isEmpty)
+        #expect(errors().isEmpty)
+        #expect(s.stopped)
+        #expect(s.overlay?.model.state == .paused)
+    }
+
+    @Test func aStopWhileAskingPermissionMeansAppleNeverHearsIt() async throws {
+        let r = HeldRecognizer(holdsPermission: true)
+        let (s, sent, errors) = session(r)
+        talk(s)
+        audioError(s, fallback: true)
+        try await waitFor { r.asking }
+        try #require(r.asking)
+        s.userStop()
+        r.allow()
+        try await settle()
+        #expect(r.heard.isEmpty)
+        #expect(appended(sent()).isEmpty)
+        #expect(errors().isEmpty)
+    }
+
+    @Test func aTranscriptThatArrivesAfterCloseIsDropped() async throws {
+        let r = HeldRecognizer()
+        let (s, sent, errors) = try await transcribing(r)
+        s.close()
+        r.finish(0, .success("open safari"))
+        try await settle()
+        #expect(appended(sent()).isEmpty)
+        #expect(errors().isEmpty)
+    }
+
+    @Test func theBrainsFailureForAStoppedRecordingIsStale() async throws {
+        let r = HeldRecognizer()
+        let (s, sent, errors) = session(r)
+        talk(s)
+        s.userStop()
+        audioError(s, fallback: true)
+        try await settle()
+        #expect(r.heard.isEmpty)
+        #expect(s.talkPCM.isEmpty)  // the copy is let go all the same
+        #expect(appended(sent()).isEmpty)
+        #expect(errors().isEmpty)
+    }
+
+    /// @jiangjiangshishi123's case: nothing was kept, and the brain's failure
+    /// still comes after Stop. It must not show either.
+    @Test func theBrainsFailureAfterStopWithNothingKeptShowsNoError() async throws {
+        let r = HeldRecognizer()
+        let (s, sent, errors) = session(r)
+        s.userStop()
+        #expect(s.talkPCM.isEmpty)
+        audioError(s, fallback: true)
+        try await settle()
+        #expect(r.heard.isEmpty)
+        #expect(appended(sent()).isEmpty)
+        #expect(errors().isEmpty)
+        #expect(s.overlay?.model.state == .paused)
+    }
+
+    @Test func theNextPushToTalkReplacesOneStillBeingTranscribed() async throws {
+        let r = HeldRecognizer()
+        let (s, sent, errors) = try await transcribing(r)
+        s.beginTalk()
+        r.finish(0, .success("open safari"))
+        try await settle()
+        #expect(appended(sent()).isEmpty)
+        #expect(errors().isEmpty)
+        #expect(!s.saidOnDeviceNotice)
+    }
+
+    @Test func afterStopANewRecordingSendsAndOnlyTheOldOneIsDropped() async throws {
+        let r = HeldRecognizer()
+        let (s, sent, errors) = try await transcribing(r)
+        s.userStop()
+        s.resumeInput()  // the app does this, then beginTalk, on push to talk
+        talk(s)
+        audioError(s, fallback: true)
+        try await waitFor { r.transcribing(1) }
+        r.finish(1, .success("open notes"))
+        try await waitFor { !appended(sent()).isEmpty }
+        r.finish(0, .success("open safari"))  // the stopped one, last
+        try await settle()
+        #expect(appended(sent()) == ["open notes"])
+        #expect(sent().last { $0.type == EventType.inputTextAppend }?.data["spoken"]?.bool == true)
+        #expect(errors().isEmpty)
+    }
+
+    @Test func theBrainsPausedDropsTheTranscript() async throws {
+        let r = HeldRecognizer()
+        let (s, sent, errors) = try await transcribing(r)
+        s.handle(Envelope(type: EventType.labelUpdated, ts: 0, data: ["label": .string("Paused")]))
+        r.finish(0, .success("open safari"))
+        try await settle()
+        #expect(appended(sent()).isEmpty)
+        #expect(errors().isEmpty)
+    }
+
+    @Test func theRestingListeningLabelKeepsTheTranscript() async throws {
+        let r = HeldRecognizer()
+        let (s, sent, errors) = try await transcribing(r)
+        s.handle(Envelope(type: EventType.labelUpdated, ts: 0, data: ["label": .string("Listening")]))
+        r.finish(0, .success("open safari"))
+        try await waitFor { !appended(sent()).isEmpty }
+        #expect(appended(sent()) == ["open safari"])
+        #expect(errors().isEmpty)
     }
 }

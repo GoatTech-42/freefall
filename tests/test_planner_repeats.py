@@ -4,6 +4,7 @@ import asyncio
 
 import pytest
 
+from freefall.commands import MAX_STROKE_POINTS
 from freefall.config import Config
 from freefall.providers.fake import FakeProvider
 from freefall.server.session import Session
@@ -102,6 +103,53 @@ def test_different_text_after_two_attempts_is_still_a_new_action():
     brain, _, backend, _ = _live(['type "one"\n', 'type "one"\n', 'type "two"\n'], max_turns=3)
     asyncio.run(brain.run("fill the box"))
     assert [e.text for e in backend.posted if e.kind == "unicode"] == ["one", "one", "two"]
+
+
+def _strokes(starts):
+    # Thin strokes can leave the screen change count flat (public #3577). All
+    # end at the same point, so only the start point tells them apart.
+    return [f"move {x} 100\nhold mouse left\nmove 150 105\nmove 160 100\nrelease mouse\n" for x in starts]
+
+
+def _presses(backend):
+    return sum(e.kind == "mouse_down" for e in backend.posted)
+
+
+@pytest.mark.parametrize("starts", [[100, 120, 140], [100, 100, 120]])
+def test_mouse_strokes_started_at_another_point_are_not_a_repeat(starts):
+    # Public #3577: the third stroke was skipped as a third copy of
+    # `hold mouse left`, and recover.py skipped it as a line that changed nothing.
+    brain, _, backend, _ = _live(_strokes(starts), max_turns=3)
+    result = asyncio.run(brain.run("draw curves on the canvas"))
+    assert result.status == "max_turns" and result.turns == 3, result
+    assert _presses(backend) == 3
+    assert sum(e.kind == "mouse_drag" for e in backend.posted) == 6
+
+
+def test_a_mouse_stroke_started_at_the_same_point_a_third_time_is_still_skipped():
+    brain, _, backend, _ = _live(_strokes([100, 100, 100]), max_turns=3)
+    result = asyncio.run(brain.run("draw curves on the canvas"))
+    assert result.status == "stuck" and result.turns == 3, result
+    assert _presses(backend) == 2 and "hold mouse left" in result.error
+
+
+@pytest.mark.parametrize("bare_retry", [False, True])
+def test_a_move_skipped_past_the_stroke_limit_does_not_change_the_press_point(bare_retry):
+    # The path ends where it started. The skipped move must not change the
+    # posted point. A capped turn also invalidates the planned point, so a
+    # bare hold is refused and must not count toward the repeat limit.
+    path = "move 110 105\nmove 100 100\n" * (MAX_STROKE_POINTS // 2)
+    stroke = "hold mouse left\n" + path + "move 200 100\nrelease mouse\n"
+    start = "move 100 100\n" + stroke
+    brain, _, backend, _ = _live([start, stroke if bare_retry else start, start], max_turns=3)
+    result = asyncio.run(brain.run("draw a closed path"))
+    assert any(t.extra.get("hold_needs_point") for t in result.timings) == bare_retry
+    assert _presses(backend) == 2, result
+    assert sum(e.kind == "mouse_drag" for e in backend.posted) == 2 * MAX_STROKE_POINTS
+    if bare_retry:
+        assert brain._posted_pointer == (100, 100)
+    else:
+        assert result.status == "stuck", result
 
 
 @pytest.mark.parametrize("rest", ["", 'click 30 10\ndone "selected"\n'])

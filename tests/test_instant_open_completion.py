@@ -106,6 +106,113 @@ def test_a_well_known_site_name_opens_its_site_without_a_model(monkeypatch):
     assert net.calls == []
 
 
+@pytest.mark.parametrize("platform", ["windows", "macos"])
+@pytest.mark.parametrize(
+    "text, first_line",
+    [
+        ("open my Google Drive folder", 'open "Google Drive"'),
+        ("open the Google Drive app", 'open "Google Drive"'),
+        ("open Google Drive application", 'open "Google Drive"'),
+    ],
+)
+def test_explicit_local_folder_or_app_never_falls_back_to_a_website(monkeypatch, tmp_path, platform, text, first_line):
+    # Public #3594: asking for a local folder or app must stop with the normal
+    # missing-target error rather than opening a website and reporting done.
+    for var in ("USERPROFILE", "HOME"):
+        monkeypatch.setenv(var, str(tmp_path))
+    as_brain_host(monkeypatch, platform)
+    net = NoNetwork(monkeypatch)
+
+    async def run():
+        async with client("background", decider="fake", platform=platform) as (ws, s):
+            await send(ws, "input.text.append", text=text)
+            c = (await until(ws, "computer.commands"))["cmds"][0]
+            assert c["line"] == first_line
+            await refuse(ws, c, "open_not_found")
+            extra_cmds = []
+            err = None
+            async with asyncio.timeout(8):
+                while True:
+                    event = json.loads(await ws.recv())
+                    if event["type"] == "computer.commands":
+                        for cmd in event["data"]["cmds"]:
+                            extra_cmds.append(cmd["line"])
+                            await opened(ws, cmd, open="url")
+                    elif event["type"] == "error" and event["data"].get("code") == "instant":
+                        err = event["data"]["message"]
+                    elif event["type"] == "task.updated" and event["data"].get("state") in ("done", "stopped"):
+                        return extra_cmds, err, event["data"]
+
+    extra_cmds, err, end = asyncio.run(run())
+    assert extra_cmds == [], f"unexpected fallback command: {extra_cmds}"
+    assert end["state"] == "stopped", end
+    assert err is not None and "no app or folder is named “Google Drive”" in err
+    assert net.calls == []
+
+
+@pytest.mark.parametrize("platform", ["windows", "macos"])
+@pytest.mark.parametrize(
+    "text, first_line",
+    [
+        ("open Google Drive", 'open "Google Drive"'),
+        ("open the Google Drive website", 'open "Google Drive website"'),
+    ],
+)
+def test_bare_or_website_site_name_still_opens_its_site(monkeypatch, tmp_path, platform, text, first_line):
+    # Controls for public #3594: bare well-known site names and explicit
+    # website requests keep opening the website when no local app matches.
+    for var in ("USERPROFILE", "HOME"):
+        monkeypatch.setenv(var, str(tmp_path))
+    as_brain_host(monkeypatch, platform)
+    net = NoNetwork(monkeypatch)
+
+    async def run():
+        async with client("background", decider="fake", platform=platform) as (ws, s):
+            await send(ws, "input.text.append", text=text)
+            c = (await until(ws, "computer.commands"))["cmds"][0]
+            assert c["line"] == first_line
+            await refuse(ws, c, "open_not_found")
+            site = (await until(ws, "computer.commands"))["cmds"][0]
+            assert site["line"] == 'open "https://drive.google.com"'
+            await opened(ws, site, open="url")
+            assert (await end_of(ws))["state"] == "done"
+
+    asyncio.run(run())
+    assert net.calls == []
+
+
+@pytest.mark.parametrize("text", ["open my Google Drive folder", "open the Google Drive app"])
+def test_drive_explicit_local_request_uses_planner_not_site_fallback(monkeypatch, tmp_path, text):
+    for var in ("USERPROFILE", "HOME"):
+        monkeypatch.setenv(var, str(tmp_path))
+    as_brain_host(monkeypatch, "macos")
+    seen = []
+    planner(monkeypatch, [['open "https://drive.google.com"']], seen)
+
+    async def run():
+        async with client("drive", platform="macos", drive_consent=True) as (ws, s):
+            s.cfg.provider = "openrouter:test/planner"
+            await send(ws, "input.text.append", text=text)
+            c = (await until(ws, "computer.commands"))["cmds"][0]
+            assert c["line"] == 'open "Google Drive"'
+            await refuse(ws, c, "open_not_found")
+            extra_cmds = []
+            async with asyncio.timeout(8):
+                while True:
+                    event = json.loads(await ws.recv())
+                    if event["type"] == "computer.commands":
+                        for cmd in event["data"]["cmds"]:
+                            extra_cmds.append(cmd["line"])
+                            await opened(ws, cmd, open="url")
+                    elif event["type"] == "task.updated" and event["data"].get("state") in ("done", "stopped"):
+                        return extra_cmds, event["data"]
+
+    extra_cmds, end = asyncio.run(run())
+    assert extra_cmds == [], f"unexpected fallback command: {extra_cmds}"
+    assert end["state"] == "stopped", end
+    assert len(seen) == 1, "handed off to planner rather than site fallback"
+
+
 @pytest.mark.parametrize("comes_forward", [True, False])
 def test_a_drive_site_open_is_done_only_once_the_browser_shows_it(monkeypatch, comes_forward):
     # real-011 / real-030: the open was acknowledged and the task ended at once,

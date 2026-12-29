@@ -124,7 +124,9 @@ def test_a_legacy_jpeg_only_stream_still_counts():
 
 
 def test_a_frame_whose_split_metadata_has_not_arrived_backs_nothing():
-    assert refused(*run(meta={}, saw_meta=True))
+    # Never judged; with no frame after the line, no new plan either (#2840).
+    result, planner, _, judged = run(meta={}, saw_meta=True)
+    assert len(planner.calls) == 1 and result.status == "unverified" and not judged
 
 
 @pytest.mark.parametrize("which", ["before", "after"])

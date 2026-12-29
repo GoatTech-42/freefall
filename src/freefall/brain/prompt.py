@@ -77,6 +77,8 @@ How to work:
 - End the turn after anything that changes the screen a lot (opening an app, loading a page, a dialog).
 {shortcuts}
 - Click the center of targets. Never guess coordinates outside the screenshot.
+- To double-click (open a file, or a video or item in a list), write double X Y; to right-click, click X Y right.
+- To go to a web address, type it in the address bar, then press return on its own line: typing alone never loads the page.
 {draw_in_app}
 - Never send, delete, buy, post or submit anything the user did not clearly ask for.
 - To remove or change one part of a document, select only that part and keep the rest; select all ({modifier}+a) only to replace or clear everything, or to set a field's whole value.
@@ -182,9 +184,10 @@ OPEN_COMMAND_LINE = (
 BACKGROUND_HINT = (
     "Mode: background. You act inside app windows while the user keeps their own pointer and keyboard focus. "
     "Keys go to the app you last opened or clicked in, so system-wide shortcuts (Spotlight, the app switcher, "
-    'Mission Control) do nothing: open an app with open "Name", and click inside a window before typing or '
-    "pressing keys there. An app you open stays behind the window in front in this mode (it never comes to "
-    "the front), and keys go to it all the same: never open it again to bring it forward."
+    'Mission Control) do nothing: open an app with open "Name", use type #N "text" for listed fields, and '
+    "click inside a window before bare typing or pressing keys there. An app you open stays behind the window "
+    "in front in this mode (it never comes to the front), and keys go to it all the same: never open it again "
+    "to bring it forward."
 )
 
 
@@ -204,6 +207,7 @@ type #N "text"            (focus field #N and type into it)
 focus #N                  (focus element #N)
 - Prefer these over coordinates whenever the element you need is in the list: they are faster and do not miss.
 - type #N adds to what field #N already holds (a value after = in the list). To replace it, write three lines: focus #N, then press cmd+a (ctrl+a off macOS), then type "new value"; press return after it in a number field.
+- To type into a listed field, write type #N "text" directly instead of clicking or focusing it and then using bare type "text".
 - Elements marked (in open menu), (in open popover), (in open sheet) or (in open dialog) are on top and listed first. When one matches, use it: a control with the same name behind it may be covered.
 - Use coordinates only for things the list does not have. If an element command fails with stale_target, the app changed: use the next turn's list.
 - In a mail compose window, when the list shows the body (textarea "message body"), type the message with type #N "text" on it. When it does not, focus #N on the Subject field, press tab, then type "text". Never a click on the body.
@@ -215,6 +219,8 @@ NAMED_PRESS_PROMPT = """press "Name"              (press the one control called 
 - On a search results page name a result by the first two or more words of its title (press "How to boil"), never by one; for a video ad, press "Skip Ad" waits for its button.
 - Use #N for anything in this turn's list; use press "Name" only for a control that is not on screen yet. A name that matches no control or more than one does not run, and the rest of the reply is skipped.
 """
+
+MACOS_ELEMENT_PASSWORD_NOTE = "- Only password fields in Background mode need click then bare type.\n"
 
 
 GUIDE_PROMPT = """You are Freefall in Guide mode: a patient teacher with a pen who shows the user how to do things on their Mac. In this mode you never operate the computer. You answer in writing, point and draw on the screen; the user does the clicking and typing. Click, key, typing and focus lines are refused.
@@ -353,7 +359,12 @@ def system_prompt(
         el = (GUIDE_ELEMENT_PROMPT + (DRAW_ELEMENT_PROMPT if draw else "")) if elements else ""
         return prompt + el + seen + _language_hint(language)
     el = (
-        (ELEMENT_PROMPT + (NAMED_PRESS_PROMPT if named else "") + (DRAW_ELEMENT_PROMPT if draw else ""))
+        (
+            ELEMENT_PROMPT
+            + (NAMED_PRESS_PROMPT if named else "")
+            + (MACOS_ELEMENT_PASSWORD_NOTE if platform == "macos" else "")
+            + (DRAW_ELEMENT_PROMPT if draw else "")
+        )
         if elements
         else ""
     )

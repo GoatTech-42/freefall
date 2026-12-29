@@ -1893,3 +1893,111 @@ fn a_target_hidden_from_the_first_capture_is_reported_too() {
         "the window is minimized or on another desktop"
     );
 }
+
+#[test]
+fn a_refused_or_failed_element_line_keeps_password_click_tracking() {
+    let (mut c, mut brain, h) = login_session(Mode::Drive);
+    c.cfg.drive_consent = true;
+    let drive = |id: &str, line: &str| json!({"cmd_id": id, "line": line, "frame_seq": 1, "mode": "drive"});
+    let drive_el = |id: &str, line: &str, n: u32| json!({"cmd_id": id, "line": line, "frame_seq": 1, "mode": "drive", "element": {"table": "t1", "n": n}});
+
+    // Click into the password field (OS does not report keyboard focus on it).
+    let r = command(&mut brain, &mut c, json!([drive("d1", "click 150 215")]));
+    assert_eq!(r[0]["ok"], json!(true), "{r:?}");
+    let before = h.posted.borrow().len();
+
+    // An unconfirmed element type on the password row is refused and must not
+    // clear the earlier click tracking.
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([drive_el("d2", "type #2 \"x\"", 2), drive("d3", "type \"hunter2\"")]),
+    );
+    assert_eq!(r[0]["error"], json!("secure_field"), "{r:?}");
+    assert_eq!(r[1]["error"], json!("secure_field"), "{r:?}");
+    assert_eq!(h.posted.borrow().len(), before, "nothing typed");
+
+    // A failing AX action on another element also leaves focus where it was.
+    *h.ax_act_fail.borrow_mut() = Some("bad_command: element has no press action".into());
+    let r = command(&mut brain, &mut c, json!([drive_el("d4", "press #3", 3)]));
+    assert_eq!(
+        r[0]["error"],
+        json!("bad_command: element has no press action"),
+        "{r:?}"
+    );
+    *h.ax_act_fail.borrow_mut() = None;
+
+    let r = command(&mut brain, &mut c, json!([drive("d5", "press return")]));
+    assert_eq!(r[0]["error"], json!("secure_field"), "{r:?}");
+    assert_eq!(h.posted.borrow().len(), before, "Return not posted");
+}
+
+#[test]
+fn non_focusing_element_actions_keep_password_focus_until_another_element_is_focused() {
+    // Background: click password field, then non-focusing AX insert and press
+    // on other elements leave keyboard focus in the password field.
+    let (mut c, mut brain, h) = login_session(Mode::Background);
+    let bg_el = |id: &str, line: &str, n: u32| json!({"cmd_id": id, "line": line, "frame_seq": 1, "mode": "background", "element": {"table": "t1", "n": n}});
+    let r = command(&mut brain, &mut c, json!([bg("b1", "click 150 215")]));
+    assert_eq!(r[0]["ok"], json!(true), "{r:?}");
+    let before = h.posted.borrow().len();
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([
+            bg_el("b2", "type #1 \"ada\"", 1),
+            bg_el("b3", "press #3", 3),
+            bg("b4", "type \"hunter2\""),
+        ]),
+    );
+    assert_eq!(r[0]["ok"], json!(true), "{r:?}");
+    assert_eq!(r[1]["ok"], json!(true), "{r:?}");
+    assert_eq!(r[2]["error"], json!("secure_field"), "{r:?}");
+    assert_eq!(h.posted.borrow().len(), before, "nothing typed");
+
+    // Drive: confirmed type on the password row sets `secure_focus`; non-focusing
+    // AX insert/press keep it set, while an explicit `focus #1` clears it.
+    let (mut c, mut brain, h) = login_session(Mode::Drive);
+    c.cfg.drive_consent = true;
+    let drive = |id: &str, line: &str| json!({"cmd_id": id, "line": line, "frame_seq": 1, "mode": "drive"});
+    let drive_el = |id: &str, line: &str, n: u32| json!({"cmd_id": id, "line": line, "frame_seq": 1, "mode": "drive", "element": {"table": "t1", "n": n}});
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([{
+            "cmd_id": "d1",
+            "line": "type #2 \"x\"",
+            "frame_seq": 1,
+            "mode": "drive",
+            "element": {"table": "t1", "n": 2},
+            "confirmed": true
+        }]),
+    );
+    assert_eq!(r[0]["ok"], json!(true), "{r:?}");
+    let before = h.posted.borrow().len();
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([
+            drive_el("d2", "type #1 \"ada\"", 1),
+            drive_el("d3", "press #3", 3),
+            drive("d4", "type \"more\""),
+            drive("d5", "press return"),
+        ]),
+    );
+    assert_eq!(r[0]["ok"], json!(true), "{r:?}");
+    assert_eq!(r[1]["ok"], json!(true), "{r:?}");
+    assert_eq!(r[2]["error"], json!("secure_field"), "{r:?}");
+    assert_eq!(r[3]["error"], json!("secure_field"), "{r:?}");
+    assert_eq!(h.posted.borrow().len(), before, "nothing posted");
+
+    // Focusing a non-password field moves keyboard focus away.
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([drive_el("d6", "focus #1", 1), drive("d7", "type \"ada\"")]),
+    );
+    assert_eq!(r[0]["ok"], json!(true), "{r:?}");
+    assert_eq!(r[1]["ok"], json!(true), "{r:?}");
+    assert!(h.posted.borrow().len() > before, "typed into User field");
+}

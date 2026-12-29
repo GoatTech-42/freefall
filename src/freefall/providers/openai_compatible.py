@@ -11,6 +11,7 @@ from ..config import _is_loopback
 from ..redact import redact_provider_text
 from ._http import sse_json
 from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec
+from .gemini import gemini_frame_image
 
 OLLAMA_PORT = 11434
 # Thinking off on Ollama. /v1/chat/completions reads `reasoning_effort`
@@ -27,13 +28,21 @@ def _requires_unit_temperature(model: str) -> bool:
     return leaf.startswith("kimi-")
 
 
+def _image_url(frame: Frame, model: str) -> str:
+    # Gemini 3.5/3.6 served through OpenRouter or another OpenAI-compatible
+    # gateway (google/gemini-3.6-flash) hit the same 41x26 patch-grid cliff as
+    # on Google's own API; other models get the frame unchanged.
+    mime, data = gemini_frame_image(frame, model)
+    return f"data:{mime};base64,{data}"
+
+
 def build_payload(model: str, messages: list[Message], images: Sequence[Frame], max_tokens: int) -> dict:
     out: list[dict] = [{"role": m.role, "content": m.content} for m in messages]
     if images:
         if not out or out[-1]["role"] != "user":
             out.append({"role": "user", "content": ""})
         text = out[-1]["content"]
-        parts: list[dict] = [{"type": "image_url", "image_url": {"url": f.data_url()}} for f in images]
+        parts: list[dict] = [{"type": "image_url", "image_url": {"url": _image_url(f, model)}} for f in images]
         if text:
             parts.append({"type": "text", "text": text})
         out[-1]["content"] = parts

@@ -444,6 +444,75 @@ def test_guide_answers_in_writing_and_draws(monkeypatch):
     asyncio.run(run())
 
 
+MARKS = "box 4 10 80 16\ncircle 40 18 12\npoint 40 18\n"
+
+
+def _second_turn(provider) -> str:
+    return "\n".join(str(m.content) for m in provider.calls[1]["messages"])
+
+
+@pytest.mark.parametrize(
+    "cfg, refused, shown",
+    [
+        # Nothing shows a mark (live CLI, local session): every show line is refused.
+        (dict(draw=False, dry_run=False), ["box 4 10 80 16", "circle 40 18 12", "point 40 18"], []),
+        # A client without `draw` still shows point and the v1 ink lines.
+        (dict(draw=False, dry_run=False, app_client=True), ["box 4 10 80 16"], ["circle 40 18 12", "point 40 18"]),
+        # A dry run previews them, as before.
+        (dict(draw=False, dry_run=True), ["box 4 10 80 16"], ["circle 40 18 12", "point 40 18"]),
+        (dict(draw=True, dry_run=False), [], ["box 4 10 80 16", "circle 40 18 12", "point 40 18"]),
+    ],
+)
+def test_marks_with_no_overlay_are_reported_not_drawn(cfg, refused, shown):
+    """Public #3573: with no overlay, the planner is told a mark was not shown."""
+    from test_brain import make
+
+    brain, provider, backend, _ = make([MARKS, 'say "Look in the top left"\n'], max_turns=2, **cfg)
+    asyncio.run(brain.run("Mark the button"))
+    told = _second_turn(provider)
+    for line in refused:
+        assert f"{line} (not drawn" in told
+    for line in shown:
+        assert f"{line} (not drawn" not in told and line in told
+    no_overlay = not cfg["draw"] and not cfg["dry_run"] and not cfg.get("app_client")
+    assert ("no screen overlay is available; use say" in told) == no_overlay
+    assert not [e for e in backend.posted if e.kind != "sleep"]  # a mark never moves the mouse
+
+
+def _cli_run(monkeypatch, tmp_path, *flags):
+    from freefall import cli
+    from freefall.act.quartz import DryRunBackend
+
+    from test_voice_local import _fake_capture
+
+    _fake_capture(monkeypatch)
+    planner = FakeProvider(script=[MARKS, 'say "Look in the top left"\n'])
+    backend = DryRunBackend()
+    monkeypatch.setattr("freefall.providers.get_provider", lambda *_: planner)
+    monkeypatch.setattr("freefall.act.backend.make_input_backend", lambda live: backend)
+    cfg = Config(decider="local", data_dir=str(tmp_path), runs_dir=str(tmp_path / "runs"))
+    args = cli.build_parser().parse_args(["run", *flags, "--no-tap", "--text", "Mark the button"])
+    assert asyncio.run(cli._run_async(args, cfg)) == 0
+    return planner, backend
+
+
+def test_live_cli_has_no_overlay_even_for_v1_lines(monkeypatch, tmp_path):
+    """Public #3573 (public PR #937): `run --live` shows no marks, so it neither
+    offers the overlay nor confirms a mark as drawn."""
+    planner, backend = _cli_run(monkeypatch, tmp_path, "--live")
+    assert DRAW_SECTION not in planner.calls[0]["messages"][0].content
+    told = _second_turn(planner)
+    for line in ("box 4 10 80 16", "circle 40 18 12", "point 40 18"):
+        assert f"{line} (not drawn: no screen overlay is available" in told
+    assert not [e for e in backend.posted if e.kind != "sleep"]
+
+
+def test_dry_run_cli_still_previews_marks(monkeypatch, tmp_path):
+    planner, _ = _cli_run(monkeypatch, tmp_path)
+    assert DRAW_SECTION in planner.calls[0]["messages"][0].content
+    assert "(not drawn" not in _second_turn(planner)
+
+
 def test_a_client_without_draw_gets_only_v1_lines(monkeypatch):
     as_brain_host(monkeypatch, "macos")
     planner = FakeProvider(script=['box 4 10 80 16 "Here"\ncircle 40 18 12\nsay "done"\n'])

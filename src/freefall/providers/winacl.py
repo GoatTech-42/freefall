@@ -45,6 +45,60 @@ class Ace:
     sid: str
 
 
+# Names for the accounts a refusal most often names; others are their SID.
+_NAMES = {
+    "S-1-1-0": "Everyone",
+    "S-1-5-11": "Authenticated Users",
+    "S-1-5-32-545": "Users",
+    "S-1-5-32-546": "Guests",
+    "S-1-5-4": "INTERACTIVE",
+    "S-1-5-7": "ANONYMOUS LOGON",
+}
+INHERITED = 0x10  # the entry came from the folder above
+
+
+def _name(sid: str) -> str:
+    if sid in _NAMES:
+        return _NAMES[sid]
+    name = account_name(sid)
+    return f"the account {name} ({sid})" if name else f"the account {sid}"
+
+
+@functools.lru_cache(maxsize=64)
+def account_name(sid: str) -> str | None:
+    """DOMAIN\\name for a SID (LookupAccountSidW), or None: not Windows, or unknown."""
+    if sys.platform != "win32":
+        return None
+    try:
+        api = _api()
+    except (OSError, AttributeError):
+        return None
+    ctypes, wintypes, advapi, kernel = api
+    psid = ctypes.c_void_p()
+    advapi.ConvertStringSidToSidW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_void_p)]
+    advapi.ConvertStringSidToSidW.restype = wintypes.BOOL
+    advapi.LookupAccountSidW.argtypes = [
+        wintypes.LPCWSTR,
+        ctypes.c_void_p,
+        wintypes.LPWSTR,
+        ctypes.POINTER(wintypes.DWORD),
+        wintypes.LPWSTR,
+        ctypes.POINTER(wintypes.DWORD),
+        ctypes.POINTER(ctypes.c_int),
+    ]
+    advapi.LookupAccountSidW.restype = wintypes.BOOL
+    if not advapi.ConvertStringSidToSidW(sid, ctypes.byref(psid)):
+        return None
+    try:
+        name, domain = ctypes.create_unicode_buffer(256), ctypes.create_unicode_buffer(256)
+        n, d, use = wintypes.DWORD(256), wintypes.DWORD(256), ctypes.c_int()
+        if not advapi.LookupAccountSidW(None, psid, name, ctypes.byref(n), domain, ctypes.byref(d), ctypes.byref(use)):
+            return None
+        return f"{domain.value}\\{name.value}" if domain.value else name.value
+    finally:
+        kernel.LocalFree(psid)
+
+
 def trusted(owner: str, aces: list[Ace] | None, user: str, folder: bool = False) -> bool:
     """Owned by `user`, SYSTEM, Administrators or TrustedInstaller, and no
     entry gives anyone else a right to change it. `aces` None is a NULL DACL.
@@ -53,9 +107,18 @@ def trusted(owner: str, aces: list[Ace] | None, user: str, folder: bool = False)
     one that lets another account change what is created inside means a
     program placed there later (npm's node.exe, Codex's own binary) is
     theirs to replace."""
+    return refusal(owner, aces, user, folder) is None
+
+
+def refusal(owner: str, aces: list[Ace] | None, user: str, folder: bool = False) -> str | None:
+    """Why `trusted` says no, as words that follow the file's name in
+    doctor ("C:\\tools lets Users change it"), or None when it says yes.
+    The one rule: `trusted` is this returning None."""
     allowed = TRUSTED_OWNERS | {user}
-    if owner not in allowed or aces is None:
-        return False
+    if owner not in allowed:
+        return f"is owned by another account ({owner}), not by you, SYSTEM, Administrators or TrustedInstaller"
+    if aces is None:
+        return "has no access list, so every account may change it"
     for ace in aces:
         inherit_only = bool(ace.flags & INHERIT_ONLY)
         if inherit_only and not folder:
@@ -63,11 +126,13 @@ def trusted(owner: str, aces: list[Ace] | None, user: str, folder: bool = False)
         if ace.type in DENY_TYPES:
             continue  # a deny entry never grants anything
         if ace.type not in ALLOW_TYPES:
-            return False  # object or unknown entries: not guessed
+            return f"has an access entry of a kind Freefall does not check (type {ace.type})"
         ok = allowed | {OWNER_RIGHTS, CREATOR_OWNER} if inherit_only else allowed | {OWNER_RIGHTS}
         if ace.mask & WRITE_RIGHTS and ace.sid not in ok:
-            return False
-    return True
+            what = "change what is created inside it" if inherit_only else "change or replace it"
+            came = " (an entry inherited from the folder above)" if ace.flags & INHERITED else ""
+            return f"lets {_name(ace.sid)} {what}{came}"
+    return None
 
 
 def _api():
@@ -190,3 +255,54 @@ def read(path: str) -> tuple[str, list[Ace] | None] | None:
         return owner_sid, aces
     finally:
         kernel.LocalFree(sd)
+
+
+def reparse_data(path: str) -> bytes | None:
+    """The reparse point data of `path` itself (FSCTL_GET_REPARSE_POINT, not
+    followed), or None: not Windows, no reparse point, or unreadable. A
+    Store app's execution alias (IO_REPARSE_TAG_APPEXECLINK) names the
+    program it starts here."""
+    if sys.platform != "win32":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    except (OSError, AttributeError):
+        return None
+    kernel.CreateFileW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    ]
+    kernel.CreateFileW.restype = wintypes.HANDLE
+    kernel.DeviceIoControl.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+        ctypes.c_void_p,
+    ]
+    kernel.DeviceIoControl.restype = wintypes.BOOL
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    # FILE_READ_ATTRIBUTES, share read/write/delete, OPEN_EXISTING,
+    # FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS.
+    handle = kernel.CreateFileW(str(path), 0x80, 0x7, None, 3, 0x00200000 | 0x02000000, None)
+    if not handle or handle == ctypes.c_void_p(-1).value:
+        return None
+    try:
+        buf = ctypes.create_string_buffer(16 * 1024)  # MAXIMUM_REPARSE_DATA_BUFFER_SIZE
+        got = wintypes.DWORD(0)
+        if not kernel.DeviceIoControl(handle, 0x000900A8, None, 0, buf, len(buf), ctypes.byref(got), None):
+            return None
+        return buf.raw[: got.value]
+    finally:
+        kernel.CloseHandle(handle)

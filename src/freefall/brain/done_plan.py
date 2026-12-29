@@ -30,7 +30,7 @@ LOOK_BACK = 2  # replies read, newest first: the last one, or the one before whe
 
 # A look the planner means to take on the next screen before it is done.
 _CHECK = re.compile(
-    r"\b(?:i'?ll|i\s+will|let\s+me|i\s+(?:want|need)\s+to|need\s+to|then|first)\s+"
+    r"\b(?:i['‘’]?ll|i\s+will|let\s+me|i\s+(?:want|need)\s+to|need\s+to|then|first)\s+"
     r"(?:now\s+|also\s+|first\s+)?"
     r"(?:confirm|verify|double[- ]check|make\s+sure|check\s+(?:that|whether|if|it|again|the\s+result))\b"
     r"|\bbefore\s+(?:finishing|i\s+finish|writing\s+done|i\s+write\s+done|calling\s+it\s+done)\b",
@@ -46,7 +46,7 @@ _NOT_YET = re.compile(
     r"|\bstill\s+(?:being\s+\w+|needs?\s+to|has\s+to|to\s+be)\b"
     r"|\b(?:needs?|has|have)\s+to\s+be\s+(?:set|changed|\d)"
     r"|\bi\s+(?:still\s+)?need\s+to\s+(?:set|change|adjust|update|select|choose|pick)\b"
-    r"|\bso\s+i'?ll\s+\w+(?:\s+\w+){0,6}\s+to\s+(?:adjust|change|set)\b",
+    r"|\bso\s+i['‘’]?ll\s+\w+(?:\s+\w+){0,6}\s+to\s+(?:adjust|change|set)\b",
     re.IGNORECASE,
 )
 _SENTENCE = re.compile(r"(?<=[.!?;])\s+|\n+")

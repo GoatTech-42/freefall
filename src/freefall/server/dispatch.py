@@ -49,7 +49,15 @@ from ..redact import redact
 from ..typed_text import scrub as scrub_typed
 from ..platforms import resolve_platform
 from ..act.keys import normalize_key
-from ..safety.gate import FLOOR_UNASKED_NOTE, MODIFIER_KEYS, TEXT_VERBS, SafetyGate, _unside, floor_unasked
+from ..safety.gate import (
+    FLOOR_UNASKED_NOTE,
+    MODIFIER_KEYS,
+    TEXT_VERBS,
+    SafetyGate,
+    _unside,
+    floor_unasked,
+    secure_field,
+)
 from ..tasks.routines import Recording
 
 
@@ -380,6 +388,7 @@ class WireSink(Executor):
         # Drive: True when a key line would go to an app other than the one
         # its task types into (SessionBrain.keys_elsewhere); an open's result.
         self.keys_elsewhere = None
+        self.before_send = None
         self.opened = lambda result: None
         # An `open "App"` the brain skipped because the table shows App in
         # front (Brain._already_in_front): keys go to App from now on
@@ -436,8 +445,6 @@ class WireSink(Executor):
                 self.held_says.append(cmd.args["text"])
             else:
                 await s.emit("say", text=cmd.args["text"])
-        if cmd.verb == "task":
-            await s.publish_tasks()
         if s.local:
             s.sent_cmd_id = s.cmd_id  # runs here, in the brain: not withdrawn
             res = await super().execute(cmd, frame)
@@ -522,6 +529,8 @@ class WireSink(Executor):
             # A hold can arrive during the gate, confirmation or label. Even
             # after recovery this line still belongs to its pre-hold frame.
             return ExecResult(cmd, error=s.held_message())
+        if self.before_send is not None and (why := self.before_send(cmd)):
+            return ExecResult(cmd, error=why)
         s.sent_cmd_id = s.cmd_id
         reply = await s.request(s.cmd_id, "computer.commands", 30, cmds=[item])
         if reply is None:
@@ -845,7 +854,8 @@ def as_sent(cmd, front=None):
     repeat guards keep the planner's line (`source`). `front`: the app the
     client reports in front (Finder makes "logo.ai" a file)."""
     if cmd.verb == "open" and (link := planner_link(cmd.args.get("text", ""), front)):
-        return Command(cmd.verb, {**cmd.args, "text": link}, "open " + quote(link), cmd.index, source=cmd.as_written)
+        link_line = "open " + quote(link)
+        return Command(cmd.verb, {**cmd.args, "text": link}, link_line, cmd.index, cmd.as_written, cmd.comment)
     return cmd
 
 
@@ -1288,8 +1298,15 @@ class SessionBrain(Brain):
             self.executor.stopping = self._stopping
             self.executor.releasing = lambda: self._releasing
             self.executor.keys_elsewhere = self.keys_elsewhere
+            self.executor.before_send = self._check_before_send
             self.executor.opened = self._key_app_opened
             self.executor.kept_front = self._key_app_kept
+
+    def _check_before_send(self, cmd: Command) -> str | None:
+        if self._promoted_stale(cmd):
+            self._promoted_aborted = True
+            return "stale_target"
+        return None
 
     def _may_have_sent(self, cmd, error):
         """A line the Windows app refused for another window in front, after
@@ -1505,6 +1522,53 @@ class SessionBrain(Brain):
             return None
         return _report_element(f)
 
+    def _reported_secure_focus(self):
+        """A post-move `ax_focus` report naming a password field, even before
+        FOCUS_REPORT_LAG_S elapses: fails closed when bundle IDs are missing,
+        ignoring only reports that positively name a different app."""
+        s = self.executor.s
+        f = s.state.get("ax_focus")
+        if not isinstance(f, dict):
+            return None
+        el = _report_element(f)
+        if el is None or not secure_field(el):
+            return None
+        after = _cmd_serial(f.get("after_cmd"))
+        if after < getattr(s, "focus_moved_serial", 0) or after > s.serial:
+            return None
+        rb, kb = f.get("bundle"), s.state.get("keys_bundle")
+        if isinstance(rb, str) and rb and isinstance(kb, str) and kb and not _same_app(rb, kb):
+            return None
+        return el
+
+    def _focus_report_pending(self) -> bool:
+        """True when the client reports `ax_focus`, the last sent command moved
+        focus, and the latest `ax_focus` report still predates that command."""
+        s = self.executor.s
+        moved = getattr(s, "focus_moved_serial", 0)
+        if not moved or moved != _cmd_serial(getattr(s, "sent_cmd_id", None)):
+            return False
+        f = s.state.get("ax_focus")
+        if not isinstance(f, dict):
+            return False
+        return _cmd_serial(f.get("after_cmd")) < moved
+
+    async def _await_promotion_focus(self, limit_s: float = 1.1) -> None:
+        """Wait for a post-move `ax_focus` report before deciding whether a bare
+        `type` can safely promote (covers the Mac client's 0.5 s async read +
+        next-tick publish cycle, waking immediately once a post-move report or
+        empty focus arrives)."""
+        if not self._focus_report_pending():
+            return
+        s = self.executor.s
+        sent = getattr(s, "sent_cmd_id", None)
+        t0 = time.monotonic()
+        deadline = min(getattr(s, "focus_moved_t", 0.0) + FOCUS_SETTLED_S, t0 + limit_s)
+        while time.monotonic() < deadline and not self._stopping():
+            await asyncio.sleep(0.05)
+            if not self._focus_report_pending() or getattr(s, "sent_cmd_id", None) != sent:
+                break
+
     def _read_in_another_app(self) -> bool:
         """The last focus report may have been read in another app than the
         one keys go to now. A client with `focus.bundle` names the app it read
@@ -1684,6 +1748,16 @@ class SessionBrain(Brain):
     async def _start_retry(self, cmd, frame) -> None:
         await self._start_cmd(cmd, frame)
 
+    def _task_cmd(self, cmd):
+        super()._task_cmd(cmd)
+        if cmd.args["op"] in ("activate", "done") and self.tasks.get(cmd.args["id"]) is not None:
+            # An accepted activate or done is the task's newest state: an
+            # earlier stop or unanswered question no longer describes it
+            # (public #3595, from public PR #461).
+            s = self.executor.s
+            s.stopped.discard(cmd.args["id"])
+            s.asked.discard(cmd.args["id"])
+
     async def _dispatch(self, cmd, timing, frame, assessment=None, plan=None):
         if await self.asks_drive_first(cmd, timing, frame, assessment):
             return
@@ -1747,7 +1821,7 @@ class SessionBrain(Brain):
             self._refused_line = cmd.as_written
             if (
                 self._turn_actions
-                and self._turn_actions[-1] == cmd.as_written
+                and self._turn_actions[-1] == self._action_entry(cmd)
                 and self.gate.asked_cmd != s.cmd_id
                 and posted_nothing(error, cmd, s)
             ):
@@ -1844,7 +1918,7 @@ class SessionBrain(Brain):
                 self.killswitch.trigger(
                     timing.extra.get("stop_reason") or refusal_reason(cmd, error, timing.extra.get("deny_reason"))
                 )
-        elif cmd.verb == "note":
+        elif cmd.verb in ("note", "task"):
             await s.publish_tasks()
         elif cmd.verb in MUTATING:
             if self._turn_no >= 1:
@@ -1855,11 +1929,14 @@ class SessionBrain(Brain):
             self._refused_line = None
             self._not_found = None  # a line ran: a later name not found gets its own recovery turn
             if self.recording is not None and timing.extra.get("verdict") in ("allow", "confirm"):
-                hit = None
-                if cmd.verb in COORD_VERBS:
-                    x, y = ("x1", "y1") if cmd.verb == "drag" else ("x", "y")
-                    hit = self._hit(cmd.args[x], cmd.args[y])
-                self.recording.acknowledge(cmd, hit)
+                if cmd.args.get("promoted"):
+                    self.recording.eligible = False
+                else:
+                    hit = None
+                    if cmd.verb in COORD_VERBS:
+                        x, y = ("x1", "y1") if cmd.verb == "drag" else ("x", "y")
+                        hit = self._hit(cmd.args[x], cmd.args[y])
+                    self.recording.acknowledge(cmd, hit)
 
     def refuses_link_after_not_found(self, cmd, timing, assessment) -> bool:
         """Drive, after `open "Name"` found no app: until a line runs, an
@@ -2140,7 +2217,11 @@ class SessionBrain(Brain):
         always runs."""
         s = self.executor.s
         self._keys_refused = False  # asked for every line sent: only this line's refusal counts
-        keys = cmd.verb in ("type", "press") or (cmd.verb == "hold" and cmd.args.get("key") != "mouse")
+        keys = (
+            cmd.verb in ("type", "press")
+            or (cmd.verb == "el_type" and cmd.args.get("promoted"))
+            or (cmd.verb == "hold" and cmd.args.get("key") != "mouse")
+        )
         if (
             not keys
             or task_mode(self) != "drive"

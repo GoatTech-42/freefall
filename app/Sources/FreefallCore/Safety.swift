@@ -19,6 +19,11 @@ public final class SessionClock: @unchecked Sendable {
     public func at(uptimeNanos: UInt64) -> Double? {
         uptimeNanos >= start ? Double(uptimeNanos - start) / 1e9 : nil
     }
+    /// An instant on this clock as uptime nanoseconds (DispatchTime's), rounded down.
+    public func uptimeNanos(at t: Double) -> UInt64 {
+        guard t.isFinite, t > 0 else { return start }
+        return start &+ UInt64((t * 1e9).rounded(.down))
+    }
 }
 
 /// Esc twice within `window` seconds stops everything. Pure logic.

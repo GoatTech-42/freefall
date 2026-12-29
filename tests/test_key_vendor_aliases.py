@@ -10,7 +10,7 @@ import asyncio
 import pytest
 from test_firstrun import ALL_OK, _clear_keys, _session
 
-from freefall.cli import _key_vendor, _vendor_has_key, doctor_fixes, serve_notes
+from freefall.cli import _key_vendor, _key_vendors, _vendor_has_key, doctor_fixes, doctor_notes, serve_notes
 from freefall.config import DEFAULT_KEY_ENVS, Config
 from freefall.decide import DECIDERS
 from freefall.live import LIVE_VENDORS
@@ -48,6 +48,138 @@ def test_a_split_decider_has_its_key_only_when_both_halves_do(monkeypatch):
     monkeypatch.setenv("OPENROUTER_API_KEY", "x")
     assert _vendor_has_key(Config(), spec)
     assert _vendor_has_key(Config(), "split:local|local")
+
+
+SPLIT = "split:liquid:d1.3-ultra|structured:openrouter:openai/gpt-6-luna"
+# One half on this computer (no key) and one keyed half, both ways round.
+MIXED = ("split:local|liquid:d1.3-ultra", "split:liquid:d1.3-ultra|structured:ollama:gemma4:e4b")
+
+
+def _clear_split_keys(monkeypatch):
+    _clear_keys(monkeypatch)
+    for name in ("LIQUID_API_KEY", "OLLAMA_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
+
+
+def test_doctor_names_every_missing_key_of_a_split_decider(monkeypatch):
+    # public #3581: doctor named the first half's key even when only the
+    # second half's was missing, and hid the second key when both were.
+    _clear_split_keys(monkeypatch)
+    (note,) = doctor_notes(Config(decider=SPLIT))
+    assert "set LIQUID_API_KEY and OPENROUTER_API_KEY for a smarter one" in note
+
+    monkeypatch.setenv("LIQUID_API_KEY", "x")
+    (note,) = doctor_notes(Config(decider=SPLIT))
+    assert "set OPENROUTER_API_KEY for a smarter one" in note
+    assert "LIQUID_API_KEY" not in note
+
+    monkeypatch.delenv("LIQUID_API_KEY")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "x")
+    (note,) = doctor_notes(Config(decider=SPLIT))
+    assert "set LIQUID_API_KEY for a smarter one" in note
+    assert "OPENROUTER_API_KEY" not in note
+
+    monkeypatch.setenv("LIQUID_API_KEY", "x")
+    assert doctor_notes(Config(decider=SPLIT)) == []
+
+    # The same key on both halves is named once.
+    (note,) = doctor_notes(Config(decider="split:openai:gpt-6-luna|structured:openai:gpt-5.4-mini"))
+    assert note.count("OPENAI_API_KEY") == 1
+
+
+@pytest.mark.parametrize("spec", MIXED)
+def test_a_keyless_half_of_a_split_decider_never_asks_for_a_key(monkeypatch, spec):
+    _clear_split_keys(monkeypatch)
+    assert _key_vendors(spec) == ["liquid"]
+    (note,) = doctor_notes(Config(decider=spec))
+    assert "set LIQUID_API_KEY for a smarter one" in note
+    assert "OLLAMA_API_KEY" not in note and "OPENAI_API_KEY" not in note
+    monkeypatch.setenv("LIQUID_API_KEY", "x")
+    assert _vendor_has_key(Config(), spec)
+    assert doctor_notes(Config(decider=spec)) == []
+    assert doctor_notes(Config(decider="split:local|structured:ollama:gemma4:e4b")) == []
+
+
+@pytest.mark.parametrize(
+    ("spec", "env"),
+    [
+        ("openai:gpt-6-luna", "OPENAI_API_KEY"),
+        ("gemini-decision:gemini-3.5-flash", "GEMINI_API_KEY"),
+        ("structured:openrouter:openai/gpt-6-luna", "OPENROUTER_API_KEY"),
+        ("liquid:d1.3-ultra", "LIQUID_API_KEY"),
+        # A vendor with no known variable: the old wording, unchanged.
+        ("nosuchvendor:some-model", "OPENAI_API_KEY"),
+    ],
+)
+def test_doctor_note_for_a_single_decider_is_unchanged(monkeypatch, spec, env):
+    _clear_split_keys(monkeypatch)
+    assert doctor_notes(Config(decider=spec)) == [
+        f"The safety checker {spec} has no key, so Freefall uses the offline 'local' checker. "
+        f"That works; set {env} for a smarter one."
+    ]
+    assert doctor_notes(Config(decider="local")) == []
+    assert doctor_notes(Config(decider="structured:ollama:gemma4:e4b")) == []
+
+
+def test_key_vendors_of_a_single_spec_is_its_key_vendor():
+    for spec in (
+        "openai:gpt-6-luna",
+        "claude:claude-haiku-5-5",
+        "structured:openrouter:x",
+        "local",
+        "ollama:x",
+        "fake:demo",
+    ):
+        v = _key_vendor(spec)
+        assert _key_vendors(spec) == ([] if v is None else [v]), spec
+    assert _key_vendors(SPLIT) == ["liquid", "openrouter"]
+
+
+def test_require_key_checks_every_half_of_a_split_decider(monkeypatch):
+    _clear_split_keys(monkeypatch)
+
+    async def run():
+        async with _session(Config(provider="fake:demo", decider="local"), "dry-run") as (_, s):
+            with pytest.raises(MissingKey) as exc:
+                s.require_key(SPLIT)
+            assert exc.value.env == "LIQUID_API_KEY"
+            monkeypatch.setenv("LIQUID_API_KEY", "x")
+            with pytest.raises(MissingKey) as exc:
+                s.require_key(SPLIT)  # the second half still has no key
+            assert exc.value.env == "OPENROUTER_API_KEY"
+            monkeypatch.setenv("OPENROUTER_API_KEY", "x")
+            s.require_key(SPLIT)  # both halves have keys: must not raise
+            for spec in MIXED:
+                s.require_key(spec)  # the keyless half needs nothing
+            monkeypatch.delenv("LIQUID_API_KEY")
+            for spec in MIXED:
+                with pytest.raises(MissingKey) as exc:
+                    s.require_key(spec)
+                assert exc.value.env == "LIQUID_API_KEY"
+            s.require_key("split:local|structured:ollama:gemma4:e4b")  # no key on either half
+
+    asyncio.run(run())
+
+
+def test_require_key_for_a_single_spec_is_unchanged(monkeypatch):
+    _clear_split_keys(monkeypatch)
+
+    async def run():
+        async with _session(Config(provider="fake:demo", decider="local"), "dry-run") as (_, s):
+            for spec, vendor, env in (
+                ("openai:gpt-6-luna", "openai", "OPENAI_API_KEY"),
+                ("claude:claude-haiku-5-5", "anthropic", "ANTHROPIC_API_KEY"),
+                ("openrouter:anthropic/claude-haiku-5.5", "openrouter", "OPENROUTER_API_KEY"),
+            ):
+                with pytest.raises(MissingKey) as exc:
+                    s.require_key(spec)
+                assert (exc.value.vendor, exc.value.env) == (vendor, env)
+                monkeypatch.setenv(env, "x")
+                s.require_key(spec)
+            for spec in ("fake:demo", "local", "ollama:gemma4:e4b", "structured:ollama:gemma4:e4b"):
+                s.require_key(spec)  # no key needed: must not raise
+
+    asyncio.run(run())
 
 
 def test_openai_responses_reads_the_openai_key(monkeypatch):

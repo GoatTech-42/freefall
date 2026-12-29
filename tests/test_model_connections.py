@@ -318,6 +318,65 @@ def test_idle_connections_outlive_the_pause_between_requests():
 
 
 @pytest.mark.real_warm
+def test_warm_skips_an_inflight_probe_and_retries_after_cancellation(monkeypatch):
+    async def run():
+        started = asyncio.Event()
+
+        async def handler(request):
+            if started.is_set():
+                return httpx.Response(200)
+            started.set()
+            await asyncio.Event().wait()
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as pool:
+            monkeypatch.setattr(_http, "client", lambda base_url: pool)
+            url = "https://example.org/api"
+            probe = asyncio.create_task(_http.warm(url))
+            await asyncio.wait_for(started.wait(), 2)
+            assert not await _http.warm(url)
+            probe.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await probe
+            assert await _http.warm(url)
+
+    asyncio.run(run())
+
+
+@pytest.mark.real_warm
+def test_warm_reuses_only_a_recent_reusable_head_on_the_same_pool(monkeypatch):
+    calls = []
+    now = 100.0
+
+    def handler(request):
+        calls.append(now)
+        if len(calls) == 1:
+            raise httpx.ConnectError("offline")
+        if len(calls) == 2:
+            return httpx.Response(200, headers={"Connection": "upgrade, Close"})
+        return httpx.Response(401)
+
+    async def run():
+        nonlocal now
+        url = "https://example.org/api"
+        for start in (100.0, 111.0):
+            now = start
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as pool:
+                monkeypatch.setattr(_http, "client", lambda base_url, pool=pool: pool)
+                if start == 100:
+                    assert not await _http.warm(url)
+                    assert await _http.warm(url)
+                assert await _http.warm(url)
+                now += 9
+                assert await _http.warm(url)
+                now += 1
+                assert await _http.warm(url)
+
+    monkeypatch.setattr(_http, "monotonic", lambda: now, raising=False)
+    asyncio.run(run())
+    assert calls == [100, 100, 100, 110, 111, 121]
+
+
+@pytest.mark.real_warm
 def test_warm_sends_one_bare_head_to_the_origin(monkeypatch):
     seen = []
 
@@ -369,6 +428,30 @@ def test_session_warms_the_planner_and_decider_servers_that_have_keys(monkeypatc
     assert _warmed(cfg) == ["https://openrouter.ai/api/v1", "https://api.openai.com/v1"]
     # Same server for both: one warm-up.
     assert _warmed(Config(provider="openai:gpt-6-luna", decider="openai:gpt-6-luna")) == ["https://api.openai.com/v1"]
+
+
+def test_session_warms_both_halves_of_a_split_decider(monkeypatch):
+    # public #3581: a split: decider warmed neither half's server.
+    for name in ("OPENAI_API_KEY", "OLLAMA_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("LIQUID_API_KEY", "l")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "o")
+    spec = "split:liquid:d1.3-ultra|structured:openrouter:openai/gpt-6-luna"
+    assert _warmed(Config(provider="fake:demo", decider=spec)) == [
+        "https://api.liquid.ai/decisions/v1",
+        "https://openrouter.ai/api/v1",
+    ]
+    # The planner on OpenRouter too: one warm-up per server.
+    assert _warmed(Config(provider="openrouter:anthropic/claude-haiku-5.5", decider=spec)) == [
+        "https://openrouter.ai/api/v1",
+        "https://api.liquid.ai/decisions/v1",
+    ]
+    # A half on this computer (no key) is never warmed; the keyed half is.
+    for mixed in ("split:liquid:d1.3-ultra|local", "split:structured:ollama:gemma4:e4b|liquid:d1.3-ultra"):
+        assert _warmed(Config(provider="fake:demo", decider=mixed)) == ["https://api.liquid.ai/decisions/v1"]
+    # A half without its key is not warmed.
+    monkeypatch.delenv("OPENROUTER_API_KEY")
+    assert _warmed(Config(provider="fake:demo", decider=spec)) == ["https://api.liquid.ai/decisions/v1"]
 
 
 def test_session_warms_before_the_task_path_loaded(monkeypatch):

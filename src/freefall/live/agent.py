@@ -377,6 +377,9 @@ class LiveAgent:
         self.tasks: set[asyncio.Task] = set()
         self._tool_tasks: dict[str, asyncio.Task] = {}
         self._cancelled_calls: set[str] = set()
+        # Tool tasks that have not started yet, and whether a stop already
+        # cancelled them (public #3579): see cancel_tools.
+        self._queued: dict[asyncio.Task, bool] = {}
         # Answers to finished calls by id (the newest 64): a call the
         # server delivers again, after a reconnect, gets its answer again
         # and never runs a second time.
@@ -443,26 +446,41 @@ class LiveAgent:
 
     async def close(self) -> None:
         self.closed = True
-        self.cancel_tools()
+        tools = self.cancel_tools()
         # A provider disconnect initiates shutdown from the event loop task itself.
         others = [t for t in self.loops if t is not asyncio.current_task()]
         for t in others:
             t.cancel()
             t.add_done_callback(_consume_result)
-        if others:
-            # Bounded: a send that never comes back must not hold the stop.
-            await asyncio.wait(others, timeout=PUMP_CLOSE_WAIT_S)
+        for t in tools:
+            t.add_done_callback(_consume_result)
+        if waits := [*others, *tools]:
+            # A cancelled tool lets go of Session.acting only when it has
+            # unwound, and its cleanup may await: wait for it too, so the
+            # next turn after live_stop is not refused as busy. One bound for
+            # pumps and tools together: a send or a tool that never comes
+            # back must not hold the stop.
+            await asyncio.wait(waits, timeout=PUMP_CLOSE_WAIT_S)
         await self.backend.close()
 
-    def cancel_tools(self) -> list[asyncio.Task]:
+    def cancel_tools(self, *, reply_queued: bool = False) -> list[asyncio.Task]:
         """Cancel the running tool calls and return them, so a caller can wait
         until they have let go of the session. The calling task is left
         alone: `task stop` is itself a tool and has to finish Session.stop
-        and send its reply."""
+        and send its reply.
+
+        `reply_queued` (a user stop, not a close): a call that has not started
+        yet is not cancelled but marked, so when its task starts it runs
+        nothing and answers "stopped by the user". Cancelled before its first
+        step, it would end without the reply the provider waits for (public
+        #3579: `task stop` then `task status` in one message)."""
         caller = asyncio.current_task()
         cancelled = [t for t in list(self.tasks) if t is not caller and not t.done()]
         for t in cancelled:
-            t.cancel()
+            if reply_queued and not self.closed and t in self._queued:
+                self._queued[t] = True
+            else:
+                t.cancel()
         return cancelled
 
     def feed_audio(self, pcm: bytes) -> None:
@@ -681,9 +699,11 @@ class LiveAgent:
             if ev.call_id:
                 self._tool_tasks[ev.call_id] = t
                 self._tool_start[ev.call_id] = s.clock.now()
+                self._queued[t] = False
 
             def _done(task: asyncio.Task, cid: str = ev.call_id) -> None:
                 self.tasks.discard(task)
+                self._queued.pop(task, None)
                 if cid:
                     self._cancelled_calls.discard(cid)
                     self._barged.discard(cid)
@@ -890,6 +910,11 @@ class LiveAgent:
             "draw": self.tool_draw,
         }.get(ev.name)
         try:
+            task = asyncio.current_task()
+            if task is not None and self._queued.pop(task, False):
+                # A stop came before this call started (cancel_tools): it
+                # never runs, and answers as a cancelled call does below.
+                raise asyncio.CancelledError
             refused = await self._wait_verdict(ev, due or [])
             if self.closed:
                 # Live closed before this call ran: it never acts.

@@ -56,6 +56,53 @@ def test_anything_else_stays_one_task(text):
     assert queue.split(text) is None
 
 
+NOTE = "make a note in Notes with:\n   - milk\n   - eggs"
+
+
+def test_a_numbered_note_keeps_its_indented_bullets():
+    """Public #3528 (reported by NieHaiXiao): "1. " before a note whose body
+    is indented bullets made each bullet a task of its own."""
+    assert queue.from_texts([NOTE]).items == [NOTE]
+    assert queue.split("1. " + NOTE) is None
+    assert queue.from_texts(["1. " + NOTE]).items == ["1. " + NOTE]
+
+    listed = queue.split("1. " + NOTE + "\n2. Open Calendar")
+    assert listed == queue.TaskList([NOTE, "Open Calendar"])
+    assert queue.from_texts(["1. " + NOTE + "\n2. Open Calendar"]).items == [NOTE, "Open Calendar"]
+
+
+def test_numbered_steps_inside_a_note_stay_in_the_note():
+    """The Wi-Fi note of public #3528: its own "1. ... 2. ..." steps are the
+    note's text, and the next outer item is still a task of its own."""
+    note = "make a note in Notes with how to reach Wi-Fi:\n    1. Open Settings\n    2. Select Wi-Fi"
+    listed = queue.split("1. " + note + "\n2. Open Calendar\n3. Open Safari")
+    assert listed == queue.TaskList([note, "Open Calendar", "Open Safari"])
+
+    tabbed = queue.split("- write the steps down:\n\t1) Open Settings\n\t2) Select Wi-Fi\n- Open Mail")
+    assert tabbed == queue.TaskList(["write the steps down:\n\t1) Open Settings\n\t2) Select Wi-Fi", "Open Mail"])
+
+
+def test_an_open_child_under_a_checked_parent_still_runs():
+    """A checked parent is done, but an open box under it is not (public
+    #3528's caution): it runs, and a checked child is still not run."""
+    listed = queue.split("- [x] buy groceries\n  - [ ] milk\n  - [x] eggs\n- [ ] Open Calendar")
+    assert listed == queue.TaskList(["milk", "Open Calendar"], checked=["buy groceries", "eggs"])
+    nested = queue.split("- [ ] pack:\n  - passport\n  - charger\n- [x] book the hotel")
+    assert nested == queue.TaskList(["pack:\n  - passport\n  - charger"], checked=["book the hotel"])
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "1. make a note with:\n   milk and eggs\n2. Open Calendar",  # indented prose is not a list line
+        "1. a\n   - b\nplain prose in between\n2. c",
+        "In Mail:\n1. reply to Anna:\n   - say yes\n2. archive it",
+    ],
+)
+def test_nesting_never_splits_what_stayed_one_task(text):
+    assert queue.split(text) is None
+
+
 def test_cli_texts_make_a_list_and_the_keep_going_line_is_not_a_task():
     listed = queue.from_texts(["open Notes", "keep going if one fails", "open Safari"])
     assert listed.items == ["open Notes", "open Safari"] and listed.keep_going
@@ -879,6 +926,36 @@ def test_a_question_still_stops_the_rest_of_a_written_list():
         await s.start(user=True, text=LIST + "\nkeep going if one fails")
         await s.list_job
         assert log == ["open Notes"]
+
+    with_session(body)
+
+
+def test_a_list_queued_behind_a_running_task_still_stops_at_a_question():
+    # Public #3547 (reported by NieHaiXiao): the lines of a list sent while
+    # another task runs are tasks, not the answer to a question one of them asks.
+    ran = []
+
+    async def body(s):
+        hold = asyncio.Event()
+        scripted(s, ["hold", "asked", "done"], ran, hold)
+        await s.start("Summarize my notes", user=True)
+        await s.start("1. Book a table\n2. Open Calendar", user=True)
+        hold.set()
+        await s.list_job
+        assert ran == ["Summarize my notes", "Book a table"]
+        assert [t["state"] for t in await s.call("tasks")][2:] == ["stopped"]
+
+    with_session(body)
+
+
+def test_the_same_list_sent_to_an_idle_session_stops_at_its_question_too():
+    ran = []
+
+    async def body(s):
+        scripted(s, ["asked", "done"], ran)
+        await s.start("1. Book a table\n2. Open Calendar", user=True)
+        await s.list_job
+        assert ran == ["Book a table"]
 
     with_session(body)
 

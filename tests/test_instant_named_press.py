@@ -214,7 +214,9 @@ async def client(
     planner posts outside Dry-run only there). `windows`: how many windows the
     app reports in its ax.result (None: no answer)."""
     monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: planner)
-    hub = Hub(Config(provider="fake", decider="local", stt="fake:search"))
+    # decider fake: its step_done passes. The offline local checker gives no
+    # step_done verdict, so a planned done would end unverified.
+    hub = Hub(Config(provider="fake", decider="fake", stt="fake:search"))
     with socket_dir() as tmp:
         async with ws_connection(hub.websocket, tmp + "/ws") as ws:
             create = dict(mode=mode, modes=["dry-run", "background", "drive"], capabilities=list(capabilities))

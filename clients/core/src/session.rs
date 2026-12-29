@@ -1407,8 +1407,6 @@ impl<T: Transport> Client<T> {
             };
             return Ok(json!({ "via": "dry-run", "planned": [format!("ax {verb} #{n}")], "element": read_back }));
         }
-        // Focus moves to this element (or stays where it was if acting fails).
-        self.clicked = None;
         let secure = current.role == privacy::SECURE_ROLE;
         if secure && let AxAction::Insert(text) = &action {
             // Never typed into without the user's yes on this line. With it:
@@ -1418,6 +1416,7 @@ impl<T: Transport> Client<T> {
                 return Err(privacy::SECURE_FIELD.into());
             }
             self.b.ax.act(target, &current, &AxAction::Focus)?;
+            self.clicked = None;
             self.secure_focus = true;
             let events = plan::plan(&Line::Type { text: text.clone() }, &m)?;
             let via = self.post(&c.cmd_id, &events, Some(target))?;
@@ -1425,7 +1424,17 @@ impl<T: Transport> Client<T> {
             return Ok(json!({ "via": via, "element": read_back }));
         }
         let via = self.b.ax.act(target, &current, &action)?;
-        self.secure_focus = secure;
+        // Only an action that actually focuses an element moves keyboard focus.
+        // ValuePattern.SetValue (`ax-value`), AT-SPI EditableText (`ax-insert`)
+        // and Invoke/Toggle/DoAction (`ax-press`) can act without moving focus
+        // out of a previously clicked or focused password field.
+        if secure {
+            self.clicked = None;
+            self.secure_focus = true;
+        } else if via == "ax-focus" {
+            self.clicked = None;
+            self.secure_focus = false;
+        }
         self.record_action();
         Ok(json!({ "via": via, "element": read_back }))
     }

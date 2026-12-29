@@ -211,12 +211,14 @@ pub const FAKE_TARGET: TargetBinding = TargetBinding {
 const TASK_TIMEOUT: &str = "timed out before the task ended";
 /// Brain errors that refuse the request itself: the model has no key, a
 /// scripted demo model was asked to act outside dry-run, or the model spec
-/// can never work (a vendor with no model, public #2487).
+/// can never work (a vendor with no model, public #2487), or every item of
+/// a checklist is already checked (public #3591).
 /// Push-to-talk failures end the run too: nothing was transcribed, so no task will come.
-const REFUSED_REQUEST: [&str; 6] = [
+const REFUSED_REQUEST: [&str; 7] = [
     "missing_key",
     "dry_run_only",
     "bad_config",
+    "nothing_to_do",
     "audio",
     "audio_empty",
     "audio_busy",
@@ -1786,6 +1788,45 @@ mod tests {
             run(&with(&[(2, "active", "user"), (2, "done", "user")]), &slow).0,
             Ok(())
         );
+    }
+
+    #[test]
+    fn an_all_checked_list_ends_at_once_and_other_errors_still_wait() {
+        // public #3591: every item of the checklist was already checked, so no
+        // task will ever start. The brain says so with `nothing_to_do`; a
+        // generic `bad_event` still waits for the task as before.
+        use crate::protocol::{encode, ev};
+        use crate::transport::mem_pair;
+        use serde_json::json;
+
+        let all_checked = "nothing to do: every task in the list is already checked off";
+        let cases = [
+            ("nothing_to_do", all_checked, Err(all_checked.to_string())),
+            (
+                "bad_event",
+                "Invalid event or busy session",
+                Err(TASK_TIMEOUT.to_string()),
+            ),
+        ];
+        for (code, message, expected) in cases {
+            let (transport, mut brain) = mem_pair();
+            let mut c = Client::new(
+                ClientConfig::new("freefall-windows/0.2"),
+                transport,
+                fakes::backends(None).0,
+            );
+            let created = json!({"session": "s_1", "brain": "test"});
+            brain
+                .send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created))
+                .unwrap();
+            c.start(Duration::from_secs(1)).unwrap();
+            let error = json!({"code": code, "message": message});
+            brain.send_text(encode(ev::ERROR, Some("s_1"), 1.0, 2, &error)).unwrap();
+            let budget = Duration::from_secs(30);
+            let mut clock = [0, 0, 0, 0].into_iter().map(Duration::from_secs);
+            let outcome = wait_for_task(&mut c, budget, || clock.next().unwrap_or(budget), &mut |_| {}, false);
+            assert_eq!(outcome, expected, "{code}");
+        }
     }
 
     #[test]

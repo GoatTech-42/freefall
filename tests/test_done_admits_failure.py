@@ -13,6 +13,7 @@ dry-run backend.
 """
 
 import asyncio
+import json
 
 import pytest
 
@@ -34,9 +35,34 @@ from test_brain import _screen_moves_after_each_action, make
         ("I can't reach that site from here", None),
         ("Saved notes.md; I can't see any other TODO lines", None),
         ("Dismissed the 'Could not connect to server' alert", None),
+        ("Dismissed the 'Couldn't connect to server' alert", None),
+        ('Dismissed the "Couldn\'t connect to server" alert', None),
+        ("Dismissed the ‘Couldn’t connect to server’ alert", None),
+        ("Dismissed the 'Couldn’t connect to server' alert", None),
+        ("Dismissed the ‘Couldn't connect to server’ alert", None),
+        ("Dismissed the 'Can't save: failed to connect to server' alert", None),
+        ("Dismissed the 'Wasn't able to connect' alert", None),
+        ("Dismissed the 'Weren't able to sync' alert", None),
+        ("Dismissed the 'Didn't manage to load' alert", None),
+        ("Dismissed the 'Couldn't connect: server wasn't able to respond' alert", None),
         ('Searched for "unable to connect" in the log', None),
         ("Closed the “Failed to load” banner", None),
         ("Couldn't find 'Budget' in the list", "Couldn't"),
+        ("I couldn't dismiss the connection error alert", "couldn't"),
+        ("I couldn’t dismiss the connection error alert", "couldn’t"),
+        ("Dismissed the 'Couldn't connect' alert, but I couldn't save the draft", "couldn't"),
+        ("Dismissed the ‘Couldn’t connect’ alert, but I couldn’t save the draft", "couldn’t"),
+        ("I couldn't dismiss the 'Couldn't connect' alert", "couldn't"),
+        # Unbalanced or adversarial quotes must not swallow real failures.
+        ("Dismissed the 'Couldn't connect to server alert", "Couldn't"),
+        ("Dismissed the ‘Couldn’t connect to server alert", "Couldn’t"),
+        ("Dismissed the 'alert; I couldn't save the draft", "couldn't"),
+        ("Dismissed the ‘alert; I couldn’t save the draft", "couldn’t"),
+        ("Dismissed the 'alert; I couldn't save 'draft'", "couldn't"),
+        ("Dismissed the ‘alert; I couldn’t save ‘draft’", "couldn’t"),
+        ("Dismissed the “alert; I couldn't save “draft”", "couldn't"),
+        ("Clicked 'alert and I couldn't dismiss 'Couldn't connect'", "couldn't"),
+        ("Dismissed 'alert\nI couldn't save it'", "couldn't"),
         # real-052: four mugs in the cart, and this passed as done.
         (
             "Stopped: the page shows 'Added. Count: 4', so blue mugs were already added to the cart in earlier "
@@ -71,6 +97,8 @@ def test_a_long_run_of_spaces_in_a_summary_is_read_at_once():
 
     t0 = time.perf_counter()
     assert admits_failure("saved" + " " * 20000 + "x", "save it") is None
+    assert admits_failure("'" + "a'a" * 10000, "save it") is None
+    assert admits_failure(" ‘a" * 10000, "save it") is None
     assert time.perf_counter() - t0 < 0.05
 
 
@@ -177,3 +205,36 @@ def test_an_answer_after_the_send_back_counts_as_something_run():
         ["click 10 10\n", failed, 'answer "12 unread"\ndone "Answered"\n'], task="how many unread mails are there?"
     )
     assert result.error != loop.REWORDED_DONE_ERROR, result
+
+
+@pytest.mark.parametrize(
+    "summary",
+    [
+        "Dismissed the 'Couldn't connect to server' alert",
+        "Dismissed the ‘Couldn’t connect to server’ alert",
+        "Dismissed the 'Can't save: failed to connect' alert",
+    ],
+)
+def test_a_done_quoting_an_alert_with_a_contraction_finishes_without_retry(summary):
+    # Public #3593: an intra-word apostrophe inside single quotes is screen text,
+    # not the planner admitting failure.
+    lines = ["click 10 10\n", "done " + json.dumps(summary, ensure_ascii=False) + "\n"]
+    result, provider, events = _run_lines(lines, task="Dismiss the connection error alert")
+    assert result.status == "done", result
+    assert len(provider.calls) == 2
+    assert sum(k == "done_sent_back" for k, _ in events) == 0
+
+
+@pytest.mark.parametrize(
+    "summary",
+    [
+        "I couldn't dismiss the connection error alert",
+        "Dismissed the 'alert; I couldn't dismiss the connection error alert",
+    ],
+)
+def test_unquoted_or_unbalanced_contraction_failure_still_sends_back(summary):
+    lines = ["click 10 10\n", "done " + json.dumps(summary, ensure_ascii=False) + "\n"]
+    result, provider, events = _run_lines(lines, task="Dismiss the connection error alert")
+    assert result.status == "unverified", result
+    assert len(provider.calls) == 3
+    assert sum(k == "done_sent_back" for k, _ in events) == 1

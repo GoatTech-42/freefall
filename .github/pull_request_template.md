@@ -1,6 +1,6 @@
 <!--
-We review PRs that show their work and move the project forward: real bugs with
-a repro, measured speed or accuracy gains, and safety fixes. Fill in every
+We review high-impact contributions that fix core bottlenecks in reliability,
+speed, safety or task completion. Please skip small tweaks. Fill in every
 section below; a check reads them when you open or edit this PR. The full rules
 are in CONTRIBUTING.md under "What a PR needs". Remove keys and personal data
 from everything you paste.
@@ -14,9 +14,10 @@ from everything you paste.
 
 ## Demo video
 
-<!-- A link to a short recording showing the problem, your fix working, and the tests:
-     YouTube, Loom or Vimeo, a video dragged into this description, or a link to an
-     .mp4, .mov or .webm file. You or your agent can record it. -->
+<!-- Every code or behavior change requires a real demo video. Link a Loom or
+     upload a screen recording directly to GitHub. Show the same task end to end
+     before and after the change, then show the tests. For a backend fix, record
+     the commands and results. Screenshots, GIFs and logs alone do not count. -->
 
 ## Before and after proof
 

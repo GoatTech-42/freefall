@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import stat
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -271,10 +272,34 @@ def test_smoke_refuses_off_the_test_vm(tmp_path):
     assert not list(tmp_path.iterdir())
 
 
-def fake_screencapture(tmp_path, body: bytes, on: str = "sigint") -> str:
+READY = "fake-sc.ready"
+READY_WAIT_S = 10.0
+
+
+def ready_sleep(tmp_path, rec):
+    """The recorder's start-wait sleep, held until the fake's SIGINT handler is in
+    (it creates READY), at most READY_WAIT_S: a SIGINT sent earlier kills the fake
+    before it writes its file (#3597). The case's start_wall is stamped after it."""
+
+    def sleep(seconds: float) -> None:
+        t0 = time.monotonic()
+        while not (tmp_path / READY).exists():
+            if rec._proc.poll() is not None:
+                pytest.fail(f"the fake recorder exited (rc {rec._proc.returncode}) before it was ready")
+            if time.monotonic() - t0 > READY_WAIT_S:
+                rec._proc.kill()
+                pytest.fail(f"the fake recorder was not ready in {READY_WAIT_S:g} s")
+            time.sleep(0.01)
+        time.sleep(seconds)
+
+    return sleep
+
+
+def fake_screencapture(tmp_path, body: bytes, on: str = "sigint", slow_start: float = 0.0) -> str:
     """A stand-in for screencapture -v: records until SIGINT (or, with on="key",
     until a line on stdin), then writes its .mov: the real one writes its file
-    only at the end."""
+    only at the end. slow_start: seconds it takes before its SIGINT handler is in.
+    Once the handler is in, the SIGINT fake creates READY: see ready_sleep()."""
     t = tmp_path / "fake-sc.body"
     t.write_bytes(body)
     write = f"open(sys.argv[-1], 'wb').write(open({str(t)!r}, 'rb').read())"
@@ -285,7 +310,9 @@ def fake_screencapture(tmp_path, body: bytes, on: str = "sigint") -> str:
         code = (
             "import signal, sys, time\n"
             f"def done(*a):\n    {write}\n    sys.exit(0)\n"
+            f"time.sleep({slow_start!r})\n"
             "signal.signal(signal.SIGINT, done)\n"
+            f"open({str(tmp_path / READY)!r}, 'w').close()\n"
             "while True:\n    time.sleep(0.02)\n"
         )
     p.write_text(f"#!{sys.executable}\n" + code)
@@ -293,10 +320,17 @@ def fake_screencapture(tmp_path, body: bytes, on: str = "sigint") -> str:
     return str(p)
 
 
+# A fake that starts slower than the recorder's 1 s start wait (#3597).
+slow_starts = pytest.mark.parametrize("slow_start", [0.0, 1.5], ids=["ready", "slow-start"])
+
+
 @posix_only
-def test_screencapture_is_stopped_by_sigint_and_its_mov_kept_as_mp4(tmp_path):
+@slow_starts
+def test_screencapture_is_stopped_by_sigint_and_its_mov_kept_as_mp4(tmp_path, slow_start):
     body = mov_bytes(1, 300, 600)
-    rec = video.Recorder(tmp_path / "v", tool="screencapture", path=fake_screencapture(tmp_path, body))
+    path = fake_screencapture(tmp_path, body, slow_start=slow_start)
+    rec = video.Recorder(tmp_path / "v", tool="screencapture", path=path)
+    rec.sleep = ready_sleep(tmp_path, rec)
     rec.start({"id": "c"})
     side = rec.stop()
     assert side["error"] is None and side["fps"] is None and side["void"] is False
@@ -305,10 +339,13 @@ def test_screencapture_is_stopped_by_sigint_and_its_mov_kept_as_mp4(tmp_path):
 
 
 @posix_only
-def test_a_video_that_lost_its_tail_is_marked_void_not_passed_off(tmp_path):
+@slow_starts
+def test_a_video_that_lost_its_tail_is_marked_void_not_passed_off(tmp_path, slow_start):
     # a test Mac, 26 Dec: calendar-001-open ran 5.38 s and its screencapture video kept 1 frame.
     body = mov_bytes(1, 7, 600)
-    rec = video.Recorder(tmp_path / "v", tool="screencapture", path=fake_screencapture(tmp_path, body))
+    path = fake_screencapture(tmp_path, body, slow_start=slow_start)
+    rec = video.Recorder(tmp_path / "v", tool="screencapture", path=path)
+    rec.sleep = ready_sleep(tmp_path, rec)
     rec.start({"id": "calendar-001-open"})
     rec._side["start_wall"] -= 5.38  # the case ran 5.38 s
     side = rec.stop()

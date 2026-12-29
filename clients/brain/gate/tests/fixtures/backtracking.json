@@ -222,7 +222,13 @@
   "c­all ",
   "­",
   "then ",
-  "$((echo x); "
+  "$((echo x); ",
+  "sh$(",
+  "sh $(",
+  "eval $(x ",
+  "$($($(sh ",
+  "python3 <(",
+  "node -e $("
  ],
  "sizes": [
   10,

@@ -165,7 +165,106 @@ def test_scrubbed_console_passes_text_on_without_values():
     inner = io.StringIO()
     out = typed_text.ScrubbedStream(inner)
     out.write(f'cmd 1.1  type "{PLAIN}"\n')
-    assert inner.getvalue() == "cmd 1.1  type [typed 24 chars: text]\n" and out.getvalue() == inner.getvalue()
+    out.writelines([f'cmd 1.2  type "{PASSWORD}"\n', "done\n"])
+    assert inner.getvalue() == "cmd 1.1  type [typed 24 chars: text]\ncmd 1.2  type [typed 17 chars: text]\ndone\n"
+    assert out.getvalue() == inner.getvalue()
+
+
+def test_multiple_type_lines_and_quoted_confirm_summaries_never_leak():
+    s = typed_text.scrub
+    typed_text.remember(PASSWORD, "password")
+    # A second type/write on the same line (different quotes, same quotes, or unterminated) never leaks.
+    assert (
+        s(f"expected type 'str': type \"{PASSWORD}\"")
+        == "expected type [typed 3 chars: text]: type [typed 17 chars: password]"
+    )
+    assert s("write \"hi\" then type 'hunter2'") == "write [typed 2 chars: text] then type [typed 7 chars: text]"
+    # A value runs at least to the last closing quote on the line, as the
+    # parser reads a command line: what lies between two quotes is hidden,
+    # with the strongest kind of the values in it.
+    assert s(f'type "user" (ok); type "{PASSWORD}" (ok)') == "type [typed 35 chars: password] (ok)"
+    assert s('type "a"; type "hunter2') == "type [typed 17 chars: text]"
+    assert s('type "a" (field "X"); type "hunter2') == "type [typed 29 chars: text]"
+    # A confirmation summary that quotes the target field name is hidden to that quote.
+    assert (
+        s(f'type #2 "{CARD}" (always asks: payment: field "Card number")') == "type #2 [typed 62 chars: card number])"
+    )
+    assert s(f'type "{PASSWORD}" (always asks: credentials: field "Password")') == "type [typed 61 chars: password])"
+    # Unescaped inner quotes fail closed: nothing after an inner quote leaks,
+    # even when punctuation, parentheses, or a nested `type` appear inside.
+    for raw, secret_word in [
+        ('type "Tr0ub4"dor"', "dor"),
+        ('type "foo" bar"', "bar"),
+        ('type "foo" "bar"', "bar"),
+        ('type "Tr0ub4"dor', "dor"),
+        ('type "alice", "Tr0ub4dor&3"', "Tr0ub4dor"),
+        ('type "Dell 27" (4K) and Dell 32" (8K), gate code 4417"', "4417"),
+        ('type "The "big" hunter2: type "yes" ok"', "hunter2"),
+        ('type "foo" (ok), "Tr0ub4dor&3"', "Tr0ub4dor"),
+        ('type "foo" (ok), "Tr0ub4dor&3" (bar)', "Tr0ub4dor"),
+        ('type "foo" (ok) hunter2: type "yes"', "hunter2"),
+        ('type "foo": type \'bar\' secret"', "secret"),
+        ('type "foo" (always asks: credentials: field "secret")"', "secret"),
+    ]:
+        out = s(raw)
+        assert secret_word not in out and "foo" not in out and "alice" not in out, (raw, out)
+    # Backtick-quoted values keep backslashes literal (neither unescaped nor escaping closing backtick).
+    assert s(r"type `a\nb`") == "type [typed 4 chars: text]"
+    assert s(r"type `C:\temp\` (ok)") == "type [typed 8 chars: text] (ok)"
+    # Nested `type` text inside a quoted value stays one scrubbed value.
+    assert s("""type "please type 'hi'" """) == "type [typed 16 chars: text] "
+
+
+def test_escaped_and_multiline_typed_values_keep_kind_and_never_leak():
+    from freefall.commands import parse_line
+
+    secret = 'Tr0ub4"dor\n3'
+    cmd = parse_line(f"type {json.dumps(secret)}")
+    typed_text.remember(secret, "password")
+    # Command line with escapes keeps the unescaped length (12) and password kind.
+    assert typed_text.scrub(cmd.raw) == "type [typed 12 chars: password]"
+    assert (
+        typed_text.scrub(f'{cmd.raw} (always asks: credentials: field "Password")')
+        == "type [typed 56 chars: password])"
+    )
+    # JSON-escaped and command-escaped forms of remembered values never leak outside type lines either.
+    dumped = json.dumps({"s": secret})
+    assert secret not in typed_text.scrub(dumped)
+    assert json.dumps(secret)[1:-1] not in typed_text.scrub(dumped)
+    assert typed_text.scrub(dumped) == '{"s": "[typed 12 chars: password]"}'
+    assert typed_text.scrub(f'done "typed {json.dumps(secret)[1:-1]}"') == 'done "typed [typed 12 chars: password]"'
+    # Non-ASCII remembered values are also scrubbed in ASCII-escaped JSON.
+    uni = "café-secret"
+    typed_text.remember(uni, "credential")
+    assert typed_text.scrub(json.dumps({"s": uni})) == '{"s": "[typed 11 chars: credential]"}'
+
+
+# Each value is hidden at least to the last closing quote on its line; an
+# escape-aware split never shows what lies before that quote.
+def test_last_quote_rule_stray_text_after_the_first_closing_quote():
+    s = typed_text.scrub
+    line = 'write "Zq7secretA"; Kp4secretB\\"Zq7secretAKp4secretB'
+    assert s(line) == "write [typed 24 chars: text]Zq7secretAKp4secretB"
+    typed_text.remember("Kp4secretB", "password")
+    assert s(line) == "write [typed 24 chars: text]Zq7secretA[typed 10 chars: password]"
+
+
+def test_last_quote_rule_known_suffix_ending_the_line():
+    line = 'write "\',Wx9secretC (always asks: credentials: field " (field "Zq7secretAKp4secretB")'
+    assert typed_text.scrub(line) == "write [typed 76 chars: text])"
+    typed_text.remember("Kp4secretB", "password")
+    assert typed_text.scrub(line) == "write [typed 76 chars: text])"
+
+
+def test_last_quote_rule_whole_value_with_escaped_and_inner_quotes():
+    for remembered in (False, True):
+        if remembered:
+            typed_text.remember("Kp4secretB", "password")
+        for line in (
+            'type "\\""; Kp4secretBKp4secretB and type \'\\"',
+            "type '\\''; Kp4secretBKp4secretB and type \"\\'",
+        ):
+            assert typed_text.scrub(line) == "type [typed 36 chars: text]", line
 
 
 def test_recovery_hint_tells_the_planner_how_to_type_into_a_password_field():

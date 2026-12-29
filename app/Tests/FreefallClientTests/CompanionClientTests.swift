@@ -98,6 +98,43 @@ final class FakeInputs: AudioInputListing {
         #expect(pb.items.count == 1)
     }
 
+    /// Public #3574: Insert waits for focus to go back before it is sent.
+    /// Stop (or Esc twice) in that wait drops it, even when input resumes
+    /// before the wait ends; the next click still inserts.
+    @MainActor @Test(arguments: [false, true])
+    func stopCancelsDelayedInsert(doubleEscape: Bool) {
+        let s = ClientSession(config: SessionConfig())
+        var sent: [Envelope] = []
+        s.connection.sentTap = { sent.append($0) }
+        let old = s.prepareInsert("Old")
+        if doubleEscape { s.userInput(.killAll) } else { s.userStop() }
+        s.resumeInput()
+        #expect(old() == nil)
+        #expect(!s.insertPending && sent.map(\.type) == [EventType.inputNack])
+        let fresh = s.prepareInsert("Fresh")
+        #expect(fresh() == true)
+        #expect(sent.map(\.type) == [EventType.inputNack, EventType.answerInsert])
+        #expect(sent.last?.data["text"]?.string == "Fresh")
+    }
+
+    /// Only the user's stop drops a waiting Insert: the brain's resting
+    /// "Listening", its "Paused" and a user-input interrupt do not.
+    @MainActor @Test func onlyTheUsersStopDropsADelayedInsert() {
+        let s = ClientSession(config: SessionConfig())
+        var sent: [Envelope] = []
+        s.connection.sentTap = { sent.append($0) }
+        let insert = s.prepareInsert("Meet at 3 pm.")
+        s.handle(Envelope(type: EventType.labelUpdated, ts: 0, data: ["label": .string("Listening")]))
+        s.handle(Envelope(type: EventType.labelUpdated, ts: 0, data: ["label": .string("Paused")]))
+        s.userInput(.interrupt)
+        #expect(insert() == true)
+        #expect(sent.last?.type == EventType.answerInsert)
+        // A closed session sends nothing.
+        let late = s.prepareInsert("Later")
+        s.close()
+        #expect(late() == nil)
+    }
+
     @Test func insertGoesToTheBrainThenRunsInTheDryRunExecutor() async throws {
         var config = SessionConfig()
         config.mode = .dryRun

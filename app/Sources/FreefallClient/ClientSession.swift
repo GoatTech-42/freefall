@@ -170,7 +170,20 @@ public final class ClientSession {
         set { generationLock.withLock { _generation = newValue } }
     }
     private var _generation = UUID()
+    /// Names the on-device transcription that may still finish. Stop, double
+    /// Esc, closing, the brain's "Paused" and a new push to talk change it, so
+    /// a transcript Apple hands back after any of them is dropped: it neither
+    /// sends text nor resumes input nor shows an error. Read off the main
+    /// thread while Apple's recognizer runs, so it shares the lock.
+    private var speechTurn: UUID {
+        get { generationLock.withLock { _speechTurn } }
+        set { generationLock.withLock { _speechTurn = newValue } }
+    }
+    private var _speechTurn = UUID()
     private let generationLock = NSLock()
+
+    /// Drop the on-device transcription in flight, if any.
+    private func cancelOnDeviceSpeech() { speechTurn = UUID() }
 
     func backend(for command: WireCommand) -> Executor? {
         guard !stopped else { return nil }
@@ -182,6 +195,11 @@ public final class ClientSession {
 
     var queue: [WireCommand] = []
     var inFlight: WireCommand?
+    /// The `wait` line being waited on (its cmd_id), while it is `inFlight`.
+    var waitingOn: String?
+    /// A `wait` is the line in flight: the state timer reports, focus read
+    /// included, though the session stays busy (public #3589).
+    var waitInFlight: Bool { waitingOn != nil && inFlight?.cmd_id == waitingOn }
     /// Input this session started and has not finished: a command queued or
     /// running, or a key or mouse button still held. Stop clears all of it.
     public var inputUnfinished: Bool { inFlight != nil || !queue.isEmpty || !executor.held.isEmpty }
@@ -250,6 +268,9 @@ public final class ClientSession {
     /// after the gate read it (`FocusGuard`). The reader is replaced in tests.
     var focusGuard = FocusGuard<AXContainer>()
     var readFocusContainer: (NSRunningApplication?) -> AXContainer? = { AXSearch.focusContainer(of: $0) }
+    /// Whether the state timer may read focus (the Accessibility grant).
+    /// Replaceable in tests, where the test runner has no grant.
+    var axTrusted: () -> Bool = { AXPermission.trusted }
     /// The focused pop-up button's container while keys go to its open menu
     /// (`FocusGuard.allows(opener:)`). Replaceable in tests.
     var readFocusOpener: (NSRunningApplication?) -> AXContainer? = { AXSearch.focusOpener(of: $0) }
@@ -494,6 +515,7 @@ public final class ClientSession {
     public func close() {
         stopped = true
         closed = true
+        cancelOnDeviceSpeech()
         connection.onEvent = nil
         connection.onOpen = nil
         connection.onClose = nil
@@ -917,20 +939,25 @@ public final class ClientSession {
     /// Apple's on-device speech tries the copy kept on this Mac. The text goes
     /// to the brain like a typed request; when nothing on this Mac can
     /// transcribe it, the brain's message (which says what to set up) shows.
-    func transcribeOnDevice(_ pcm: Data, after e: ErrorEvent) async {
+    /// `turn` is the `speechTurn` this recording started under; once it changed,
+    /// the work stops where it is and nothing reaches the brain or the screen.
+    func transcribeOnDevice(_ pcm: Data, after e: ErrorEvent, turn: UUID) async {
+        guard speechTurn == turn else { return }
         let recognizer = config.onDeviceSpeech
         let locale = config.speechLocale
         let choice = await SpeechFallback.choose(brainAsked: e.speech_fallback == true, recognizer: recognizer,
                                                  locale: locale, hasAudio: !pcm.isEmpty)
+        guard speechTurn == turn else { return }  // stopped while asking for permission: Apple never hears it
         var text: String?
         if choice == .appleOnDevice, let recognizer {
             text = try? await recognizer.transcribe(pcm, locale: locale)
         }
         let heard = text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        await MainActor.run { self.finishOnDevice(heard, after: e) }
+        await MainActor.run { self.finishOnDevice(heard, after: e, turn: turn) }
     }
 
-    func finishOnDevice(_ text: String, after e: ErrorEvent) {
+    func finishOnDevice(_ text: String, after e: ErrorEvent, turn: UUID) {
+        guard speechTurn == turn, !stopped else { return }
         guard !text.isEmpty else {
             overlay?.model.showError(CompanionNotice.error(code: e.code, message: e.message).short)
             events.error(e)
@@ -949,6 +976,7 @@ public final class ClientSession {
 
     /// Push to talk pressed (not Live, which streams continuously).
     public func beginTalk() {
+        cancelOnDeviceSpeech()  // the new recording replaces one still being transcribed
         talk.begin(keeping: config.onDeviceSpeech != nil)
     }
 
@@ -966,6 +994,23 @@ public final class ClientSession {
     /// Planner context from the local memory ("" clears it on the brain).
     public func setMemory(_ text: String) {
         send(EventType.memorySet, ["text": text.prefixScalars(WireLimits.memoryChars)])  // the brain refuses longer
+    }
+
+    /// Esc twice and Stop, counted. An Insert waits for focus to go back to
+    /// the user's app before it is sent; a stop in that wait drops it, even
+    /// when something resumes input before the wait ends (public #3574).
+    private(set) var stops = 0
+
+    /// Take this at the Insert click and run it once focus is back: nil (and
+    /// nothing sent) when the user stopped since or the session closed,
+    /// otherwise `insertAnswer`. The brain's own "Paused" or "Listening"
+    /// does not drop it: only the user's stop does.
+    public func prepareInsert(_ text: String) -> () -> Bool? {
+        let ticket = stops
+        return { [weak self] in
+            guard let self, !self.closed, self.stops == ticket else { return nil }
+            return self.insertAnswer(text)
+        }
     }
 
     /// Ask the brain to type `text` into the focused field. It runs as a
@@ -1763,7 +1808,11 @@ public final class ClientSession {
         guard mayTalk else { return }
         let front = Apps.frontmost
         let p = Displays.pointer
-        guard !busy || force else { return }
+        // Busy: no report, except during a `wait`. A new window that takes
+        // focus then (press cmd+n, wait, type) is read and reported, so the
+        // reads before the next frame name it (public #3589). Private mode
+        // with no process bound still reads no focus, as below.
+        guard !busy || force || waitInFlight else { return }
         let unbound = privateUnbound
         let byName = processByName
         let targetPID = unbound ? nil : config.targetApp.flatMap { t in capturer?.bound?.pid ?? byName(t) }
@@ -1780,7 +1829,7 @@ public final class ClientSession {
         // a new front app still carries this read of the app before.
         if unbound {
             lastFocus = nil  // the focus of a process no longer (or not yet) shared
-        } else if AXPermission.trusted, !readingFocus {
+        } else if axTrusted(), !readingFocus {
             readingFocus = true
             let app = appForAX(config.targetApp, capturer?.bound)
             let after = lastRanCmd
@@ -1855,6 +1904,9 @@ public final class ClientSession {
                     takeoverPending = false
                     halt(nack: nil)
                 }
+                // "Paused" ends the turn; "Listening" is only the resting label
+                // and leaves a transcription in flight alone.
+                if l.label == "Paused" { cancelOnDeviceSpeech() }
                 // The brain's "Paused" answering the user's stop keeps "Stopped" on screen.
                 if !(stopped && l.label == "Paused") {
                     overlay?.model.setLabel(Self.shownLabel(l.label, microphoneOpen: microphoneCapturing), detail: l.detail)
@@ -1932,8 +1984,13 @@ public final class ClientSession {
             if let e = try? env.payload(ErrorEvent.self) {
                 if e.code == "audio", e.speech_fallback == true, config.onDeviceSpeech != nil {
                     let pcm = talk.take()
+                    // A failed recording the user has since stopped is stale,
+                    // whether or not a copy was kept: it neither runs nor shows.
+                    if stopped { return }
                     if !pcm.isEmpty {
-                        Task { await self.transcribeOnDevice(pcm, after: e) }
+                        let turn = UUID()
+                        speechTurn = turn
+                        Task { [weak self] in await self?.transcribeOnDevice(pcm, after: e, turn: turn) }
                         return
                     }
                 }
@@ -2253,6 +2310,7 @@ public final class ClientSession {
         }
         // Never block the serial input queue (and therefore Stop) on a wait.
         if case .wait(let ms) = command {
+            waitingOn = cmd.cmd_id
             DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(ms)) { [weak self] in
                 guard let self, self.generation == ticket else { return }
                 self.finish(cmd, ExecOutcome(ok: true, via: "noop", postedAt: self.clock.now()))
@@ -2563,6 +2621,7 @@ public final class ClientSession {
     func finish(_ cmd: WireCommand, _ out: ExecOutcome) {
         guard inFlight?.cmd_id == cmd.cmd_id else { return }  // NACKed meanwhile
         inFlight = nil
+        waitingOn = nil
         busy = !queue.isEmpty
         lastRanCmd = cmd.cmd_id
         lastFinishedAt = clock.now()
@@ -2596,6 +2655,7 @@ public final class ClientSession {
     /// screen. The brain answers the nack with "Paused", or with nothing when
     /// a touch already paused the task, so the client says it.
     public func userStop() {
+        stops += 1
         halt(nack: .escape)
         stopped = true
         overlay?.model.set(state: .paused, text: Self.stoppedLabel)
@@ -2614,8 +2674,10 @@ public final class ClientSession {
         if scope == .escape {
             voice?.flush()
             escapePressed()
+            cancelOnDeviceSpeech()
         }
         inFlight = nil
+        waitingOn = nil
         busy = false
         // finish() is dropped once the generation changes: a pill parked for
         // the stopped command must not stay in its corner.

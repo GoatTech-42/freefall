@@ -140,6 +140,21 @@ def test_two_turns_of_only_that_open_end_as_stuck_with_the_app_named(monkeypatch
 
 
 @pytest.mark.parametrize(
+    ("asked", "app", "rows"),
+    [
+        ("Calculator", "Rechner", (3, 5, 7)),  # a German Mac: the table has the localized name
+        ("Notes", "Notes", (3,)),  # too few rows to prove a window
+    ],
+)
+def test_an_open_that_cannot_be_matched_to_the_front_app_still_ends_as_stuck(monkeypatch, asked, app, rows):
+    # The open runs, the app redraws, and the changed frame reset the repeat guard.
+    result, lines, _ = run(
+        monkeypatch, [[f'open "{asked}"']], app=app, rows=rows, moving=True, max_turns=8, task=f"open {asked}"
+    )
+    assert result.status == "stuck" and len(lines) == 2
+
+
+@pytest.mark.parametrize(
     "turn, app, rows",
     [
         (['open "Documents"'], "Finder", (3, 5, 7)),  # a folder opens in Finder: never skipped

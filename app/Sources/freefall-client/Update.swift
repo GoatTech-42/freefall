@@ -42,6 +42,10 @@ enum UpdateCommand {
             guard case .available(let offer) = checked else { report("check", checked, t); exit(1) }
             emit(["step": "check", "ms": ms(t), "status": "available", "version": offer.version, "current": version])
             guard confirm.contains("download") else { emit(["step": "download", "status": "waiting for the user"]); exit(1) }
+            if let problem = UpdateInstall.locationProblem(runningApp: app) {
+                emit(["step": "download", "ms": 0, "status": "error", "error": problem.message])
+                exit(1)
+            }
             t = Date()
             let got = r.download(current: version, to: installer.updatesDir.path)
             guard case .downloaded(let file) = got, let path = file.path else { report("download", got, t); exit(1) }

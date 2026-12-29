@@ -73,7 +73,9 @@ def test_addressed_to_agent_follows_imperative_words():
 def test_other_predicates_have_fixed_answers():
     replan = Question("needs_replan", "predicate", "Did the screen change?")
     other = Question("step_done", "predicate", "Is it done?")
-    assert [a.probability for a in decide(replan, other)] == [0.1, 0.5]
+    # step_done: no verdict, the local checker never reads the screenshot
+    # (its old 0.5 met done_threshold, so every done passed).
+    assert [a.probability for a in decide(replan, other)] == [0.1, None]
 
 
 def test_choice_prefers_the_option_sharing_most_words():

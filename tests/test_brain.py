@@ -597,6 +597,130 @@ def _clicks(backend):
     return sum(e.kind == "mouse_down" for e in backend.posted)
 
 
+def _finish_speaking_during_check(scripts, final, max_turns=2, scores=(0.95,), during="step_done", then=None):
+    pending = list(scores)
+
+    class VoiceDecider(FakeDecider):
+        async def decide(self, questions, **kwargs):
+            name = questions[0].name
+            if name == during and len(pending) <= 1 and brain.task_from_partial:
+                await asyncio.sleep(0)  # let the overlapping planner start
+                brain.add_utterance(final)
+                if then is not None:
+                    then(brain)
+            if name == "step_done":
+                score = pending.pop(0)
+                if score is None:
+                    return []  # no verdict, not a transient failure the checker can retry
+                self.answers["step_done"] = score
+            return await super().decide(questions, **kwargs)
+
+    decider = VoiceDecider({"risk": 0})
+    brain, provider, backend, _ = _live(scripts, decider=decider, max_turns=max_turns)
+    _screen_moves_after_each_action(brain)
+    brain.task_from_partial = True
+    result = asyncio.run(brain.run("Find the travel folder"))
+    assert brain.transcript == [final]
+    return result, provider, backend
+
+
+@pytest.mark.parametrize("score", [0.95, 0.1, None])
+def test_final_transcript_replaces_the_held_turn_during_early_check(score):
+    final = "Find the travel folder and sort it by date"
+    scripts = ["click 10 10\n", "click 20 20\n", 'say "Which order?"\n']
+    result, provider, backend = _finish_speaking_during_check(scripts, final, scores=(score,))
+    assert _clicks(backend) == 1
+    assert result.status == "asked" and result.turns == 2
+    context = provider.calls[-1]["messages"][1].content
+    assert final in context and "click 10 10" in context
+
+
+def test_replanning_after_a_voice_correction_clears_the_previous_score():
+    scripts = ['type "travel"\ndone "Found it"\n', "click 20 20\n", 'say "Which order?"\n']
+    final = "Find the travel folder and sort it by date"
+    result, _, backend = _finish_speaking_during_check(scripts, final, scores=(0.1, 0.95))
+    assert result.status == "asked" and result.verified_p is None
+    assert not _clicks(backend)
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_voice_replan_keeps_only_a_current_inspect_crop(changed):
+    from test_server import HEADER, frame
+
+    scripts = ['type "travel"\ninspect 1 2 20 20\n', "click 20 20\n", 'say "Which order?"\n']
+    brain, provider, backend, _ = _live(scripts, max_turns=2)
+    brain.task_from_partial = True
+    brain.ring.push(Frame(frame()[HEADER.size :], 128, 96, brain.clock.now()))
+    stream = provider.stream
+
+    async def finish_speaking(*args, **kwargs):
+        async for chunk in stream(*args, **kwargs):
+            yield chunk
+        if len(provider.calls) == 2:
+            if changed:
+                brain.ring.push(Frame(frame(color="black")[HEADER.size :], 128, 96, brain.clock.now()))
+            brain.add_utterance("Find the travel folder and sort it by date")
+
+    provider.stream = finish_speaking
+    result = asyncio.run(brain.run("Find the travel folder"))
+    assert result.status == "asked" and not _clicks(backend)
+    assert provider.calls[1]["images"] == 2
+    assert provider.calls[2]["images"] == (1 if changed else 2)
+    assert provider.calls[2]["messages"][1].content.count("shows inspect") == (0 if changed else 1)
+
+
+def test_voice_correction_does_not_retry_a_missing_final_verdict():
+    final = "Find the travel folder and sort it by date"
+    result, provider, _ = _finish_speaking_during_check('done "Found it"\n', final, scores=(None,))
+    assert result.status == "unverified" and "no verdict" in result.error
+    assert len(provider.calls) == 1
+
+
+@pytest.mark.parametrize("during", ["step_done", "setting_task"])
+def test_final_transcript_during_done_check_gives_the_planner_the_full_request(during):
+    final = "Find the travel folder and sort it by date"
+    scripts = ['done "Found the folder"\n', 'say "Which order?"\n']
+    result, provider, _ = _finish_speaking_during_check(scripts, final, during=during)
+    assert result.status == "asked" and result.verified_p is None
+    assert final in provider.calls[-1]["messages"][1].content
+
+
+@pytest.mark.parametrize("scripts", [["click 10 10\n", "click 20 20\n"], ['done "Found the folder"\n']])
+def test_a_stop_with_the_final_transcript_still_stops_the_run(scripts):
+    """Esc twice while step_done judged the partial request: stopped, not planned again."""
+    final = "Find the travel folder and sort it by date"
+    stop = lambda brain: brain.killswitch.trigger("Esc twice")  # noqa: E731
+    result, provider, backend = _finish_speaking_during_check(scripts, final, then=stop)
+    assert result.status == "stopped" and result.verified_p is None
+    assert _clicks(backend) == (1 if len(scripts) == 2 else 0)
+    assert len(provider.calls) == len(scripts)
+
+
+def test_a_user_interrupt_with_the_final_transcript_still_interrupts():
+    """The user taking over during the early check: the held click never runs,
+    the interrupt is handled, and the next plan sees the full request."""
+    final = "Find the travel folder and sort it by date"
+    scripts = ["click 10 10\n", "click 20 20\n", 'say "Which order?"\n']
+    seen = []
+
+    def takeover(brain):
+        brain.interrupt("user input")
+        seen.append(brain.interrupted.is_set())
+
+    result, provider, backend = _finish_speaking_during_check(scripts, final, then=takeover)
+    assert seen == [True] and _clicks(backend) == 1
+    assert result.status == "asked"
+    assert final in provider.calls[-1]["messages"][1].content
+
+
+def test_last_turn_verdict_only_counts_if_the_request_still_matches():
+    script = 'done "Found the folder"\n'
+    result, *_ = _finish_speaking_during_check(script, "Find the travel folder and sort it by date", max_turns=1)
+    assert result.status == "unverified" and result.verified_p is None
+    result, *_ = _finish_speaking_during_check(script, "Find the travel folder", max_turns=1)
+    assert result.status == "done" and result.verified_p == 0.95
+
+
 def test_the_same_actions_three_turns_running_stop_the_run():
     """#95: a click that does nothing used to be posted every turn until max_turns."""
     brain, provider, backend, _ = _live("click 746 519\n")
@@ -654,6 +778,39 @@ def test_scrolling_that_moves_the_screen_is_not_stuck():
     _screen_moves_after_each_action(brain)
     result = asyncio.run(brain.run("find the pricing table"))
     assert result.status == "max_turns" and result.turns == 5
+
+
+def test_reopening_the_already_open_app_is_stuck_even_when_the_screen_moves():
+    """A planner told only to open Safari kept writing open + wait: every
+    re-activation moved a caret or clock, so the ring counted a changed
+    frame and the repeat guard never fired. Re-opening the same app is not
+    progress, moved frame or not."""
+    brain, provider, backend, _ = _live('open "Safari"\nwait 1500\n', max_turns=6)
+    _screen_moves_after_each_action(brain)
+    result = asyncio.run(brain.run("Bitte öffne Safari auf meinem Mac"))
+    assert result.status == "stuck"
+    assert 'open "Safari"' in result.error
+    # The drive-mode note told the model after the first open not to repeat it.
+    assert "should now be in front" in provider.calls[1]["messages"][1].content
+    assert "Do not open it again" in provider.calls[1]["messages"][1].content
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_the_drive_opened_note_is_only_sent_after_a_real_open(dry_run):
+    """Dry run opens nothing, so "should now be in front" would be false
+    there: the note goes only to a real Drive run."""
+    brain, provider, backend, _ = make(
+        'open "Safari"\n',
+        decider=FakeDecider({"risk": 0, "step_done": 0.1}),
+        dry_run=dry_run,
+        app_response_timeout_s=0.01,
+        max_turns=2,
+    )
+    asyncio.run(brain.run("open Safari"))
+    assert len(provider.calls) == 2
+    second = provider.calls[1]["messages"][1].content
+    assert ("should now be in front" in second) is not dry_run
+    assert ("Do not open it again" in second) is not dry_run
 
 
 def test_the_same_click_that_keeps_changing_the_screen_is_not_stuck():

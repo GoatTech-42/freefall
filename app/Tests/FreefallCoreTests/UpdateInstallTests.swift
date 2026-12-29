@@ -307,4 +307,108 @@ import Testing
         #expect(UpdateInstall.Hdiutil.wholeDisk(plist: Data(plist.utf8)) == "/dev/disk7")
         #expect(UpdateInstall.Hdiutil.wholeDisk(plist: Data("junk".utf8)) == nil)
     }
+
+    // MARK: install location (credit: public #2028 by lijunyu726)
+
+    /// Counts attach calls: a refused location must never mount anything.
+    final class CountingMounter: UpdateInstall.DiskImageMounting {
+        var attached = 0
+        func attach(_ dmg: URL, at mountPoint: URL) throws -> String? { attached += 1; return nil }
+        func detach(_ mountPoint: URL, device: String?) {}
+    }
+
+    static let translocatedApp = URL(fileURLWithPath: "/private/var/folders/ab/cd/T/AppTranslocation/0A1B2C/d/Freefall.app")
+
+    /// A folder this user cannot write. Root writes anywhere, so the real-permission cases skip there.
+    func lockedFolder() throws -> URL? {
+        guard getuid() != 0 else { return nil }
+        let locked = root.appendingPathComponent("Locked")
+        try FileManager.default.createDirectory(at: locked, withIntermediateDirectories: true)
+        try Self.makeApp(at: locked.appendingPathComponent("Freefall.app"), version: "0.2.0", sig: "valid adhoc")
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: locked.path)
+        return locked
+    }
+
+    func unlock(_ folder: URL?) {
+        guard let folder else { return }
+        try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder.path)
+    }
+
+    @Test func aWritableFolderOnAWritableDiskIsFine() throws {
+        defer { cleanup() }
+        try Self.makeApp(at: running, version: "0.2.0", sig: "valid adhoc")
+        #expect(UpdateInstall.locationProblem(runningApp: running) == nil)
+        #expect(!UpdateInstall.volumeIsReadOnly(apps))
+    }
+
+    @Test func appTranslocationIsRefusedFirst() {
+        defer { cleanup() }
+        #expect(UpdateInstall.locationProblem(runningApp: Self.translocatedApp) == .translocated)
+        // Translocated copies also sit on a read-only mount: the translocation words win.
+        #expect(UpdateInstall.locationProblem(runningApp: Self.translocatedApp, volumeIsReadOnly: { _ in true },
+                                              folderIsWritable: { _ in false }) == .translocated)
+        #expect(UpdateInstall.LocationProblem.translocated.message.contains("temporary copy"))
+    }
+
+    @Test func aReadOnlyVolumeIsRefused() {
+        defer { cleanup() }
+        var asked: URL?
+        let problem = UpdateInstall.locationProblem(runningApp: running, volumeIsReadOnly: { asked = $0; return true },
+                                                    folderIsWritable: { _ in true })
+        #expect(problem == .readOnlyVolume)
+        #expect(asked?.path == apps.standardizedFileURL.path)  // the folder holding the app, not the bundle
+        #expect(problem?.message.contains("read-only") == true)
+    }
+
+    @Test func aFolderThisUserCannotWriteIsRefused() throws {
+        defer { cleanup() }
+        let injected = UpdateInstall.locationProblem(runningApp: running, volumeIsReadOnly: { _ in false },
+                                                     folderIsWritable: { _ in false })
+        #expect(injected == .folderNotWritable(apps.standardizedFileURL.path))
+        #expect(injected?.message.contains("Move Freefall to Applications") == true)
+
+        let system = UpdateInstall.LocationProblem.folderNotWritable("/Applications").message
+        #expect(system.contains("administrator") && system.contains("releases page"), "\(system)")
+
+        let locked = try lockedFolder()
+        defer { unlock(locked) }
+        if let locked {
+            let real = UpdateInstall.locationProblem(runningApp: locked.appendingPathComponent("Freefall.app"))
+            #expect(real == .folderNotWritable(locked.standardizedFileURL.path), "\(String(describing: real))")
+        }
+    }
+
+    @Test func stageRefusesBeforeMountingOrCreatingAnything() throws {
+        defer { cleanup() }
+        let image = try dmg(version: "0.3.0", sig: "valid adhoc")
+        let mounter = CountingMounter()
+        let i = UpdateInstaller(profile: profile, signatures: FileSigner(), mounter: mounter)
+
+        #expect(throws: UpdateInstall.Failure(UpdateInstall.LocationProblem.translocated.message)) {
+            try i.stage(dmg: image, runningApp: Self.translocatedApp, expectedVersion: "0.3.0", manifestTeamID: nil)
+        }
+        let locked = try lockedFolder()
+        defer { unlock(locked) }
+        if let locked {
+            let app = locked.appendingPathComponent("Freefall.app")
+            let why = UpdateInstall.LocationProblem.folderNotWritable(locked.standardizedFileURL.path).message
+            #expect(throws: UpdateInstall.Failure(why)) {
+                try i.stage(dmg: image, runningApp: app, expectedVersion: "0.3.0", manifestTeamID: nil)
+            }
+        }
+        #expect(mounter.attached == 0)
+        #expect(!FileManager.default.fileExists(atPath: i.updatesDir.path))
+    }
+
+    @Test func installRefusesALockedFolderAndLeavesTheAppAlone() throws {
+        defer { cleanup() }
+        guard let locked = try lockedFolder() else { return }
+        defer { unlock(locked) }
+        let app = locked.appendingPathComponent("Freefall.app")
+        let staged = UpdateInstaller.Staged(app: UpdateInstaller.stagedApp(next: app), version: "0.3.0", note: nil,
+                                            manifestTeamID: nil)
+        #expect(throws: UpdateInstall.Failure.self) { try installer().install(staged, runningApp: app) }
+        #expect(version(app) == "0.2.0")
+        #expect(!FileManager.default.fileExists(atPath: profile.path))
+    }
 }

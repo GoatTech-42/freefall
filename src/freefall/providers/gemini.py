@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import base64
 import re
+from io import BytesIO
 from typing import Any, AsyncIterator, Mapping, Sequence
 
 from ..redact import redact_provider_text
@@ -115,6 +117,58 @@ def output_budget(max_tokens: int, thinking: dict | None) -> int:
     return max(max_tokens, min(max_tokens + THINKING_HEADROOM, MAX_OUTPUT_CAP))
 
 
+# Gemini 3.5 and 3.6 models quantize frames with aspect ratios in ~1.536..1.575
+# (all notched MacBooks at max_edge=1280: 1280x827..1280x832) into a 41x26 patch
+# grid instead of 41x27, shifting norm1000 Y coordinates upward by ~26/27 (-3.7%).
+# Nudging height into the center of the 41x27 bucket (~1.524, e.g. 1280x832 ->
+# 1280x840, +0.96%) leaves 0-1000 coordinates invariant and removes the shift.
+_PATCH_CLIFF_MIN_RATIO = 1.535
+_PATCH_CLIFF_MAX_RATIO = 1.575
+_PATCH_CLIFF_MIN_WIDTH = 640
+_SAFE_ASPECT_RATIO = 1280 / 840
+
+
+def _has_patch_cliff(model: str) -> bool:
+    name = model.strip().lower().rsplit("/", 1)[-1]
+    return name == "gemini-flash-lite-latest" or (
+        name.startswith("gemini-") and _model_version(name) in ((3, 5), (3, 6))
+    )
+
+
+def gemini_frame_image(frame: Frame, model: str = "") -> tuple[str, str]:
+    """(mime type, base64 data) of a frame for a Gemini request, nudging
+    affected 3.5/3.6 frames out of the 41x26 patch-grid cliff while keeping
+    0-1000 coordinates unchanged. A nudged frame is always re-encoded as JPEG,
+    so its mime type is image/jpeg whatever the frame carried."""
+    unchanged = (frame.mime, frame.b64())
+    if not model or not _has_patch_cliff(model):
+        return unchanged
+    w, h = frame.width, frame.height
+    if w < _PATCH_CLIFF_MIN_WIDTH or h <= 0:
+        return unchanged
+    ratio = w / h
+    if not (_PATCH_CLIFF_MIN_RATIO <= ratio <= _PATCH_CLIFF_MAX_RATIO):
+        return unchanged
+    target_h = max(int(w / 1.530) + 1, round(w / _SAFE_ASPECT_RATIO / 8) * 8)
+    try:
+        from PIL import Image
+
+        with Image.open(BytesIO(frame.jpeg)) as src:
+            if src.size != (w, h):
+                return unchanged
+            im = src if src.mode in ("RGB", "L") else src.convert("RGB")
+            buf = BytesIO()
+            im.resize((w, target_h), Image.Resampling.BILINEAR).save(buf, "JPEG", quality=80)
+            return "image/jpeg", base64.b64encode(buf.getvalue()).decode("ascii")
+    except Exception:
+        return unchanged
+
+
+def _inline_image(frame: Frame, model: str) -> dict[str, dict[str, str]]:
+    mime, data = gemini_frame_image(frame, model)
+    return {"inline_data": {"mime_type": mime, "data": data}}
+
+
 def build_payload(
     messages: list[Message],
     images: Sequence[Frame],
@@ -133,7 +187,7 @@ def build_payload(
     if images:
         if not contents or contents[-1]["role"] != "user":
             contents.append({"role": "user", "parts": []})
-        parts = [{"inline_data": {"mime_type": f.mime, "data": f.b64()}} for f in images]
+        parts = [_inline_image(f, model) for f in images]
         contents[-1]["parts"] = parts + contents[-1]["parts"]
     gen: dict = {"maxOutputTokens": output_budget(max_tokens, thinking)}
     # No model given (older callers): keep the old payload.

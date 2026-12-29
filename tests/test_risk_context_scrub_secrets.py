@@ -205,6 +205,19 @@ def test_the_app_state_masks_password_card_and_code_field_values():
     assert '= "Birthday"' in parse_table(dict(table="t2", frame_seq=17, frame=[128, 96], elements=titled)).state_text()
 
 
+def test_a_secret_in_json_escapes_is_a_placeholder_in_decider_text_too():
+    # scrub hides a remembered value in its JSON-escaped forms (ASCII escapes
+    # of a non-ASCII value, \r and control characters); the decider's copy
+    # (scrub_secrets) hides at least as much.
+    import json
+
+    for value, kind in (("café-secret", "credential"), ('pa"55\rword', "password")):
+        typed_text.remember(value, kind)
+        for text in (json.dumps({"s": value}), json.dumps({"s": value}, ensure_ascii=False)):
+            assert typed_text.scrub_secrets(text) == f'{{"s": "{typed_text.placeholder(value, kind)}"}}', text
+            assert typed_text.scrub(text) == typed_text.scrub_secrets(text)
+
+
 @pytest.mark.parametrize("profile", [gate_mod.GATE_MAIN, gate_mod.GATE_FLOOR])
 @pytest.mark.parametrize("confirmations", [True, False])
 @pytest.mark.parametrize("title", ["Password", "Passwort", "Mot de passe", "Contraseña", "Senha", "Wachtwoord"])

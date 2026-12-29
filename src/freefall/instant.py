@@ -198,6 +198,7 @@ class Intent:
     scale: float = 1.0  # repeat: 1 = again, 0.5 = a little more
     pages: float = 0.0  # scroll: signed pages (down > 0); plan() turns it into pixels of the frame
     switch: bool = False  # open: said as "switch to <name>" (a name no app has goes to the planner)
+    local: bool = False  # open: said with an explicit app/application/folder qualifier (no site fallback)
     element: int = 0  # element: the id of that control in the element table
 
 
@@ -210,12 +211,15 @@ def _quoted(s: str) -> str | None:
     return None
 
 
-def _open_name(rest: str) -> str | None:
-    """The app or folder name in `open <rest>` or `switch to <rest>`, or None
+def _open_target(rest: str) -> tuple[str, bool, bool] | None:
+    """The app or folder name in `open <rest>` or `switch to <rest>`, with
+    flags for explicit `app`/`application` and `folder` qualifiers, or None
     when it reads like a task, a link or something that is not a name."""
     name = re.sub(r"^(the|my)\s+", "", rest, flags=re.I).strip()
-    name = re.sub(r"\s(app|application)$", "", name, flags=re.I).strip()
-    name = re.sub(r"\sfolder$", "", name, flags=re.I).strip()
+    name, app_n = re.subn(r"\s(app|application)$", "", name, flags=re.I)
+    name = name.strip()
+    name, folder_n = re.subn(r"\sfolder$", "", name, flags=re.I)
+    name = name.strip()
     if (
         not name
         or len(name) > MAX_OPEN_CHARS
@@ -226,7 +230,7 @@ def _open_name(rest: str) -> str | None:
         or name.lower() in {"tab", "window", "it", "this", "that", "up", "a new tab", "new tab"}
     ):
         return None
-    return name
+    return name, app_n > 0, folder_n > 0
 
 
 def _home_folder(home: Path, name: str) -> str | None:
@@ -247,6 +251,22 @@ def _home_folder(home: Path, name: str) -> str | None:
     except OSError:
         return None
     return None
+
+
+def _task_between_quotes(body: str, mark: str) -> bool:
+    # Ignore escapes and word apostrophes only for this check.
+    body = re.sub(r"\\.", "", body)
+    if mark == "“":
+        body = body.replace("”", mark)
+    elif mark == "'":
+        body = re.sub(r"(?<=\w)'(?=\w)", "", body)
+
+    # With the outer quotes removed, only the first and last marks can
+    # separate two values. Searching every gap would split 'Say "yes" and "no"'.
+    _, _, tail = body.partition(mark)
+    gap, _, _ = tail.rpartition(mark)
+    separators = " ,;:!?"
+    return bool(gap and gap[0] in separators and gap.endswith(" ") and _TASKY.match(gap.lstrip(separators)))
 
 
 def match(
@@ -329,6 +349,8 @@ def match(
     if verb == "type" and rest:
         q = _quoted(rest)
         if q is not None:
+            if _task_between_quotes(q, rest[0]):
+                return None
             body = q
         else:
             # Unquoted: literal text only when it does not read like a task
@@ -341,33 +363,32 @@ def match(
         return Intent("type", text=body)
 
     if verb == "open" and rest:
-        name = _open_name(rest)
-        if not name:
+        parsed = _open_target(rest)
+        if parsed is None:
             return None
-        # "open my Projects folder": ~/Projects when that folder exists (open only, not switch).
-        said = re.sub(r"^(the|my)\s+", "", rest, flags=re.I).strip()
-        says_app = re.search(r"\s(app|application)$", said, flags=re.I) is not None
-        said = re.sub(r"\s(app|application)$", "", said, flags=re.I).strip()
-        if says_app and name.casefold() in _CLIENT_FOLDERS and resolve_platform(platform) == "macos":
+        name, is_app, is_folder = parsed
+        if is_app and name.casefold() in _CLIENT_FOLDERS and resolve_platform(platform) == "macos":
             # "open the Home app": the Mac client opens the home folder for
             # a bare "Home" (OpenTarget.foldersFirst): keep the word.
-            return Intent("open", text=f"{name} app")
-        folder = re.search(r"\sfolder$", said, flags=re.I) is not None
-        if folder and home is not None and (found := _home_folder(home, name)):
-            return Intent("open", text="~/" + found)
-        if folder and name.casefold() in _CLIENT_FOLDERS and resolve_platform(platform) == "macos":
+            return Intent("open", text=f"{name} app", local=True)
+        # "open my Projects folder": ~/Projects when that folder exists (open only, not switch).
+        if is_folder and home is not None and (found := _home_folder(home, name)):
+            return Intent("open", text="~/" + found, local=True)
+        if is_folder and name.casefold() in _CLIENT_FOLDERS and resolve_platform(platform) == "macos":
             # The Mac client opens the app for a name that is both an app
             # and a home folder ("Music", "Home"), the folder only for
             # "<name> folder" (OpenTarget.resolve): keep the word.
-            return Intent("open", text=f"{name} folder")
-        return Intent("open", text=name)
+            return Intent("open", text=f"{name} folder", local=True)
+        return Intent("open", text=name, local=is_app or is_folder)
 
     # "switch to Safari": the app, as `open` (it opens the app or switches
     # to it). Tabs, windows, modes and the like go to the model.
     if (to := _SWITCH.match(s)) and not _TAB.match(low):
-        name = _open_name(to[1])
-        if name and "." not in name and "/" not in name and not set(name.lower().split()) & _NOT_AN_APP:
-            return Intent("open", text=name, switch=True)
+        parsed = _open_target(to[1])
+        if parsed is not None:
+            name, is_app, is_folder = parsed
+            if "." not in name and "/" not in name and not set(name.lower().split()) & _NOT_AN_APP:
+                return Intent("open", text=name, switch=True, local=is_app or is_folder)
         return None
 
     m = _SCROLL.match(low)

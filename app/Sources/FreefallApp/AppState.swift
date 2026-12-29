@@ -155,7 +155,9 @@ final class AppState: ObservableObject {
     @Published var mode: InputMode {
         didSet {
             defaults.set(mode.rawValue, forKey: "mode")
-            if mode != oldValue, let active = session {
+            // Practice stays in Dry-run until it finishes, then demoProgress
+            // reconnects in the mode just selected.
+            if mode != oldValue, demo != .running, let active = session {
                 discardTalkOnDisconnect()
                 active.close()
                 session = nil
@@ -993,6 +995,9 @@ final class AppState: ObservableObject {
         reconnectWork = nil
         let attempt = UUID()
         connectionAttempt = attempt
+        // A sent practice request cannot finish on a replacement connection.
+        // A queued one still needs the dry-run override on its first connection.
+        if demo == .running && pendingText.isEmpty { failPending("The dry run was interrupted.") }
         closeSession()
         brainReportsVoiceLocal = nil  // the next brain says for itself
         brainReportsSpecs = []
@@ -1423,7 +1428,10 @@ final class AppState: ObservableObject {
             notify(CompanionNotice(short: problem.short, full: problem.full), state: .error)
             return  // the draft stays, so the request can be sent again once it is fixed
         }
-        draft = ""  // before the wait below, which may put the request back
+        // A typed request leaves the field, before the wait below, which may
+        // put it back. A History replay sends a saved title, not the field:
+        // whatever the user is writing stays (public #3576).
+        if !replay { draft = "" }
         if firstTaskPending { firstTaskWatch = (t, nil, effectiveMode == .dryRun, answer) }
         firstTaskPending = false  // a task was asked: the first-task card is done
         firstTaskFix = nil
@@ -1697,8 +1705,17 @@ final class AppState: ObservableObject {
     }
 
     func stop() {
-        pendingText.removeAll()  // a request still waiting for the brain is dropped too
         session?.userStop()
+        if demo == .running && !pendingText.isEmpty {
+            // No task was sent, so no stopped task update will arrive.
+            failPending("The dry run was canceled.")
+            connectionAttempt = UUID()
+            closeSession()
+            brainNote = nil
+            status = .off
+        } else {
+            pendingText.removeAll()  // a request still waiting for the brain is dropped too
+        }
         cancelFirstLook("Stopped before it finished.")
     }
 
@@ -2008,10 +2025,12 @@ final class AppState: ObservableObject {
             answerNote = "Not connected to the brain."
             return
         }
+        // Taken at the click: Stop or Esc twice during the wait drops this Insert.
+        let insert = session.prepareInsert(answer)
         NSApp.deactivate()
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-            guard let self, self.session === session else { return }
-            self.insertPending = session.insertAnswer(answer)
+            guard let self, self.session === session, let sent = insert() else { return }
+            self.insertPending = sent
             self.answerNote = self.insertPending ? "Inserting" : "Nothing to insert"
         }
     }

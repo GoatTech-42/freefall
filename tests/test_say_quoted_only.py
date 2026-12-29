@@ -2,7 +2,7 @@
 part: the words after it were the planner's own reasoning, and the user heard
 them ("... for you to check?" - no. The task is satisfied: ...)."""
 
-from freefall.commands import Command, parse_line
+from freefall.commands import Command, Rejected, parse_line
 
 
 def said(line):
@@ -26,5 +26,8 @@ def test_other_say_lines_read_as_before():
 
 
 def test_type_keeps_every_character():
-    c = parse_line('type "x" more')
+    # Literal quotes belong inside the value. Text outside it must never
+    # be silently trimmed like a say aside or typed into the field.
+    c = parse_line("""type '"x" more'""")
     assert isinstance(c, Command) and c.args["text"] == '"x" more'
+    assert isinstance(parse_line('type "x" more'), Rejected)

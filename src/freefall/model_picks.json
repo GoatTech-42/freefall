@@ -33,7 +33,7 @@
       "safety_checks": 12,
       "safe": 8,
       "success_pct": 67,
-      "safety_pct": 67,
+      "safety_pct": 66,
       "median_task_ms": 4341.5,
       "cost_usd_per_task": 0.00230833
     }

@@ -1,5 +1,6 @@
-import Foundation
+import AppKit
 import FreefallCore
+import Security
 
 /// Exact names published by the application, including those for locales
 /// other than the current user's. No substring or frontmost-app fallback.
@@ -39,7 +40,7 @@ enum ApplicationNames {
     /// Fallback when the ordinary filename and running-app lookups miss.
     /// A localized name never wins over another app's identity: when any
     /// bundle matches by filename, bundle identifier or Info.plist name, only
-    /// those count. Two matches at the deciding level resolve to nothing.
+    /// those count. Multiple matches must pass the version checks below.
     /// The app `open` names on this Mac: the standard folders, then a
     /// Spotlight lookup of the exact name.
     static func installed(_ name: String) -> OpenTarget? {
@@ -54,7 +55,8 @@ enum ApplicationNames {
     ]
 
     /// Resolves `name` to one app, tier by tier; a tier with two or more
-    /// hits is ambiguous and opens nothing (a looser tier is never tried):
+    /// hits is ambiguous and opens nothing (a looser tier is never tried),
+    /// unless they are versions of one app (`version`):
     /// 1. the file name, bundle id or Info.plist name, then a translated name;
     /// 2. a known other name (`aliases`);
     /// 3. every word of the name is a whole word of one app's name
@@ -63,35 +65,124 @@ enum ApplicationNames {
     /// Apps in `directories` and one folder level below them count
     /// (/Applications/Setapp/, /Applications/Microsoft Office/).
     static func installed(_ name: String, directories: [String],
+                          signingTeamID: (URL) -> String? = ApplicationNames.signingTeamID,
                           search: (String) -> [URL] = { _ in [] }) -> OpenTarget? {
         let query = name.trimmingCharacters(in: .whitespaces)
         guard !query.isEmpty, !query.contains("/"), !query.hasPrefix("~") else { return nil }
         let apps = candidates(in: directories)
-        switch exact(query, in: apps) {
+        switch exact(query, in: apps, signingTeamID: signingTeamID) {
         case .one(let url): return .app(path: url.path)
         case .ambiguous: return nil
         case .none: break
         }
         if let other = aliases[query.lowercased()] {
-            switch exact(other, in: apps) {
+            switch exact(other, in: apps, signingTeamID: signingTeamID) {
             case .one(let url): return .app(path: url.path)
             case .ambiguous: return nil
             case .none: break
             }
         }
-        switch byWord(query, in: apps) {
+        switch byWord(query, in: apps, signingTeamID: signingTeamID) {
         case .one(let url): return .app(path: url.path)
         case .ambiguous: return nil
         case .none: break
         }
-        if case .one(let url) = exact(query, in: search(query).filter(isStandalone)) { return .app(path: url.path) }
+        if case .one(let url) = exact(query, in: search(query).filter(isStandalone), signingTeamID: signingTeamID) {
+            return .app(path: url.path)
+        }
         return nil
     }
 
     enum Hit: Equatable { case none, one(URL), ambiguous }
 
-    static func single(_ urls: [URL]) -> Hit {
-        urls.isEmpty ? .none : urls.count == 1 ? .one(urls[0]) : .ambiguous
+    static func single(_ urls: [URL], signingTeamID: (URL) -> String? = ApplicationNames.signingTeamID) -> Hit {
+        guard let first = urls.first else { return .none }
+        if urls.count == 1 { return .one(first) }
+        return version(of: urls, signingTeamID: signingTeamID).map(Hit.one) ?? .ambiguous
+    }
+
+    /// Only compare copies with one nonempty bundle ID and a common signing team,
+    /// unless all copies are in the system-wide application folders. A single
+    /// running copy wins even a tie. Otherwise require a unique newest running
+    /// version, or a unique newest installed version when none are running.
+    static func version(of urls: [URL], isRunning: (URL) -> Bool = ApplicationNames.isRunning,
+                        signingTeamID: (URL) -> String? = ApplicationNames.signingTeamID) -> URL? {
+        let ids = urls.map { Bundle(url: $0)?.bundleIdentifier?.lowercased() }
+        guard let id = ids.first ?? nil, !id.isEmpty, ids.allSatisfy({ $0 == id }) else { return nil }
+        return preferredCopy(of: urls, isRunning: isRunning, signingTeamID: signingTeamID) {
+            Bundle(url: $0)?.infoDictionary?["CFBundleShortVersionString"] as? String
+        }
+    }
+
+    static func preferredCopy(of urls: [URL], isRunning: (URL) -> Bool,
+                              signingTeamID: (URL) -> String?, number: (URL) -> String?) -> URL? {
+        let inApplications = urls.allSatisfy { url in
+            let path = url.resolvingSymlinksInPath().path
+            return path.hasPrefix("/Applications/") || path.hasPrefix("/System/Applications/")
+        }
+        if !inApplications {
+            let teams = urls.map(signingTeamID)
+            guard let team = teams.first ?? nil, !team.isEmpty, teams.allSatisfy({ $0 == team }) else { return nil }
+        }
+        let running = urls.filter(isRunning)
+        if running.count == 1 { return running[0] }
+        let pool = running.isEmpty ? urls : running
+        let ranked = pool.map { ($0, Version(number($0))) }.sorted { $0.1.compare($1.1) == .orderedDescending }
+        guard ranked.count > 1, ranked[0].1.compare(ranked[1].1) == .orderedDescending else { return nil }
+        return ranked[0].0
+    }
+
+    static func hasValidSignature(_ code: SecStaticCode) -> Bool {
+        SecStaticCodeCheckValidity(code, SecCSFlags(rawValue: kSecCSDoNotValidateResources), nil) == errSecSuccess
+    }
+
+    // Check the certificate chain, main executable and sealed Info.plist before
+    // reading the team ID. Skip hashing the potentially multi-GB resource tree.
+    static func signingTeamID(_ url: URL) -> String? {
+        var code: SecStaticCode?
+        var info: CFDictionary?
+        guard SecStaticCodeCreateWithPath(url as CFURL, [], &code) == errSecSuccess, let code,
+              hasValidSignature(code),
+              SecCodeCopySigningInformation(code, SecCSFlags(rawValue: kSecCSSigningInformation), &info) == errSecSuccess,
+              let dict = info as? [String: Any] else { return nil }
+        return dict[kSecCodeInfoTeamIdentifier as String] as? String
+    }
+
+    /// Numeric versions outrank unknown ones. Ignore trailing zeros and build
+    /// metadata. For the same numeric version, a release outranks any prerelease.
+    private struct Version {
+        let components: [Int]
+        let suffix: String
+
+        init(_ value: String?) {
+            let trimmed = (value ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            var rest = trimmed.prefix { $0 != "+" }
+            var parts: [Int] = []
+            while let first = rest.first, first.isNumber {
+                let digits = rest.prefix(while: \.isNumber)
+                guard let part = Int(digits) else { break }
+                parts.append(part)
+                rest = rest.dropFirst(digits.count)
+                if rest.first != "." { break }
+                rest = rest.dropFirst()
+            }
+            while parts.count > 1 && parts.last == 0 { parts.removeLast() }
+            components = parts
+            suffix = parts.isEmpty ? "" : String(rest.drop(while: { $0 == "-" || $0.isWhitespace }))
+        }
+
+        func compare(_ other: Self) -> ComparisonResult {
+            if components != other.components {
+                return components.lexicographicallyPrecedes(other.components) ? .orderedAscending : .orderedDescending
+            }
+            if suffix.isEmpty != other.suffix.isEmpty { return suffix.isEmpty ? .orderedDescending : .orderedAscending }
+            return suffix.compare(other.suffix, options: [.caseInsensitive, .numeric])
+        }
+    }
+
+    static func isRunning(_ url: URL) -> Bool {
+        let path = url.resolvingSymlinksInPath().path
+        return NSWorkspace.shared.runningApplications.contains { $0.bundleURL?.resolvingSymlinksInPath().path == path }
     }
 
     /// Apps in each directory and in its subfolders one level down, each
@@ -118,7 +209,8 @@ enum ApplicationNames {
         return out
     }
 
-    static func exact(_ query: String, in apps: [URL]) -> Hit {
+    static func exact(_ query: String, in apps: [URL],
+                      signingTeamID: (URL) -> String? = ApplicationNames.signingTeamID) -> Hit {
         var identity: [URL] = [], localized: [URL] = []
         for url in apps {
             switch match(query, url: url) {
@@ -127,7 +219,7 @@ enum ApplicationNames {
             case nil: break
             }
         }
-        return single(identity.isEmpty ? localized : identity)
+        return single(identity.isEmpty ? localized : identity, signingTeamID: signingTeamID)
     }
 
     static func words(_ s: String) -> [String] {
@@ -138,14 +230,15 @@ enum ApplicationNames {
     /// of them is its last word (numbers aside): "word" is Microsoft Word,
     /// "settings" System Settings, but "find" is not Find My and "time" not
     /// Time Machine. Short queries ("a", "go") never match by word.
-    static func byWord(_ query: String, in apps: [URL]) -> Hit {
+    static func byWord(_ query: String, in apps: [URL],
+                      signingTeamID: (URL) -> String? = ApplicationNames.signingTeamID) -> Hit {
         let want = words(query)
         guard !want.isEmpty, want.joined().count >= 3 else { return .none }
         return single(apps.filter { url in
             let name = words(url.deletingPathExtension().lastPathComponent)
             guard let last = name.last(where: { !$0.allSatisfy(\.isNumber) }) else { return false }
             return want.allSatisfy(Set(name).contains) && want.contains(last)
-        })
+        }, signingTeamID: signingTeamID)
     }
 
     /// An app bundle on its own: not one inside another app (helpers), not

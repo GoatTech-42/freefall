@@ -454,6 +454,14 @@ class LocalDecider:
                     a.probability = addressed_probability(text)
                 elif q.name == "needs_replan":
                     a.probability = 0.1
+                elif q.name == "step_done":
+                    # No verdict: this checker never looks at the screenshot.
+                    # Its old constant 0.5 met the brain's done_threshold, so
+                    # every `done` a model wrote passed as verified, true or
+                    # not (a local model with thinking off says done early).
+                    # Without a verdict the brain reports the task as done but
+                    # not confirmed (status unverified), never as checked.
+                    a.probability = None
                 else:
                     a.probability = 0.5
             elif q.kind == "choice":

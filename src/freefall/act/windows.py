@@ -178,6 +178,19 @@ EXTENDED_VKS = frozenset(
     {0x2D, 0x2E, 0x24, 0x23, 0x21, 0x22, 0x25, 0x26, 0x27, 0x28, 0x90, 0x2C, 0x91, 0x5B, 0x5C, 0xA3, 0xA5}
 )
 
+# Modifier virtual keys a key_down can leave held (left/right Shift, Ctrl, Alt, Win).
+MODIFIER_VKS = frozenset({0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0x5B, 0x5C})
+# Generic Shift, Ctrl, Alt and the two Win keys, read from the live OS state.
+LIVE_MODIFIER_VKS = (0x10, 0x11, 0x12, 0x5B, 0x5C)
+VK_SHIFT = 0x10
+MAPVK_VK_TO_VSC = 0
+MAPVK_VK_TO_CHAR = 2
+# ToUnicodeEx wFlags bit 2: do not change the keyboard state (Windows 10 1607+),
+# so probing a dead key does not arm it.
+TOUNICODE_KEEP_STATE = 0x0004
+# Primary languages whose layouts usually run an IME: Chinese, Japanese, Korean.
+CJK_PRIMARY_LANGS = frozenset({0x04, 0x11, 0x12})
+
 BUTTON_DOWN = {"left": MOUSEEVENTF_LEFTDOWN, "right": MOUSEEVENTF_RIGHTDOWN, "middle": MOUSEEVENTF_MIDDLEDOWN}
 BUTTON_UP = {"left": MOUSEEVENTF_LEFTUP, "right": MOUSEEVENTF_RIGHTUP, "middle": MOUSEEVENTF_MIDDLEUP}
 
@@ -201,6 +214,33 @@ class WindowsBackend:
         self._user32 = ctypes.WinDLL("user32", use_last_error=True)
         self._user32.SendInput.argtypes = [wintypes.UINT, ctypes.POINTER(INPUT), ctypes.c_int]
         self._user32.SendInput.restype = wintypes.UINT
+        self._user32.MapVirtualKeyW.argtypes = [wintypes.UINT, wintypes.UINT]
+        self._user32.MapVirtualKeyW.restype = wintypes.UINT
+        self._user32.MapVirtualKeyExW.argtypes = [wintypes.UINT, wintypes.UINT, wintypes.HKL]
+        self._user32.MapVirtualKeyExW.restype = wintypes.UINT
+        self._user32.GetForegroundWindow.argtypes = []
+        self._user32.GetForegroundWindow.restype = wintypes.HWND
+        self._user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+        self._user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+        self._user32.GetKeyboardLayout.argtypes = [wintypes.DWORD]
+        self._user32.GetKeyboardLayout.restype = wintypes.HKL
+        self._user32.VkKeyScanExW.argtypes = [wintypes.WCHAR, wintypes.HKL]
+        self._user32.VkKeyScanExW.restype = ctypes.c_short
+        self._user32.GetKeyState.argtypes = [ctypes.c_int]
+        self._user32.GetKeyState.restype = ctypes.c_short
+        self._user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+        self._user32.GetAsyncKeyState.restype = ctypes.c_short
+        self._user32.ToUnicodeEx.argtypes = [
+            wintypes.UINT,
+            wintypes.UINT,
+            ctypes.POINTER(ctypes.c_ubyte),
+            wintypes.LPWSTR,
+            ctypes.c_int,
+            wintypes.UINT,
+            wintypes.HKL,
+        ]
+        self._user32.ToUnicodeEx.restype = ctypes.c_int
+        self._held_vks: set[int] = set()
 
     def _dispatch(self, inputs: list[INPUT]) -> None:
         if not inputs:
@@ -235,6 +275,93 @@ class WindowsBackend:
             flags |= KEYEVENTF_EXTENDEDKEY
         return [_key_input(vk=vk, scan=scan, flags=flags)]
 
+    def _foreground_hkl(self) -> int | None:
+        """The keyboard layout of the foreground window's thread, or None."""
+        get_fg = getattr(self._user32, "GetForegroundWindow", None)
+        get_tid = getattr(self._user32, "GetWindowThreadProcessId", None)
+        get_hkl = getattr(self._user32, "GetKeyboardLayout", None)
+        if not (get_fg and get_tid and get_hkl):
+            return None
+        hwnd = get_fg()
+        tid = get_tid(hwnd, None) if hwnd else 0
+        hkl = get_hkl(tid)
+        return int(hkl) if hkl else None
+
+    def _caps_lock_on(self) -> bool:
+        get_key_state = getattr(self._user32, "GetKeyState", None)
+        if get_key_state is None:
+            return False
+        return bool(int(get_key_state(VK_NAMES["capslock"])) & 1)
+
+    def _modifier_held(self, e: OSEvent) -> bool:
+        """True when any modifier is down: held by this agent (the event's flags
+        or a key_down this backend sent) or by the user (live OS state)."""
+        if e.flags or getattr(self, "_held_vks", None):
+            return True
+        get_async = getattr(self._user32, "GetAsyncKeyState", None)
+        if get_async is None:
+            return False
+        return any(int(get_async(vk)) & 0x8000 for vk in LIVE_MODIFIER_VKS)
+
+    @staticmethod
+    def _ime_layout(hkl: int) -> bool:
+        """A CJK layout (e.g. Microsoft Pinyin 0x08040804) or an IME HKL
+        (high nibble 0xE): real key events would start a composition."""
+        return (hkl & 0x3FF) in CJK_PRIMARY_LANGS or (hkl >> 28) & 0xF == 0xE
+
+    def _dead_key(self, vk: int, shift_state: int, hkl: int) -> bool:
+        """True when vk (with Shift if shift_state says so) is a dead key on hkl.
+        VkKeyScanExW returns a plain code for dead keys (Spanish ´ ` ^ ¨,
+        US-International ` ^ ~ ' "), so ask ToUnicodeEx, which returns < 0 for
+        one, with wFlags 0x0004 so the probe leaves the dead-key state alone.
+        MapVirtualKeyExW's high bit is a second check for unshifted dead keys.
+        If neither call is available, treat the key as dead: the UTF-16 path
+        is always safe."""
+        to_unicode = getattr(self._user32, "ToUnicodeEx", None)
+        map_ex = getattr(self._user32, "MapVirtualKeyExW", None)
+        if to_unicode is None or map_ex is None:
+            return True
+        if not shift_state and int(map_ex(vk, MAPVK_VK_TO_CHAR, hkl)) & 0x80000000:
+            return True
+        scan = int(map_ex(vk, MAPVK_VK_TO_VSC, hkl)) & 0xFF
+        state = (ctypes.c_ubyte * 256)()
+        if shift_state & 1:
+            state[VK_SHIFT] = 0x80
+            state[VK_NAMES["shift"]] = 0x80
+        buf = ctypes.create_unicode_buffer(8)
+        return int(to_unicode(vk, scan, state, buf, len(buf), TOUNICODE_KEEP_STATE, hkl)) < 0
+
+    def _real_key_inputs(self, ch: str, hkl: int | None) -> list[INPUT] | None:
+        """Real virtual-key events for ch, or None to type it as UTF-16 units.
+        Windows 11 Notepad coalesces queued VK_PACKET (KEYEVENTF_UNICODE)
+        records into the latest character when its UI thread stalls, and real
+        key events do not (public #2493, #3566). Only a plain or Shift
+        character on a non-IME layout takes this path."""
+        vk_scan = getattr(self._user32, "VkKeyScanExW", None)
+        if hkl is None or vk_scan is None or len(ch) != 1:
+            return None
+        code = ord(ch)
+        # Control characters ("\b", "\x1b", DEL) would press a real Backspace
+        # or Escape; non-BMP characters have no virtual key.
+        if code < 0x20 or code == 0x7F or code > 0xFFFF or self._ime_layout(hkl):
+            return None
+        res = int(vk_scan(ch, hkl))
+        if res == -1:
+            return None
+        vk = res & 0xFF
+        shift_state = (res >> 8) & 0xFF
+        # AltGr (Ctrl+Alt) and Ctrl characters would send synthetic Ctrl and Alt,
+        # which trigger application shortcuts.
+        if shift_state not in (0, 1) or self._dead_key(vk, shift_state, hkl):
+            return None
+        inputs: list[INPUT] = []
+        if shift_state:
+            inputs += self._vk_inputs(VK_NAMES["shift"], up=False)
+        inputs += self._vk_inputs(vk, up=False) + self._vk_inputs(vk, up=True)
+        if shift_state:
+            inputs += self._vk_inputs(VK_NAMES["shift"], up=True)
+        return inputs
+
     def post(self, e: OSEvent) -> None:
         if e.kind == "sleep":
             time.sleep(e.ms / 1000.0)
@@ -264,7 +391,14 @@ class WindowsBackend:
             self._dispatch(inputs)
             return
         if e.kind in {"key_down", "key_up"}:
-            self._dispatch(self._vk_inputs(virtual_key(e.key), up=e.kind == "key_up"))
+            vk = virtual_key(e.key)
+            self._dispatch(self._vk_inputs(vk, up=e.kind == "key_up"))
+            if vk in MODIFIER_VKS:
+                held = self.__dict__.setdefault("_held_vks", set())
+                if e.kind == "key_down":
+                    held.add(vk)
+                else:
+                    held.discard(vk)
             return
         if e.kind == "unicode":
             # Line breaks and tabs go as VK_RETURN / VK_TAB: most Windows controls
@@ -273,7 +407,11 @@ class WindowsBackend:
             # the Windows client since public #939): one burst of KEYEVENTF_UNICODE
             # records dropped and repeated characters in Windows 11 Notepad while
             # SendInput accepted every record. A surrogate pair stays in one call.
+            # Plain and Shift characters go as real virtual keys where that is
+            # safe (_real_key_inputs); never with Caps Lock on, which would
+            # invert letter case, nor while any modifier is held.
             text = (e.text or "").replace("\r\n", "\n")
+            hkl = None if self._caps_lock_on() else self._foreground_hkl()
             for n, ch in enumerate(text):
                 if n:
                     time.sleep(TYPE_GAP_S)
@@ -282,6 +420,8 @@ class WindowsBackend:
                 if vk is not None:
                     inputs.extend(self._vk_inputs(vk, up=False))
                     inputs.extend(self._vk_inputs(vk, up=True))
+                elif hkl is not None and not self._modifier_held(e) and (real := self._real_key_inputs(ch, hkl)):
+                    inputs = real
                 else:
                     units = ch.encode("utf-16-le")
                     for i in range(0, len(units), 2):

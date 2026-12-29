@@ -16,6 +16,7 @@ import pytest
 from freefall import datadir
 from freefall.app_notes import AppNotes
 from freefall.clock import SessionClock
+from freefall.tasks import TaskStore
 from freefall.telemetry import Telemetry
 
 
@@ -107,3 +108,53 @@ def test_reporting_writes_nothing(tmp_path):
     after = {p.name: p.stat().st_mtime_ns for p in tmp_path.iterdir()}
     assert before == after
     assert stat.S_IMODE(tmp_path.stat().st_mode) == mode
+
+
+def _tree(root):
+    # Every name, and each file's size and mtime. A folder's own mtime moves:
+    # the writability check creates and removes a temporary file.
+    return sorted(
+        (str(p.relative_to(root)), *((p.stat().st_size, p.stat().st_mtime_ns) if p.is_file() else ()))
+        for p in root.rglob("*")
+    )
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "data#1",
+        "data%23",
+        pytest.param("data?x", marks=pytest.mark.skipif(os.name == "nt", reason="no ? in Windows names")),
+        "data 100%",
+    ],
+)
+def test_a_folder_name_with_uri_characters_reads_the_real_task_store(tmp_path, name):
+    # The read-only open used a raw file: URI. "#" or "?" ended the path early,
+    # so mode=ro was lost and an empty database was created outside the folder;
+    # "%23" was decoded to "#", so a healthy store read as missing.
+    plain, odd = tmp_path / "plain" / "data", tmp_path / "odd" / name
+    for folder in (plain, odd):
+        store = TaskStore(folder / "tasks.sqlite")
+        store.add("Mail Sam")
+        store.close()
+        os.chmod(folder, 0o700)
+    before = _tree(tmp_path)
+
+    lines = datadir.report(odd)
+
+    assert "tasks, notes and history" in joined(lines)
+    assert "cannot be" not in joined(lines)
+    assert lines[1:] == datadir.report(plain)[1:], "a healthy store reads the same whatever the folder is called"
+    assert _tree(tmp_path) == before, "doctor stays read-only: no stray file, nothing changed"
+
+
+def test_a_notes_file_with_a_byte_order_mark_is_not_an_error(tmp_path):
+    # Windows PowerShell 5.1 writes a BOM; the loader reads utf-8-sig, so doctor must too.
+    path = tmp_path / "app-notes.json"
+    path.write_text("\ufeff" + json.dumps({"version": 1, "apps": {"Mail": ["sign with Best, Sam"]}}), encoding="utf-8")
+    assert AppNotes(path).all() == {"Mail": ["sign with Best, Sam"]}
+
+    text = joined(datadir.report(tmp_path))
+
+    assert "per-app notes" in text
+    assert "not valid JSON" not in text and "freefall notes clear" not in text

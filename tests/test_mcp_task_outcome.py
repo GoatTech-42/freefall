@@ -151,3 +151,88 @@ def test_a_zero_random_block_still_starts_ids_at_one(monkeypatch):
     monkeypatch.setattr(server, "_HUB_TASK_BLOCKS", iter([0]))
     hub = Hub(Config())
     assert hub.task_ids() == 1
+
+
+# ------------------------------------------------ freefall_act on a finished task (public #3595)
+#
+# `task activate ID` / `task done ID` through freefall_act used to change the
+# store before the client answered and left the stopped (or asked) flag in
+# place, so the MCP status kept saying "stopped" (public PR #461 by
+# yutianjiang39). The store changes only once the client accepts the line, and
+# an accepted activate or done clears the old flag.
+
+
+def acting_session(accepted):
+    from freefall.types import Frame
+
+    session = Session(Config(provider="fake", decider="fake"), ws=object())
+    session.emit = AsyncMock()
+    reply = {"ok": True} if accepted else {"ok": False, "error": "refused"}
+    session.request = AsyncMock(return_value=reply)
+    return session, lambda: session.ring.push(Frame(b"\xff\xd8jpeg", 64, 40, session.clock.now() + 1))
+
+
+async def ended_task(session, push, before):
+    task = session.tasks.add("Prepare a draft", activate=True)
+    session.current = task.id
+    if before == "stopped":
+        await session.call("stop")
+    else:
+        await finish(session, task, "asked", "Which folder?")
+        session.current = None
+    push()
+    got = await session.call("task_status", id=task.id)
+    assert (got["state"], got["outcome"]) == ("stopped" if before == "stopped" else "done", before)
+    session.emit.reset_mock()
+    return task
+
+
+def updates(session):
+    return [c.kwargs["state"] for c in session.emit.await_args_list if c.args == ("task.updated",)]
+
+
+@pytest.mark.parametrize(
+    "before, op, state, outcome",
+    [
+        ("stopped", "activate", "active", None),
+        ("stopped", "done", "done", "completed"),
+        ("needs_input", "done", "done", "completed"),
+        ("needs_input", "activate", "active", None),
+    ],
+)
+def test_an_accepted_task_line_reports_the_new_state(before, op, state, outcome):
+    async def run():
+        session, push = acting_session(accepted=True)
+        try:
+            task = await ended_task(session, push, before)
+            line = f"task {op} {task.id}"
+            assert await session.call("act", lines=[line]) == [f"{line} (ok)"]
+            assert session.tasks.get(task.id).status == state
+            for got in (await session.call("task_status", id=task.id), (await session.call("tasks"))[0]):
+                assert (got["state"], got["outcome"]) == (state, outcome)
+            # The app hears of a change it can see, once: needs_input -> done is
+            # not one (its task.updated has no outcome).
+            assert updates(session) == ([] if (before, op) == ("needs_input", "done") else [state])
+        finally:
+            await session.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("before", ["stopped", "needs_input"])
+@pytest.mark.parametrize("op", ["activate", "done"])
+def test_a_refused_task_line_changes_nothing(before, op):
+    async def run():
+        session, push = acting_session(accepted=False)
+        try:
+            task = await ended_task(session, push, before)
+            status = await session.call("task_status", id=task.id)
+            line = f"task {op} {task.id}"
+            assert await session.call("act", lines=[line]) == [f"{line} (error: refused)"]
+            assert session.tasks.get(task.id).status == "done"
+            assert await session.call("task_status", id=task.id) == status
+            assert updates(session) == []
+        finally:
+            await session.close()
+
+    asyncio.run(run())

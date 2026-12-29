@@ -315,10 +315,13 @@ pub fn register_talk(handle: &AppHandle, app: &Arc<App>) {
     };
 }
 
+/// What a shortcut does.
+type Pressed = fn(&AppHandle);
+
 /// The shortcuts that show the window and that stop the task, when they are set.
 fn register_extra(handle: &AppHandle, app: &Arc<App>) {
     let s = app.settings.get();
-    let extra: [(&'static str, String, fn(&AppHandle)); 2] = [
+    let extra: [(&'static str, String, Pressed); 2] = [
         ("open", s.open_shortcut, crate::show_popover),
         ("stop", s.stop_shortcut, crate::stop_now),
     ];

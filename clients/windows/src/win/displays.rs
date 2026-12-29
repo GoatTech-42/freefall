@@ -115,8 +115,8 @@ fn names() -> Vec<(String, String)> {
 }
 
 /// The displays to choose from, numbered as a run started now would number
-/// them. Call [`super::init`] first: without it a scaled screen reports a
-/// smaller size.
+/// them. The process must be per-monitor DPI aware by now ([`super::init`]
+/// or a window library): a scaled screen reports a smaller size otherwise.
 pub fn list() -> Result<Vec<Display>, String> {
     let mut displays = Displays::default();
     displays.update(found(), &screen);

@@ -216,7 +216,9 @@ impl BackendFactory for OsFactory {
 
     #[cfg(windows)]
     fn list_displays(&self) -> Result<Vec<DisplayEntry>, String> {
-        freefall_windows::win::init()?;
+        // No `win::init` here: a call from the window's own thread, which has
+        // another kind of COM apartment, would fail. The list needs only the
+        // DPI awareness the app's window already set.
         let list = freefall_windows::win::displays::list()?;
         let entry = |d: freefall_windows::displays::Display| DisplayEntry {
             id: d.id,

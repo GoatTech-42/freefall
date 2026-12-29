@@ -36,6 +36,7 @@ class UserInputMonitor:
         self._loop = None
         self._thread: threading.Thread | None = None
         self._ready = threading.Event()
+        self._stopping = threading.Event()
 
     # Exposed for tests: feed a synthetic event description.
     def handle(self, kind: str, keycode: int | None, tagged: bool, now: float | None = None) -> None:
@@ -64,6 +65,10 @@ class UserInputMonitor:
                 from .interrupt_win import run_hook
 
                 run_hook(self)
+                if self.error is None and not self._stopping.is_set():
+                    # Its message loop was ended from outside: Esc twice
+                    # would no longer stop anything.
+                    raise RuntimeError("it stopped by itself")
             except Exception as exc:
                 self.error = f"Windows input monitor failed: {exc}"
                 if self._ready.is_set():
@@ -133,6 +138,7 @@ class UserInputMonitor:
         return self
 
     def stop(self) -> None:
+        self._stopping.set()
         if sys.platform == "win32":
             from .interrupt_win import stop_hook
 

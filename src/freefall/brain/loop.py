@@ -9221,7 +9221,8 @@ class Brain:
                 failed = disp_task.done() and not disp_task.cancelled() and disp_task.exception() is exc
                 self._model_failed = not failed
                 detail = error_text(exc, limit=500)
-                self.print(f"provider error: {detail[:300]}")
+                # Not the model's fault when Windows blocked the input.
+                self.print(f"{'action failed' if failed else 'provider error'}: {detail[:300]}")
                 self._log("provider_error", error=detail)
             children = [disp_task, *assessments, *watchers]
             for child in children:

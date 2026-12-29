@@ -5,26 +5,34 @@
 use std::ffi::c_void;
 
 use freefall_client_core::privacy::{ProcessProbe, WindowInfo};
-use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HWND, LPARAM, RECT, WAIT_TIMEOUT};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_INVALID_PARAMETER, FILETIME, HANDLE, HWND, LPARAM, RECT, WAIT_TIMEOUT,
+};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
+use windows::Win32::Security::{
+    GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
+    TokenIntegrityLevel,
+};
 use windows::Win32::System::Threading::{
-    GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
-    QueryFullProcessImageNameW, WaitForSingleObject,
+    GetProcessTimes, OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW, WaitForSingleObject,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, EnumWindows, GWL_EXSTYLE, GetClassNameW, GetWindowDisplayAffinity, GetWindowLongPtrW,
-    GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, WS_EX_APPWINDOW, WS_EX_LAYERED,
-    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    EnumChildWindows, EnumWindows, GWL_EXSTYLE, GetClassNameW, GetForegroundWindow, GetWindowDisplayAffinity,
+    GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+    WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
 };
 use windows::core::{BOOL, PWSTR};
 
+use crate::elevated::{self, Level};
 use crate::winlist::{self, RawWindow};
 
+/// A process or token handle.
 struct Process(HANDLE);
 
 impl Drop for Process {
     fn drop(&mut self) {
-        // SAFETY: the handle came from OpenProcess and is closed once.
+        // SAFETY: the handle came from OpenProcess or OpenProcessToken and is closed once.
         unsafe {
             let _ = CloseHandle(self.0);
         }
@@ -80,6 +88,69 @@ pub fn image_path(pid: u32) -> Option<String> {
     // SAFETY: buf holds len u16s; len is updated to the written length.
     unsafe { QueryFullProcessImageNameW(p.0, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len) }.ok()?;
     Some(String::from_utf16_lossy(&buf[..len as usize]))
+}
+
+/// The integrity level of a process (`crate::elevated`).
+pub fn level(pid: u32) -> Level {
+    // SAFETY: query access only; the handle is owned by Process.
+    let process = match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
+        Ok(h) => Process(h),
+        Err(e) if e.code() == ERROR_INVALID_PARAMETER.to_hresult() => return Level::Gone,
+        Err(_) => return Level::Hidden,
+    };
+    let mut token = HANDLE::default();
+    // SAFETY: a live process handle and a valid out pointer.
+    if unsafe { OpenProcessToken(process.0, TOKEN_QUERY, &mut token) }.is_err() {
+        return Level::Hidden;
+    }
+    let token = Process(token);
+    // The label and the SID behind it (at most 68 bytes), aligned for both.
+    let mut buf = [0u64; 16];
+    let mut len = 0u32;
+    // SAFETY: the buffer is `size_of_val(&buf)` bytes and outlives the reads;
+    // on success Windows wrote a label whose SID lies inside it.
+    unsafe {
+        if GetTokenInformation(
+            token.0,
+            TokenIntegrityLevel,
+            Some(buf.as_mut_ptr().cast()),
+            size_of_val(&buf) as u32,
+            &mut len,
+        )
+        .is_err()
+        {
+            return Level::Hidden;
+        }
+        let sid = (*(buf.as_ptr() as *const TOKEN_MANDATORY_LABEL)).Label.Sid;
+        let count = GetSidSubAuthorityCount(sid);
+        if count.is_null() || *count == 0 {
+            return Level::Hidden;
+        }
+        let rid = GetSidSubAuthority(sid, u32::from(*count) - 1);
+        if rid.is_null() { Level::Hidden } else { Level::Rid(*rid) }
+    }
+}
+
+/// Windows keeps this client's input from that process: it runs as
+/// administrator (or Windows hides whether it does) and this client does not.
+pub fn outranked(pid: u32) -> bool {
+    static OURS: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    let ours = *OURS.get_or_init(|| match level(std::process::id()) {
+        Level::Rid(rid) => Some(rid),
+        _ => None,
+    });
+    elevated::outranks(ours, level(pid))
+}
+
+/// The window with the keyboard belongs to such a process, so the hooks do
+/// not hear what is pressed there. No window in front is an everyday moment
+/// between two windows, not one of these.
+pub fn front_outranked() -> bool {
+    // SAFETY: a plain query; null when no window is in front.
+    match pid_of(unsafe { GetForegroundWindow() }) {
+        0 => false,
+        pid => outranked(pid),
+    }
 }
 
 pub fn hwnd(raw: isize) -> HWND {
@@ -253,6 +324,12 @@ mod tests {
         // the exited process must answer None anyway. (From public #75.)
         assert_eq!(start_time(pid), None);
         assert_eq!(start_time(0), None);
+    }
+
+    #[test]
+    fn this_process_does_not_outrank_itself() {
+        assert!(matches!(level(std::process::id()), Level::Rid(rid) if rid >= 0x1000));
+        assert!(!outranked(std::process::id()));
     }
 
     #[test]

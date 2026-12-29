@@ -13,7 +13,7 @@ use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, STATFL
 use windows::Win32::System::Variant::{VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_R4};
 use windows::core::{GUID, PWSTR, w};
 
-use crate::frame::{Bgra, to_bgr24};
+use crate::frame::Bgra;
 
 /// Same quality as the macOS client's frames.
 pub const QUALITY: f32 = 0.7;
@@ -34,8 +34,9 @@ impl Jpeg {
         Ok(Jpeg { factory })
     }
 
-    pub fn encode(&self, img: &Bgra) -> Result<Vec<u8>, String> {
-        let (stride, rows) = to_bgr24(img);
+    pub fn encode(&self, img: Bgra) -> Result<Vec<u8>, String> {
+        let (width, height) = (img.width, img.height);
+        let (stride, rows) = img.into_bgr24();
         // SAFETY: every pointer below is valid for its call; COM objects are
         // released when they drop.
         unsafe {
@@ -69,13 +70,13 @@ impl Jpeg {
                 props.Write(1, &bag, &value).map_err(err("quality"))?;
             }
             frame.Initialize(props.as_ref()).map_err(err("frame init"))?;
-            frame.SetSize(img.width, img.height).map_err(err("size"))?;
+            frame.SetSize(width, height).map_err(err("size"))?;
             let mut format: GUID = GUID_WICPixelFormat24bppBGR;
             frame.SetPixelFormat(&mut format).map_err(err("format"))?;
             if format != GUID_WICPixelFormat24bppBGR {
                 return Err("jpeg: encoder refused 24-bit BGR".into());
             }
-            frame.WritePixels(img.height, stride, &rows).map_err(err("pixels"))?;
+            frame.WritePixels(height, stride, &rows).map_err(err("pixels"))?;
             frame.Commit().map_err(err("frame commit"))?;
             encoder.Commit().map_err(err("commit"))?;
 

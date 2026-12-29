@@ -2,7 +2,9 @@
 //! (no title bar, so its accessibility tree holds only these controls) with
 //! a Name field, a Password field holding a known secret, and a button.
 //! It prints `ready pid=N` once shown, `pressed name=TEXT` on every press of
-//! the button, and exits by itself after two minutes.
+//! the button, and exits by itself after two minutes. `--dialog` also opens a
+//! plain window that belongs to it, and `--affinity=N` gives that one this
+//! `SetWindowDisplayAffinity`.
 
 #[cfg(not(windows))]
 fn main() {
@@ -22,14 +24,15 @@ fn main() {
 mod app {
     use std::io::Write;
 
-    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-    use windows::Win32::Graphics::Gdi::{COLOR_WINDOW, HBRUSH};
+    use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::Graphics::Gdi::{COLOR_WINDOW, CreateSolidBrush, HBRUSH};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
         BN_CLICKED, BS_PUSHBUTTON, CreateWindowExW, DefWindowProcW, DispatchMessageW, ES_AUTOHSCROLL, ES_PASSWORD,
         GetDlgItem, GetMessageW, GetWindowTextW, HMENU, IDC_ARROW, KillTimer, LoadCursorW, MSG, PostQuitMessage,
-        RegisterClassW, SW_SHOW, SetTimer, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND,
-        WM_DESTROY, WM_TIMER, WNDCLASSW, WS_BORDER, WS_CHILD, WS_POPUP, WS_TABSTOP, WS_VISIBLE,
+        RegisterClassW, SW_SHOW, SetTimer, SetWindowDisplayAffinity, ShowWindow, TranslateMessage,
+        WINDOW_DISPLAY_AFFINITY, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND, WM_DESTROY, WM_TIMER, WNDCLASSW, WS_BORDER,
+        WS_CHILD, WS_POPUP, WS_TABSTOP, WS_VISIBLE,
     };
     use windows::core::{PCWSTR, w};
 
@@ -161,6 +164,31 @@ mod app {
                 BUTTON_ID,
                 [100, 110, 140, 34],
             )?;
+            if std::env::args().any(|a| a == "--dialog") {
+                let class = w!("FreefallFixtureDialog");
+                RegisterClassW(&WNDCLASSW {
+                    lpszClassName: class,
+                    hbrBackground: CreateSolidBrush(COLORREF(0x0032_96C8)), // 0x00BBGGRR
+                    ..wc
+                });
+                let dialog = CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    class,
+                    w!("Fixture dialog"),
+                    WS_POPUP | WS_VISIBLE,
+                    480,
+                    160,
+                    240,
+                    140,
+                    Some(hwnd),
+                    None,
+                    Some(instance.into()),
+                    None,
+                )?;
+                if let Some(n) = std::env::args().find_map(|a| a.strip_prefix("--affinity=")?.parse().ok()) {
+                    SetWindowDisplayAffinity(dialog, WINDOW_DISPLAY_AFFINITY(n))?;
+                }
+            }
             let _ = ShowWindow(hwnd, SW_SHOW);
             SetTimer(Some(hwnd), 1, LIFETIME_MS, None);
             println!("ready pid={}", std::process::id());

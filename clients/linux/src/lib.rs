@@ -80,7 +80,7 @@ pub const CLIENT_NAME: &str = concat!(
 pub fn disclosure(a: &Args, stops: &StopMethods) -> String {
     let what = match &a.private {
         Some(name) => format!("only the windows of {name} (Private mode)"),
-        None => "your full screen (display 1)".into(),
+        None => format!("your full screen (display {})", a.display.unwrap_or(1)),
     };
     format!(
         "Freefall is sharing {what} with the brain at {} until this run ends. {}",

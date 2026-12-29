@@ -3,6 +3,7 @@
 //! goes to the session through a channel, via [`crate::hooks`]. Esc twice
 //! stops everything; other user input while the agent works takes over.
 
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -14,12 +15,14 @@ use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetMessageW, HC_ACTION, KBDLLHOOKSTRUCT, KillTimer, MSG, MSLLHOOKSTRUCT,
+    CallNextHookEx, DispatchMessageW, GetMessageW, HC_ACTION, HHOOK, KBDLLHOOKSTRUCT, KillTimer, MSG, MSLLHOOKSTRUCT,
     PM_NOREMOVE, PeekMessageW, PostThreadMessageW, SetTimer, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx,
-    WH_KEYBOARD_LL, WH_MOUSE_LL, WM_QUIT,
+    WH_KEYBOARD_LL, WH_MOUSE_LL, WM_QUIT, WM_TIMER,
 };
 
-use crate::hooks::{self, Pumped};
+use super::probe;
+use crate::elevated::Deaf;
+use crate::hooks::{self, Pumped, RENEW_S};
 
 // Reserve the process-wide sink until both the monitor and its hook thread
 // are gone. A delayed worker must never deliver input to a replacement.
@@ -93,6 +96,30 @@ unsafe extern "system" fn mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LR
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
 }
 
+/// Both hooks, or none: with only one, half of what the user does is unheard.
+fn install() -> Option<[HHOOK; 2]> {
+    // SAFETY: called on the hook thread, which runs the message loop they need.
+    unsafe {
+        let module = GetModuleHandleW(None).ok().map(|m| HINSTANCE(m.0));
+        let kb = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard), module, 0).ok()?;
+        match SetWindowsHookExW(WH_MOUSE_LL, Some(mouse), module, 0) {
+            Ok(ms) => Some([kb, ms]),
+            Err(_) => {
+                remove([kb, HHOOK::default()]);
+                None
+            }
+        }
+    }
+}
+
+/// An error is fine here: Windows may have removed the hook by itself.
+fn remove(hooks: [HHOOK; 2]) {
+    for h in hooks.into_iter().filter(|h| !h.is_invalid()) {
+        // SAFETY: a handle from SetWindowsHookExW, given back once.
+        let _ = unsafe { UnhookWindowsHookEx(h) };
+    }
+}
+
 pub struct Monitor {
     _owner: Arc<()>,
     post_quit: fn(u32) -> bool,
@@ -101,8 +128,15 @@ pub struct Monitor {
     stopping: Arc<AtomicBool>,
     /// Set when the hook loop exits without `Drop` requesting shutdown (hooks are gone).
     lost: Arc<AtomicBool>,
+    /// Whether a window that runs as administrator has the keyboard, and when
+    /// that was looked at last.
+    deaf: RefCell<(Deaf, f64)>,
     handle: Option<JoinHandle<()>>,
 }
+
+/// How often the window in front is looked at, seconds: the session drains
+/// far more often than that.
+const LOOK_S: f64 = 0.1;
 
 impl Monitor {
     /// Install both hooks. One monitor per process.
@@ -136,38 +170,37 @@ impl Monitor {
                     let mut msg = MSG::default();
                     // Create this thread's message queue before another thread can post WM_QUIT.
                     let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
-                    let module = GetModuleHandleW(None).ok().map(|m| HINSTANCE(m.0));
-                    let kb = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard), module, 0);
-                    let ms = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse), module, 0);
-                    let (kb, ms) = match (kb, ms) {
-                        (Ok(kb), Ok(ms)) => (kb, ms),
-                        (kb, ms) => {
-                            if let Ok(h) = kb {
-                                let _ = UnhookWindowsHookEx(h);
-                            }
-                            if let Ok(h) = ms {
-                                let _ = UnhookWindowsHookEx(h);
-                            }
-                            let _ = ready_tx.send(Err("monitor: cannot install the low-level hooks".into()));
-                            return;
-                        }
+                    let Some(first) = install() else {
+                        let _ = ready_tx.send(Err("monitor: cannot install the low-level hooks".into()));
+                        return;
                     };
+                    let mut installed = Some(first);
                     // Wake an idle GetMessageW even if posting WM_QUIT fails.
                     // A busy queue also checks the flag between messages.
                     let timer = SetTimer(None, 0, 100, None);
                     if timer == 0 {
-                        let _ = UnhookWindowsHookEx(kb);
-                        let _ = UnhookWindowsHookEx(ms);
+                        remove(first);
                         let _ = ready_tx.send(Err("monitor: cannot create shutdown timer".into()));
                         return;
                     }
                     let started = ready_tx.send(Ok(GetCurrentThreadId())).is_ok();
+                    let mut renewed = now();
                     while started && !thread_stopping.load(Ordering::SeqCst) {
                         let step = hooks::pumped(GetMessageW(&mut msg, None, 0, 0).0);
                         match step {
                             Pumped::Message => {
                                 let _ = TranslateMessage(&msg);
                                 DispatchMessageW(&msg);
+                                if msg.message == WM_TIMER && now() - renewed >= RENEW_S {
+                                    renewed = now();
+                                    installed = installed.and_then(|h| hooks::renew(h, remove, install));
+                                    if installed.is_none() {
+                                        // Nobody hears Esc now: the session stops.
+                                        ACTIVE_LOST.store(true, Ordering::SeqCst);
+                                        thread_lost.store(true, Ordering::SeqCst);
+                                        break;
+                                    }
+                                }
                             }
                             Pumped::Quit | Pumped::Failed => {
                                 // Never spin on -1, and fail safe if the loop ends
@@ -181,8 +214,9 @@ impl Monitor {
                         }
                     }
                     let _ = KillTimer(None, timer);
-                    let _ = UnhookWindowsHookEx(kb);
-                    let _ = UnhookWindowsHookEx(ms);
+                    if let Some(h) = installed {
+                        remove(h);
+                    }
                 }
             }) {
             Ok(handle) => handle,
@@ -213,6 +247,7 @@ impl Monitor {
             thread,
             stopping,
             lost,
+            deaf: RefCell::default(),
             handle: Some(handle),
         })
     }
@@ -223,6 +258,12 @@ impl Monitor {
         let mut events: Vec<UserEvent> = self.rx.try_iter().collect();
         if self.lost.swap(false, Ordering::SeqCst) {
             events.extend(hooks::hooks_lost(now()));
+        }
+        let (deaf, looked) = &mut *self.deaf.borrow_mut();
+        let t = now();
+        if t - *looked >= LOOK_S {
+            *looked = t;
+            events.extend(deaf.look(probe::front_outranked(), t));
         }
         events
     }

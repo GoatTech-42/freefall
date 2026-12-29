@@ -27,6 +27,8 @@ pub struct FakeCapture {
     pub grabs: Rc<RefCell<u32>>,
     /// Every grab fails with this error while it is set (a device reset).
     pub grab_fail: Rc<RefCell<Option<String>>>,
+    /// Why the user's screen is away (`Capture::screen_away`).
+    pub away: Rc<RefCell<Option<&'static str>>>,
     /// Windows the fake reports as password managers (global points).
     pub password_managers: Rc<RefCell<Vec<[f64; 4]>>>,
     /// The target pid each password manager read was scoped to.
@@ -68,6 +70,7 @@ impl FakeCapture {
             owner: None,
             grabs: Rc::new(RefCell::new(0)),
             grab_fail: Rc::default(),
+            away: Rc::default(),
             password_managers: Rc::default(),
             password_manager_targets: Rc::default(),
             plans: Rc::default(),
@@ -91,6 +94,9 @@ impl Default for FakeCapture {
 }
 
 impl Capture for FakeCapture {
+    fn screen_away(&self) -> Option<&'static str> {
+        *self.away.borrow()
+    }
     fn displays(&self) -> Vec<DisplayInfo> {
         vec![self.display.clone()]
     }

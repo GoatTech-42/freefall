@@ -5,12 +5,15 @@ pub mod at_point;
 pub mod audio;
 pub mod ax;
 pub mod capture;
+pub mod desk;
+pub mod displays;
 pub mod input;
 pub mod jpeg;
 pub mod monitor;
 pub mod open;
+pub mod paint;
 pub mod probe;
-
+pub mod secrets;
 use freefall_client_core::backend::Backends;
 use freefall_client_core::privacy::TargetBinding;
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoIncrementMTAUsage, CoInitializeEx};

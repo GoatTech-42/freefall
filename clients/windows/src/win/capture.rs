@@ -2,7 +2,8 @@
 //! the chosen monitor. Private mode (opt-in): one item per top-level window of
 //! the bound app instance, composited on black; no window means no frame,
 //! and a failed window capture means no frame (never a fallback to the
-//! monitor). D3D11 staging readback, then JPEG through WIC.
+//! monitor). A menu or dialog Windows refuses a capture item for draws itself
+//! instead (paint.rs) or is black. D3D11 staging readback, then JPEG through WIC.
 //!
 //! Capture sessions stay open between frames, so Windows keeps its yellow
 //! capture border around what is being shared for the whole run: the
@@ -22,25 +23,28 @@ use windows::Graphics::Capture::{
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Graphics::SizeInt32;
-use windows::Win32::Foundation::{HMODULE, LPARAM, RECT};
-use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+use windows::Win32::Foundation::{E_INVALIDARG, HMODULE};
+use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
     D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext,
     ID3D11Multithread, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
-use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO};
+use windows::Win32::Graphics::Gdi::HMONITOR;
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::System::WinRT::Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess};
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
-use windows::Win32::UI::WindowsAndMessaging::MONITORINFOF_PRIMARY;
-use windows::core::{BOOL, IInspectable, Interface};
+use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+use windows::core::{IInspectable, Interface};
 
 use super::jpeg::Jpeg;
+use super::paint;
 use super::probe;
+use super::secrets::Secrets;
+use crate::displays::{self, Displays};
 use crate::frame::{self, Bgra};
 use crate::winlist;
 
@@ -49,6 +53,7 @@ const FIRST_FRAME_WAIT: Duration = Duration::from_secs(2);
 /// One frame waiting to be read, one being read, and one free for the next
 /// to arrive in: with fewer, a frame that arrives during a read is dropped.
 const BUFFERS: i32 = 3;
+const DISPLAY_CHANGED: &str = "capture: the display changed while its picture was taken";
 const NO_FRAME: &str = "capture: Windows.Graphics.Capture sent no frame";
 
 fn err(what: &'static str) -> impl Fn(windows::core::Error) -> String {
@@ -62,14 +67,22 @@ struct D3d {
 }
 
 impl D3d {
+    /// The graphics card, or Windows' own software renderer where there is
+    /// none to use (a virtual machine): the same capture, only slower.
     fn new() -> Result<D3d, String> {
+        D3d::with(D3D_DRIVER_TYPE_HARDWARE).or_else(|card| {
+            D3d::with(D3D_DRIVER_TYPE_WARP).map_err(|soft| format!("{card}; with the software renderer: {soft}"))
+        })
+    }
+
+    fn with(driver: D3D_DRIVER_TYPE) -> Result<D3d, String> {
         let mut device: Option<ID3D11Device> = None;
         let mut context: Option<ID3D11DeviceContext> = None;
         // SAFETY: out pointers are valid for the call.
         unsafe {
             D3D11CreateDevice(
                 None,
-                D3D_DRIVER_TYPE_HARDWARE,
+                driver,
                 HMODULE::default(),
                 D3D11_CREATE_DEVICE_BGRA_SUPPORT,
                 None,
@@ -301,50 +314,16 @@ impl Drop for Stream {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Monitor {
-    handle: HMONITOR,
-    /// `[left, top, right, bottom]`, physical pixels.
-    rect: [i32; 4],
-}
-
-unsafe extern "system" fn collect_monitor(m: HMONITOR, _: HDC, _: *mut RECT, lparam: LPARAM) -> BOOL {
-    // SAFETY: lparam is the &mut Vec<(HMONITOR, bool, RECT)> passed below.
-    let out = unsafe { &mut *(lparam.0 as *mut Vec<(HMONITOR, bool, RECT)>) };
-    let mut info = MONITORINFO {
-        cbSize: size_of::<MONITORINFO>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: valid monitor handle from the enumeration and a sized struct.
-    if unsafe { GetMonitorInfoW(m, &mut info) }.as_bool() {
-        out.push((m, info.dwFlags & MONITORINFOF_PRIMARY != 0, info.rcMonitor));
-    }
-    BOOL(1)
-}
-
-/// Monitors, the primary first: display 1 is the primary monitor.
-fn monitors() -> Vec<Monitor> {
-    let mut found: Vec<(HMONITOR, bool, RECT)> = Vec::new();
-    // SAFETY: the callback only pushes into `found`, which outlives the call.
-    let _ = unsafe { EnumDisplayMonitors(None, None, Some(collect_monitor), LPARAM(&mut found as *mut _ as isize)) };
-    found.sort_by_key(|(_, primary, r)| (!primary, r.left, r.top));
-    found
-        .into_iter()
-        .map(|(handle, _, r)| Monitor {
-            handle,
-            rect: [r.left, r.top, r.right, r.bottom],
-        })
-        .collect()
-}
-
 pub struct WinCapture {
     d3d: D3d,
     jpeg: Jpeg,
-    monitors: Vec<Monitor>,
+    displays: Displays,
     /// Open streams: monitors keyed by -(display id), windows by HWND.
     streams: HashMap<isize, Stream>,
     /// Private mode: the bound app instance. None: full screen only.
     target: Option<TargetBinding>,
+    /// Where password fields are, read before and after every grab.
+    secrets: Secrets,
 }
 
 impl WinCapture {
@@ -361,16 +340,18 @@ impl WinCapture {
         if let Some(why) = frame::capture_unavailable(session, consent, supported, target.is_some()) {
             return Err(why);
         }
-        let monitors = monitors();
-        if monitors.is_empty() {
+        let mut displays = Displays::default();
+        displays.update(super::displays::found(), &super::displays::screen);
+        if displays.connected().next().is_none() {
             return Err("capture: no monitor".into());
         }
         Ok(WinCapture {
             d3d: D3d::new()?,
             jpeg: Jpeg::new()?,
-            monitors,
+            displays,
             streams: HashMap::new(),
             target,
+            secrets: Secrets::new(),
         })
     }
 
@@ -384,37 +365,32 @@ impl WinCapture {
     /// with live window/input coordinates. Cheap (EnumDisplayMonitors
     /// only); a failed enumeration keeps the last known layout.
     fn refresh_layout(&mut self) {
-        let fresh = monitors();
-        if fresh.is_empty() {
-            return;
+        for id in self.displays.update(super::displays::found(), &super::displays::screen) {
+            self.streams.remove(&-(id as isize));
         }
-        let old_pairs: Vec<(isize, [i32; 4])> = self.monitors.iter().map(|m| (m.handle.0 as isize, m.rect)).collect();
-        let new_pairs: Vec<(isize, [i32; 4])> = fresh.iter().map(|m| (m.handle.0 as isize, m.rect)).collect();
-        for key in winlist::stale_monitor_keys(&old_pairs, &new_pairs) {
-            self.streams.remove(&key);
-        }
-        self.monitors = fresh;
     }
 
+    /// The newest picture of a monitor and where it is, as the last
+    /// `refresh_layout` saw it: the plan was made from the same layout.
     fn monitor_stream(&mut self, display: u32) -> Result<(&Bgra, [i32; 4]), String> {
-        self.refresh_layout();
-        let m = *self
-            .monitors
-            .get(display.wrapping_sub(1) as usize)
+        let (handle, rect) = self
+            .displays
+            .get(display)
+            .map(|m| (m.handle, m.rect))
             .ok_or("capture: unknown display")?;
         let private = self.target.is_some();
         let key = -(display as isize);
         if !self.streams.contains_key(&key) {
             // SAFETY: a monitor handle from EnumDisplayMonitors.
             let interop = Self::interop().map_err(|e| annotate_runtime_error(e, private))?;
-            let item: GraphicsCaptureItem = unsafe { interop.CreateForMonitor(m.handle) }
+            let item: GraphicsCaptureItem = unsafe { interop.CreateForMonitor(HMONITOR(handle as *mut _)) }
                 .map_err(err("monitor item"))
                 .map_err(|e| annotate_runtime_error(e, private))?;
             let stream = Stream::open(&self.d3d, item).map_err(|e| annotate_runtime_error(e, private))?;
             self.streams.insert(key, stream);
         }
         let img = self.latest(key).map_err(|e| annotate_runtime_error(e, private))?;
-        Ok((img, m.rect))
+        Ok((img, rect))
     }
 
     /// The newest frame of the open stream `key`. A stream whose read failed
@@ -434,20 +410,6 @@ impl WinCapture {
             .ok_or_else(|| NO_FRAME.into())
     }
 
-    fn window_image(&mut self, hwnd: isize) -> Result<&Bgra, String> {
-        let private = self.target.is_some();
-        if !self.streams.contains_key(&hwnd) {
-            // SAFETY: a top-level window handle of the bound target, checked by the caller.
-            let interop = Self::interop().map_err(|e| annotate_runtime_error(e, private))?;
-            let item: GraphicsCaptureItem = unsafe { interop.CreateForWindow(probe::hwnd(hwnd)) }
-                .map_err(err("window item"))
-                .map_err(|e| annotate_runtime_error(e, private))?;
-            let stream = Stream::open(&self.d3d, item).map_err(|e| annotate_runtime_error(e, private))?;
-            self.streams.insert(hwnd, stream);
-        }
-        self.latest(hwnd).map_err(|e| annotate_runtime_error(e, private))
-    }
-
     /// The oldest of the frames this grab took from these streams.
     fn age(&self, keys: &[isize]) -> Option<Duration> {
         keys.iter().filter_map(|k| self.streams.get(k)?.age).max()
@@ -456,9 +418,9 @@ impl WinCapture {
     fn encode(&self, img: Bgra, owner: Option<TargetBinding>, age: Option<Duration>) -> Result<Frame, String> {
         let img = frame::fit(img, frame::MAX_EDGE);
         Ok(Frame {
-            jpeg: self.jpeg.encode(&img)?,
             width: img.width,
             height: img.height,
+            jpeg: self.jpeg.encode(img)?,
             owner,
             age,
         })
@@ -498,13 +460,16 @@ impl Capture for WinCapture {
         self.refresh_layout();
     }
 
+    fn screen_away(&self) -> Option<&'static str> {
+        super::desk::away()
+    }
+
     fn displays(&self) -> Vec<DisplayInfo> {
         // Per-monitor DPI aware: points are physical pixels on Windows.
-        self.monitors
-            .iter()
-            .enumerate()
-            .map(|(i, m)| DisplayInfo {
-                id: i as u32 + 1,
+        self.displays
+            .connected()
+            .map(|(id, m)| DisplayInfo {
+                id,
                 width_pt: (m.rect[2] - m.rect[0]) as f64,
                 height_pt: (m.rect[3] - m.rect[1]) as f64,
                 scale: 1.0,
@@ -516,32 +481,48 @@ impl Capture for WinCapture {
     fn display_bounds(&self, display: u32) -> Option<[f64; 4]> {
         // Layout is refreshed by the session (refresh()) before this read
         // each capture cycle; never the startup layout (#748).
-        let m = self.monitors.get(display.checked_sub(1)? as usize)?;
-        Some([
-            m.rect[0] as f64,
-            m.rect[1] as f64,
-            (m.rect[2] - m.rect[0]) as f64,
-            (m.rect[3] - m.rect[1]) as f64,
-        ])
+        self.displays.get(display).map(|m| displays::bounds(m.rect))
     }
 
     fn windows(&self) -> Vec<WindowInfo> {
-        probe::windows().into_iter().map(|(_, w)| w).collect()
+        let mut windows = probe::windows();
+        if let Some(target) = self.target {
+            // What the plan is made from is what a frame is made from: the
+            // desktop and the taskbars of File Explorer are not shared.
+            let shared = winlist::shared_windows(winlist::paint_order(&windows, target), |hwnd| {
+                probe::class_name(probe::hwnd(hwnd))
+            });
+            windows.retain(|(h, w)| w.owner != target || !w.on_screen || shared.iter().any(|(s, _)| s == h));
+        }
+        windows.into_iter().map(|(_, w)| w).collect()
     }
 
     fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Frame, String> {
         let Some(keep) = &plan.keep else {
             // Full screen: the monitor, cropped to the plan's region.
+            let mut secret = self.secrets.read(None);
+            let before = self.displays.get(display).cloned();
             let (img, rect) = self.monitor_stream(display)?;
             let mut img = frame::crop(img, [rect[0] as f64, rect[1] as f64], plan.region)?;
-            let hide = plan.hidden_after_grab(|| probe::password_manager_windows_for(plan.target_pid));
-            black_out(&mut img.data, img.width, img.height, 4, plan.region, &hide);
+            // The screens can change while a picture is on its way (one is
+            // unplugged, turned or scaled). The plan was for the old layout:
+            // this picture is not sent, and the next one is planned anew.
+            self.refresh_layout();
+            if before.as_ref() != self.displays.get(display) {
+                return Err(DISPLAY_CHANGED.into());
+            }
+            secret.extend(self.secrets.read(None));
+            secret.extend(plan.hidden_after_grab(|| probe::password_manager_windows_for(plan.target_pid)));
+            black_out(&mut img.data, img.width, img.height, 4, plan.region, &secret);
             let age = self.age(&[-(display as isize)]);
             return self.encode(img, None, age);
         };
         // Private mode: only the bound instance's own windows, each from its
         // own capture item. Anything missing fails closed.
         let target = self.target.ok_or("capture: Private mode without a bound target")?;
+        // Password fields, before the pixels and again after them: a page can
+        // scroll in between, and both places are covered.
+        let mut secret = self.secrets.read(Some(target.pid));
         let windows = probe::windows();
         // File Explorer: its folder windows, not the desktop and taskbars it
         // also owns (public #3285), as UI Automation reads it.
@@ -568,8 +549,8 @@ impl Capture for WinCapture {
         let live: Vec<isize> = wanted.iter().map(|(h, _, _)| *h).collect();
         self.streams.retain(|k, _| *k < 0 || live.contains(k));
         // A secondary window Windows refuses a capture item for (0x80070057
-        // on Windows 10) is left out, not the whole frame (public #2538):
-        // frame::read_windows. Each window is read once per frame, in paint
+        // on Windows 10) draws itself or is black, and never fails the whole
+        // frame (public #2538): frame::read_windows. Each window is read once per frame, in paint
         // order; the largest is the main one.
         let mut hwnds: Vec<isize> = Vec::new();
         for (h, _, _) in &wanted {
@@ -583,25 +564,36 @@ impl Capture for WinCapture {
             .map(|w| w.0);
         let private = self.target.is_some();
         let read = frame::read_windows(&hwnds, main, |hwnd| {
-            if !self.streams.contains_key(&hwnd) {
-                // SAFETY: a top-level window handle of the bound target, checked above.
+            let img = if self.streams.contains_key(&hwnd) {
+                self.latest(hwnd).cloned()
+            } else {
                 let interop = Self::interop().map_err(|e| annotate_runtime_error(e, private))?;
+                // SAFETY: a top-level window handle of the bound target, checked above.
                 let item: Result<GraphicsCaptureItem, _> = unsafe { interop.CreateForWindow(probe::hwnd(hwnd)) };
                 match item {
-                    Ok(item) => {
-                        let stream = Stream::open(&self.d3d, item).map_err(|e| annotate_runtime_error(e, private))?;
+                    Ok(item) => Stream::open(&self.d3d, item).and_then(|stream| {
                         self.streams.insert(hwnd, stream);
-                    }
+                        self.latest(hwnd).cloned()
+                    }),
                     // Asked again on the next frame (a menu may be gone by then).
                     Err(e) => {
-                        return Ok(frame::WindowRead::Refused(annotate_runtime_error(
-                            err("window item")(e),
-                            private,
-                        )));
+                        // SAFETY: a plain query; null when no window is in front.
+                        let front = unsafe { GetForegroundWindow() }.0 as isize;
+                        let why = annotate_runtime_error(frame::window_item_error(&hwnds, hwnd, front, &e), private);
+                        // Windows refuses a menu, a list or a dialog this way:
+                        // that one window draws itself.
+                        if e.code() != E_INVALIDARG || Some(hwnd) == main {
+                            return Ok(frame::WindowRead::Refused(why));
+                        }
+                        let rect = wanted.iter().find(|(h, _, _)| *h == hwnd).map(|(_, rect, _)| *rect);
+                        match rect.ok_or("it is gone".into()).and_then(|r| paint::window(hwnd, r)) {
+                            Ok(img) => Ok(img),
+                            Err(e) => return Ok(frame::WindowRead::Refused(format!("{why}; {e}"))),
+                        }
                     }
                 }
             }
-            let img = self.window_image(hwnd)?.clone();
+            .map_err(|e| annotate_runtime_error(e, private))?;
             // Checked again after the read: a Store frame can be handed to
             // another app between the check above and the capture. Its pixels
             // are dropped, never composited.
@@ -618,8 +610,9 @@ impl Capture for WinCapture {
         // A refused window is painted black in its place in the paint order,
         // so the windows under it never show where it really sits.
         let mut img = frame::composite_windows(plan.region, &wanted, &read);
-        let hide = plan.hidden_after_grab(|| probe::password_manager_windows_for(plan.target_pid));
-        black_out(&mut img.data, img.width, img.height, 4, plan.region, &hide);
+        secret.extend(self.secrets.read(Some(target.pid)));
+        secret.extend(plan.hidden_after_grab(|| probe::password_manager_windows_for(plan.target_pid)));
+        black_out(&mut img.data, img.width, img.height, 4, plan.region, &secret);
         let age = self.age(&hwnds);
         self.encode(img, Some(target), age)
     }

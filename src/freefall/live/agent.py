@@ -27,13 +27,14 @@ from PIL import Image, ImageChops
 
 from .. import draw
 from ..audio.utterance import is_stop
-from ..commands import MAX_ACT_LINES, POINTER, VERB_ALIASES, Command, Rejected, parse_line
+from ..brain.prompt import now_line
+from ..commands import MAX_ACT_LINES, POINTER, VERB_ALIASES, Command, Rejected, parse_line, quote
 from ..decide.base import Question
 from ..redact import describe_error
 from ..types import Frame, ToolSpec
 from .base import PER_MINUTE, LiveBackend, LiveEvent, Usage
 from .echo import TranscriptEcho, word_count
-from .resolve import Found, Resolver
+from .resolve import STOP, Found, Resolver
 
 _DEFAULT_TURN = "Act with tools as soon as the request is clear, even mid-sentence; harmless steps need no permission. Keep spoken replies to a few words and never read out coordinates."
 _SPOKEN_TURN = (
@@ -41,6 +42,9 @@ _SPOKEN_TURN = (
     "Let the user finish before acting. Respond once in a short, complete sentence unless asked for detail. "
     "Avoid narrating routine steps and never read out coordinates."
 )
+
+# Its \n and \t would send Return and Tab when written with one backslash.
+_EXAMPLE_PATH = r"C:\new\test.txt"
 
 LIVE_PROMPT = f"""You are Freefall, a voice and screen assistant on the user's {
     "Windows PC" if sys.platform == "win32" else "Mac"
@@ -50,9 +54,13 @@ LIVE_PROMPT = f"""You are Freefall, a voice and screen assistant on the user's {
 
 Tools:
 - act(lines): run Freefall command lines in order, one per item:
-    click @"target"    double @"target"    move @"target"    scroll @"target" 0 5
+    click @"target"    double @"target"    move @"target"    scroll @"target" 0 400
     type "text"        press enter         press {"ctrl" if sys.platform == "win32" else "cmd"}+a       wait 300
   @"target" is a short description of a visible element ("search field", "Search button", "second result"); Freefall locates it. A ref from find (@t1) also works. Never write pixel coordinates.
+  The two numbers of scroll are how far, in pixels right and down: 0 400 is about half a page down, 0 -400 up. scroll @"page" 0 400 scrolls in the middle of the window.
+  In a quoted text write \\\\ for one backslash, \\n for a new line and \\t for a tab. To type {
+    _EXAMPLE_PATH
+}, call act with {json.dumps({"lines": ["type " + quote(_EXAMPLE_PATH)]})}
   To fill a field: click @"the field", then type "text", then press enter if it should submit.{
     ""
     if sys.platform == "win32"
@@ -179,6 +187,8 @@ REF = re.compile(r'(?:(?<=^)|(?<=[\s(,]))@(?:"([^"]+)"|\'([^\']+)\'|(t\d+)\b)')
 # Guide's `point` (it shows a place, never acts), whose target is only the
 # word right after it: `point "instruction"` is text and stays verbatim.
 REF_VERBS = POINTER | {"point"}
+# What a scroll may name instead of a control: "the page", "this window".
+AREA_WORDS = STOP | {"app", "area", "center", "centre", "content", "contents", "document", "main", "middle", "view"}
 RAW_TOLERANCE_PX = 16
 
 
@@ -226,7 +236,12 @@ def diff_box(
     if box is None:
         return 0.0, None
     sx, sy = cur.width / w, cur.height / h
-    full = (int(box[0] * sx), int(box[1] * sy), int(box[2] * sx) + 1, int(box[3] * sy) + 1)
+    full = (
+        int(box[0] * sx),
+        int(box[1] * sy),
+        min(cur.width, int(box[2] * sx) + 1),
+        min(cur.height, int(box[3] * sy) + 1),
+    )
     frac = (box[2] - box[0]) * (box[3] - box[1]) / (w * h)
     return frac, full
 
@@ -335,6 +350,12 @@ def _consume_result(task: asyncio.Task) -> None:
         task.exception()
 
 
+def named_target(found: Found) -> dict:
+    """What a found target is called, as an element for the safety check. One
+    found on the picture has only the words it was looked for with."""
+    return found.element if found.element is not None else {"role": found.role, "title": found.label}
+
+
 class LiveAgent:
     closed = False  # set by close(); a closed agent never starts or runs a tool
 
@@ -374,6 +395,9 @@ class LiveAgent:
         self.trace: list[dict[str, Any]] = []
         self.metrics = LiveMetrics()
         self.refs: dict[str, Found] = {}
+        # For each ref the words it was looked for with and the picture it was found on.
+        self._ref_seen: dict[str, tuple[str, tuple | None]] = {}
+        self.line_targets: list[dict] = []  # what the line just resolved points at (_resolve_line)
         self.tasks: set[asyncio.Task] = set()
         self._tool_tasks: dict[str, asyncio.Task] = {}
         self._cancelled_calls: set[str] = set()
@@ -436,7 +460,8 @@ class LiveAgent:
         prompt = LIVE_PROMPT
         if self.speak and self.backend.name.startswith("openai-realtime:"):
             prompt = prompt.replace(_DEFAULT_TURN, _SPOKEN_TURN)
-        await self.backend.connect(prompt, TOOLS)
+        # The date, for "next Friday": the model has no clock.
+        await self.backend.connect(f"{prompt}\n\n{now_line()}", TOOLS)
         self.metrics.started_t = self.s.clock.now()
         self.loops = [
             asyncio.create_task(self._events()),
@@ -975,12 +1000,60 @@ class LiveAgent:
         except Exception as exc:
             self.metrics.errors.append(f"tool reply: {exc}"[:200])
 
-    def _ref(self, found: Found) -> str:
+    def _ref(self, found: Found, target: str = "", seen: tuple | None = None) -> str:
         key = f"t{len(self.refs) + 1}"
         self.refs[key] = found
+        self._ref_seen[key] = (target, self._screen() if seen is None else seen)
         return key
 
+    def _screen(self) -> tuple:
+        """Differs when the picture changed (FrameRing.changes) or its size did."""
+        f = self.s.ring.newest()
+        return self.s.ring.changes, f and f.width, f and f.height
+
+    async def _ref_now(self, key: str) -> tuple[Found | None, str | None]:
+        """The control behind a find ref, where it is now. Its place counts
+        only on the picture it was found on: after a scroll or a moved window
+        something else is there, so it is looked for again, and a control
+        that is not surely the same one is refused."""
+        found = self.refs.get(key)
+        if found is None:
+            return None, f"unknown ref {key}"
+        target, seen = self._ref_seen.get(key, ("", None))
+        now = self._screen()
+        if seen == now:
+            return found, None
+        try:
+            if found.element is not None:
+                fresh = await self.resolver.again(found)
+            else:
+                fresh = await self.resolver.find(target) if target else None
+        except Exception:
+            fresh = None
+        if fresh is None:
+            return None, f"stale ref {key}: the screen changed and that target was not found again; use find"
+        self.refs[key], self._ref_seen[key] = fresh, (target, now)
+        return fresh, None
+
+    def _scroll_area(self, line: str) -> str | None:
+        """`scroll @"the page" 0 400` with the middle of the front window (of
+        the picture, when the client names no window) as its place, as a typed
+        "scroll down" does. None when the line names something else."""
+        ref, frame = REF.search(line), self.s.ring.newest()
+        said = set(re.findall(r"\w+", (ref.group(1) or ref.group(2) or "").casefold())) if ref else set()
+        if frame is None or not said or not said <= AREA_WORDS:
+            return None
+        x, y = frame.width // 2, frame.height // 2
+        if getattr(self.s, "ax_frame", None) == [frame.width, frame.height]:
+            for wx, wy, w, h in self.s.ax_windows:  # the front one first; no small panel
+                if w * 6 >= frame.width and h * 6 >= frame.height:
+                    x, y = int(wx + w / 2), int(wy + h / 2)
+                    break
+        x, y = min(max(x, 0), frame.width - 1), min(max(y, 0), frame.height - 1)
+        return f"{line[: ref.start()]}{x} {y}{line[ref.end() :]}"
+
     async def tool_find(self, target: str = "") -> dict:
+        seen = self._screen()
         f = await self.resolver.find(target, wait_s=0.6)
         if f is None:
             return {"ok": True, "found": False, "target": target}
@@ -991,13 +1064,21 @@ class LiveAgent:
             color="#4285ff",
             ttl_ms=900,
         )
-        return {"ok": True, "found": True, "ref": self._ref(f), "label": f.label, "via": f.via}
+        return {"ok": True, "found": True, "ref": self._ref(f, target, seen), "label": f.label, "via": f.via}
 
     async def _resolve_line(self, line: str) -> tuple[str | None, str | None]:
-        """Replace @"target" / @tN with coordinates. Returns (line, error)."""
+        """Replace @"target" / @tN with coordinates. Returns (line, error).
+        `line_targets` keeps what the line points at: the coordinates alone
+        do not say that it is a Send button."""
+        named: list[Found] = []
+        self.line_targets = []
         m_verb = _VERB.match(line)
         verb = VERB_ALIASES.get(m_verb.group(1).lower(), m_verb.group(1).lower()) if m_verb else ""
         resolved = line
+        if verb == "scroll" and (area := self._scroll_area(line)) is not None:
+            frame = self.s.ring.newest()
+            p = parse_line(area, width=frame.width, height=frame.height)
+            return (area, None) if isinstance(p, Command) else (None, f"bad line {line!r}")
         if verb in REF_VERBS and REF.search(resolved):
             parts: list[str] = []
             pos = 0
@@ -1008,15 +1089,18 @@ class LiveAgent:
                 parts.append(resolved[pos : m.start()])
                 desc = m.group(1) or m.group(2)
                 if desc:
+                    seen = self._screen()
                     f = await self.resolver.find(desc)
                     if f is None:
-                        return None, f"could not find {desc!r} on screen"
-                    self._ref(f)
+                        hint = '; scroll @"page" scrolls in the middle of the window' if verb == "scroll" else ""
+                        return None, f"could not find {desc!r} on screen{hint}"
+                    self._ref(f, desc, seen)
                 else:
-                    f = self.refs.get(m.group(3))
+                    f, err = await self._ref_now(m.group(3))
                     if f is None:
-                        return None, f"unknown ref {m.group(3)}"
+                        return None, err
                 parts.append(f"{f.x} {f.y}")
+                named.append(f)
                 pos = m.end()
             parts.append(resolved[pos:])
             resolved = "".join(parts)
@@ -1033,11 +1117,16 @@ class LiveAgent:
                 else [(p.args["x"], p.args["y"])]
             )
             for x, y in pts:
-                near = any(
-                    abs(f.x - x) <= RAW_TOLERANCE_PX and abs(f.y - y) <= RAW_TOLERANCE_PX for f in self.refs.values()
-                )
+                near = [
+                    f
+                    for f in self.refs.values()
+                    if abs(f.x - x) <= RAW_TOLERANCE_PX and abs(f.y - y) <= RAW_TOLERANCE_PX
+                ]
                 if not near:
                     return None, f'{line!r}: use @"description" or a find ref, not raw coordinates'
+                if not any((f.x, f.y) == (x, y) for f in named):
+                    named += near  # written as numbers: whatever was found there
+        self.line_targets = [named_target(f) for f in named]
         return resolved, None
 
     async def tool_act(self, lines: list[str] | str = ()) -> dict:
@@ -1077,7 +1166,8 @@ class LiveAgent:
                         return {"ok": False, "done": done, "error": describe_error(exc, 200)}
                     if err:
                         return {"ok": False, "done": done, "error": err}
-                    out = await self.s.live_act([resolved])
+                    named = self.line_targets
+                    out = await (self.s.live_act([resolved], named) if named else self.s.live_act([resolved]))
                     status = out[-1] if out else "no result"
                     done.append(status)
                     self.last_act_t = self.s.clock.now()

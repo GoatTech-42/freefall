@@ -181,6 +181,7 @@ class GeminiInteractionsBackend:
             additional_headers={"x-goog-api-key": self._key},
             max_size=16 << 20,
             proxy=ws_proxy(self.url),
+            happy_eyeballs_delay=0.25,  # IPv6 may lead nowhere: try the next address too
         )
         self._ws = await self._cm.__aenter__()
 

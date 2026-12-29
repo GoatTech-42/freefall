@@ -119,6 +119,8 @@ class Found:
     ms: float
     score: float = 1.0
     role: str = ""
+    # The accessibility entry it came from, with every name the app gives it.
+    element: dict | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {"x": self.x, "y": self.y, "label": self.label, "via": self.via, "ms": round(self.ms, 1)}
@@ -285,6 +287,7 @@ class Resolver:
             (time.perf_counter() - t0) * 1000,
             score,
             c.get("role", ""),
+            element=c,
         )
 
     async def _choose(self, target: str, cands: list[dict]) -> dict | None:
@@ -346,6 +349,19 @@ class Resolver:
             for t in tasks:
                 t.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def again(self, found: Found) -> Found | None:
+        """Where a control found in the accessibility tree is now: the one
+        entry with the same role, id and name. None when it is gone, when more
+        than one fits, or when the client does not answer."""
+        t0 = time.perf_counter()
+        cands = await self.ax_query() if self.ax_query is not None and found.element is not None else None
+
+        def same(c: dict) -> tuple:
+            return c.get("role", ""), c.get("id") or "", describe(c)
+
+        fits = [c for c in cands or () if same(c) == same(found.element)]
+        return self._found(fits[0], found.via, t0, found.score) if len(fits) == 1 else None
 
     async def find(self, target: str, *, wait_s: float = 1.5) -> Found | None:
         """AX first (retrying briefly: the element may be about to appear),

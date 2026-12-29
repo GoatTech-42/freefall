@@ -33,12 +33,12 @@ pub fn outranks(ours: Option<u32>, theirs: Level) -> bool {
 }
 
 /// The shared app, or the window under the pointer, runs as administrator.
-pub const THERE: &str = "elevated_target: that window runs as administrator and Freefall does not, so Windows lets \
-Freefall neither click nor type in it. Nothing was done. Ask the user with say to do this step, or to start that app \
+pub const THERE: &str = "elevated_target: that window runs as administrator, or Windows does not say whether it \
+does, and Freefall does not, so Windows may drop its clicks and keys there. Nothing was done. Ask the user with say to do this step, or to start that app \
 again without administrator rights";
 /// Another window that runs as administrator has the keyboard.
-pub const IN_FRONT: &str = "elevated_target: the window in front runs as administrator, and Esc twice cannot stop \
-Freefall from there, so nothing was done. Ask the user with say to click another window, then try again";
+pub const IN_FRONT: &str = "elevated_target: the window in front runs as administrator, or Windows does not say \
+whether it does. Esc twice may not stop Freefall from there, so nothing was done. Ask the user with say to click another window, then try again";
 
 /// May this line run? `there`: the shared app outranks this client. `front`:
 /// the window with the keyboard does.
@@ -78,12 +78,12 @@ pub fn check_points(
 pub fn before_the_run(name: &str, mode: Mode) -> Result<String, String> {
     match mode {
         Mode::Background | Mode::Drive => Err(format!(
-            "elevated_target: {name} runs as administrator and Freefall does not, so Windows lets Freefall neither \
-             click nor type in it. Close {name}, start it without \"Run as administrator\", then try again"
+            "elevated_target: {name} runs as administrator, or Windows does not say whether it does, and Freefall \
+             does not, so Windows may drop its clicks and keys there. Close {name}, start it without \"Run as administrator\", then try again"
         )),
         Mode::DryRun | Mode::Guide => Ok(format!(
-            "{name} runs as administrator: Freefall can show it to the model, but Windows would not let Freefall \
-             click or type in it"
+            "{name} runs as administrator, or Windows does not say whether it does: Freefall can show it to the \
+             model, but Windows may not let Freefall click or type in it"
         )),
     }
 }
@@ -137,6 +137,8 @@ mod tests {
         ] {
             let e = check(there, front).unwrap_err();
             assert!(e.starts_with("elevated_target: ") && e.contains(says), "{e}");
+            // What cannot be read is refused as well, and is not called more.
+            assert!(e.contains("or Windows does not say"), "{e}");
         }
     }
 
@@ -161,13 +163,16 @@ mod tests {
     fn a_run_that_can_do_nothing_does_not_start() {
         for mode in [Mode::Background, Mode::Drive] {
             let e = before_the_run("regedit", mode).unwrap_err();
-            assert!(e.starts_with("elevated_target: regedit runs as administrator"), "{e}");
+            assert!(
+                e.starts_with("elevated_target: regedit runs as administrator, or Windows does not say"),
+                "{e}"
+            );
         }
         for mode in [Mode::DryRun, Mode::Guide] {
             assert!(
                 before_the_run("regedit", mode)
                     .unwrap()
-                    .contains("runs as administrator")
+                    .contains("runs as administrator, or Windows does not say")
             );
         }
     }

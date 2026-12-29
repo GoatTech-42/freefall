@@ -691,8 +691,8 @@ RECOVERY_HINTS = {
     "elements, or click into the field first; never repeat the same line.",
     # Windows: the window in front (or under the point) runs as administrator,
     # and Windows drops input from every app that does not. Nothing was sent.
-    "elevated_target": "that window runs as administrator, and Windows lets no ordinary app click or type in it, so "
-    "nothing was sent. Do not try it again. Do the rest without that window if you can; otherwise use say to ask the "
+    "elevated_target": "that window runs as administrator, or Windows does not say whether it does, and it lets no "
+    "ordinary app click or type in one that does, so nothing was sent. Do not try it again. Do the rest without that window if you can; otherwise use say to ask the "
     "user to do that step themselves.",
     "background_drag": "the mouse button cannot be held down in Background mode on Windows, so nothing was drawn, "
     "selected or moved. Use the listed elements, menus or single keys instead, or say so with say.",

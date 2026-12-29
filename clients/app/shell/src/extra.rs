@@ -427,6 +427,11 @@ pub fn history_clear(app: State<'_, Arc<App>>) -> Result<(), String> {
     app.history.clear()
 }
 
+#[tauri::command(async)]
+pub fn history_remove(app: State<'_, Arc<App>>, uid: String) -> Result<(), String> {
+    app.history.remove(&uid)
+}
+
 /// Per-app notes are stored and checked by the brain; this runs its tool.
 #[tauri::command]
 pub async fn notes(

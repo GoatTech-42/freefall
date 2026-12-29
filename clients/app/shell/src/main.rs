@@ -751,6 +751,7 @@ fn main() {
             extra::open_mic_settings,
             extra::provider_models,
             extra::server_set,
+            extra::history_remove,
             extra::onboarding
         ])
         .setup(move |tauri_app| {

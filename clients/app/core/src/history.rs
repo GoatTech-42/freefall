@@ -172,12 +172,27 @@ impl History {
         }
         let excess = all.len().saturating_sub(MAX_ENTRIES);
         all.drain(..excess);
-        if t.state != TaskState::Running
-            && let Some(path) = &self.path
-            && let Ok(bytes) = serde_json::to_vec(&all.iter().map(Entry::persisted).collect::<Vec<_>>())
-        {
-            let _ = crate::settings::write_private(path, &bytes);
+        if t.state != TaskState::Running {
+            let _ = self.save(&all);
         }
+    }
+
+    fn save(&self, all: &[Entry]) -> Result<(), String> {
+        let Some(path) = &self.path else { return Ok(()) };
+        let kept: Vec<Entry> = all.iter().map(Entry::persisted).collect();
+        crate::settings::write_private(path, &serde_json::to_vec(&kept).map_err(|e| e.to_string())?)
+    }
+
+    /// Forget one task, in the file too. One that still runs stays: its next
+    /// line would bring it back.
+    pub fn remove(&self, uid: &str) -> Result<(), String> {
+        let mut all = self.entries.lock().unwrap();
+        let mut left = all.clone();
+        left.retain(|e| e.uid != uid || e.state == "running");
+        // Only what is gone from the file is gone from the list.
+        self.save(&left)?;
+        *all = left;
+        Ok(())
     }
 
     /// This run's part of every uid: a task's uid is `<run>-<task id>`.
@@ -285,6 +300,23 @@ mod tests {
         std::fs::write(d.join("history.json"), old).unwrap();
         assert_eq!(History::open(&d).list()[0].note, None);
         assert_eq!(History::open(&d).list().len(), 1);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn one_task_is_forgotten_in_the_file_too_unless_it_runs() {
+        let d = std::env::temp_dir().join(format!("ff-history-one-{}", std::process::id()));
+        let h = History::open(&d);
+        for (id, state) in [(1, TaskState::Done), (2, TaskState::Done), (3, TaskState::Running)] {
+            h.record(&task(id, state, 1));
+        }
+        let uid = |id| format!("{}-{id}", h.run());
+        h.remove(&uid(1)).unwrap();
+        h.remove(&uid(3)).unwrap();
+        h.remove("nothing").unwrap();
+        let ids = |h: &History| h.list().into_iter().map(|e| e.uid).collect::<Vec<_>>();
+        assert_eq!(ids(&h), [uid(3), uid(2)]);
+        assert_eq!(ids(&History::open(&d)), [uid(3), uid(2)]);
         std::fs::remove_dir_all(&d).unwrap();
     }
 

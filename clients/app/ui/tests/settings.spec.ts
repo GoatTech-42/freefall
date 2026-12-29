@@ -45,7 +45,7 @@ describe('SettingsView', () => {
   it('the theme is the one of the system unless chosen', async () => {
     const { api, w } = mountIt('general')
     const theme = w.get('[data-testid="theme"]')
-    expect(theme.text()).toBe('Same as Windows')
+    expect(theme.text()).toBe('Same as the system')
     await theme.trigger('click')
     await w.get('[data-option="dark"]').trigger('click')
     expect(api.settingsSet).toHaveBeenCalledWith({ theme: 'dark' })
@@ -493,6 +493,32 @@ describe('HistoryView', () => {
     expect(w.text()).toContain('Clear 2 tasks?')
     await w.get('[data-testid="history-clear-yes"]').trigger('click')
     expect(m.api.historyClear).toHaveBeenCalled()
+  })
+  it('deletes one task after a question, and says so when that fails', async () => {
+    let list = [entry({}), entry({ uid: 'b', text: 'write report' }), entry({ uid: 'c', text: 'long one', state: 'running' })]
+    const m = mockApi({ historyList: vi.fn(async () => list), historyRemove: vi.fn(async (uid: string) => { list = list.filter((e) => e.uid !== uid) }) })
+    const w = mount(HistoryView, { props: { api: m.api, canRun: true, canAct: true }, attachTo: document.body })
+    await flushPromises()
+    await w.get('[data-uid="c"]').trigger('click')
+    expect(w.find('[data-testid="history-remove"]').exists()).toBe(false)
+    await w.get('[data-uid="b"]').trigger('click')
+    const remove = async () => {
+      await w.get('[data-testid="history-remove"] [data-act="ask"]').trigger('click')
+      expect(w.get('[data-testid="history-remove"]').text()).toContain('Delete it from History?')
+      await w.get('[data-testid="history-remove"] [data-act="yes"]').trigger('click')
+      await flushPromises()
+    }
+    vi.mocked(m.api.historyRemove).mockRejectedValueOnce('disk full')
+    await remove()
+    expect(w.get('[role="alert"]').text()).toBe('The task was not deleted: disk full')
+    expect(w.emitted('forgotten')).toBeUndefined()
+    await remove()
+    expect(m.api.historyRemove).toHaveBeenLastCalledWith('b')
+    expect(w.emitted('forgotten')).toEqual([['b']])
+    expect(w.findAll('[data-uid]').map((r) => r.attributes('data-uid'))).not.toContain('b')
+    expect(w.find('[role="alert"]').exists()).toBe(false)
+    expect(document.activeElement?.className).toBe('hrow')
+    w.unmount()
   })
   it('follows the running task, and Stop reaches it', async () => {
     const live = (state: 'running' | 'done') => [{ id: 3, text: 'long one', mode: 'guide' as const, app: null, state, lines: [], error: null, started_ms: Date.now() }]

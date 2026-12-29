@@ -57,6 +57,7 @@ export function mockApi(over: Record<string, unknown> = {}) {
     speechCancel: vi.fn(async () => {}),
     speechRemove: vi.fn(async () => {}),
     historyList: vi.fn(async () => []),
+    historyRemove: vi.fn(async () => {}),
     historyClear: vi.fn(async () => {}),
     notes: vi.fn(async () => ({ ok: true, error: null, app: null, apps: {}, enabled: true })),
     updateCheck: vi.fn(async () => ({ status: 'up-to-date' })),

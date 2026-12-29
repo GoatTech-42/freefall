@@ -34,6 +34,7 @@ fn main() {
         "permissions_check",
         "chatgpt_check",
         "onboarding",
+        "history_remove",
         "server_set",
         "provider_models",
         "open_mic_settings",

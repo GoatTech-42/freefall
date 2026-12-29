@@ -5,13 +5,14 @@ import { appLabel } from '../apps'
 import { clock, filterEntries, groupEntries, thread } from '../history'
 import { format, t } from '../i18n'
 import type { HistoryEntry, SettingsTab, TaskInfo } from '../types'
+import ConfirmRemove from './ConfirmRemove.vue'
 import Icon from './Icon.vue'
 import TaskResult from './TaskResult.vue'
 import TitleBar from './TitleBar.vue'
 
 // Tasks of past runs with what happened. Kept on this computer only.
-const props = defineProps<{ api: Pick<Api, 'historyList' | 'historyClear' | 'hideWindow'>; canRun: boolean; canAct: boolean; tasks?: (TaskInfo & { started_ms: number })[]; run?: number }>()
-const emit = defineEmits<{ stop: [string]; back: []; again: [HistoryEntry]; act: [HistoryEntry]; settings: [SettingsTab]; cleared: [] }>()
+const props = defineProps<{ api: Pick<Api, 'historyList' | 'historyClear' | 'historyRemove' | 'hideWindow'>; canRun: boolean; canAct: boolean; tasks?: (TaskInfo & { started_ms: number })[]; run?: number }>()
+const emit = defineEmits<{ stop: [string]; back: []; again: [HistoryEntry]; act: [HistoryEntry]; settings: [SettingsTab]; cleared: []; forgotten: [string] }>()
 const entries = ref<HistoryEntry[] | null>(null)
 const query = ref('')
 const selected = ref<string | null>(null)
@@ -58,6 +59,23 @@ async function clear() {
   await nextTick()
   document.querySelector<HTMLElement>('[data-testid="back"]')?.focus()
 }
+async function forget(uid: string) {
+  problem.value = ''
+  const rows = () => Array.from(document.querySelectorAll<HTMLElement>('.hrow'))
+  const at = rows().findIndex((r) => r.dataset.uid === uid)
+  try {
+    await props.api.historyRemove(uid)
+  } catch (e) {
+    problem.value = format('history.not_removed', { why: String(e) })
+    return
+  }
+  selected.value = null
+  emit('forgotten', uid)
+  await load()
+  await nextTick()
+  // The row is gone: the one that took its place, or the one before it.
+  ;(rows()[at] ?? rows()[at - 1] ?? document.querySelector<HTMLElement>('[data-testid="back"]'))?.focus()
+}
 onMounted(load)
 </script>
 
@@ -80,6 +98,7 @@ onMounted(load)
             <div v-if="e.uid === selected" class="hd" data-testid="history-detail">
               <TaskResult :entry="e" :can-run="canRun && e.state !== 'running'" :can-act="canAct" @stop="emit('stop', e.uid)" @again="emit('again', e)" @act="emit('act', e)" @settings="(s) => emit('settings', s)" />
               <p class="mute sm">{{ t('history.mode') }}: {{ t('mode.' + e.mode) }}<template v-if="e.app">, {{ t('history.app') }}: {{ appLabel(e.app) }}</template></p>
+              <ConfirmRemove v-if="e.state !== 'running'" class="gap-tm" data-testid="history-remove" :label="t('history.remove')" :question="t('history.remove.ask')" @yes="forget(e.uid)" />
             </div>
           </div>
         </div>

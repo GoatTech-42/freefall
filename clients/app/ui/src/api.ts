@@ -37,6 +37,7 @@ export const api = {
   speechCancel: () => invoke<void>('speech_cancel'),
   speechRemove: (model: string) => invoke<void>('speech_remove', { model }),
   historyList: () => invoke<HistoryEntry[]>('history_list'),
+  historyRemove: (uid: string) => invoke<void>('history_remove', { uid }),
   historyClear: () => invoke<void>('history_clear'),
   notes: (action: 'list' | 'add' | 'remove', appName?: string, note?: string) =>
     invoke<NotesAnswer>('notes', { action, appName: appName ?? null, note: note ?? null }),

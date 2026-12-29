@@ -205,6 +205,11 @@ async function cleared() {
   live.value = live.value.filter((x) => x.state === 'running')
   await loadHistory()
 }
+/** One task of History is gone; this run's own copy of it goes too. */
+async function forgotten(uid: string) {
+  live.value = live.value.filter((x) => `${run.value}-${x.id}` !== uid)
+  await loadHistory()
+}
 const DAY = 24 * 3600_000
 /** The daily check, when it is on: at the start and while the app stays open. */
 async function daily() {
@@ -314,7 +319,7 @@ onBeforeUnmount(() => {
     </template>
     <HistoryView
       v-else-if="page === 'history'" :api="props.api" :can-run="!gate" :can-act="!scripted" :tasks="live" :run="run" @stop="stop" @back="page = before" @again="again" @act="act"
-      @settings="settings" @cleared="cleared"
+      @settings="settings" @cleared="cleared" @forgotten="forgotten"
     />
     <SettingsPage
       v-else-if="page === 'settings'" v-model:tab="tab" :api="props.api" :view="view" @changed="applyView" @back="leave"

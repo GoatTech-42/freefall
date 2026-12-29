@@ -57,6 +57,7 @@ from . import winacl
 from .base import Delta, Frame, Message, ProviderError, StreamTiming, ToolSpec
 
 TOOL_NAME = "freefall_commands"
+CLOSING_GRACE_S = 0.05  # for a tool call right behind the token count
 MAX_LINES_PER_CALL = 24
 # Room for a full-length `type`: one escape per character of its text, plus
 # the verb, an element id, the quotes and a list number. The parser enforces
@@ -1218,8 +1219,40 @@ async def shared_client(
         return client
 
 
+# `codexErrorInfo` of a turn that failed because of the account: at its usage
+# limit, signed out, or signed in elsewhere.
+ACCOUNT_ERRORS = ("usageLimitExceeded", "unauthorized")
+RETIRE_AT_MOST_S = 60.0
+# Clients handed out no more, each with the task that ends it once it is idle.
+_RETIRED: dict[CodexClient, asyncio.Task] = {}
+
+
+def retire(client: CodexClient) -> None:
+    """Hand this app-server out no more. Codex reads the login only when it
+    starts, so after `codex login` the next request needs a new one. A step
+    that still runs on this one finishes."""
+    for key in [k for k, kept in _CLIENTS.items() if kept is client]:
+        del _CLIENTS[key]
+        _RETIRED[client] = asyncio.create_task(_close_when_idle(client))
+
+
+async def _close_when_idle(client: CodexClient) -> None:
+    loop = asyncio.get_running_loop()
+    until = loop.time() + RETIRE_AT_MOST_S  # a request nobody waits for any more keeps its place
+    idle = 0
+    while idle < 2 and not client.closed:  # twice: a step may be between its thread/start and its thread
+        await asyncio.sleep(0.1)
+        idle = 0 if client._threads or (client._pending and loop.time() < until) else idle + 1
+    await client.close()
+    _RETIRED.pop(client, None)
+
+
 async def close_all() -> None:
     """Stop every app-server this process started (tests, shutdown)."""
+    for client, task in list(_RETIRED.items()):
+        _RETIRED.pop(client, None)
+        task.cancel()
+        await client.close()
     for key, client in list(_CLIENTS.items()):
         _CLIENTS.pop(key, None)
         await client.close()
@@ -1321,6 +1354,11 @@ class ChatGPTProvider:
         failure here changes nothing: the first request reports it as before."""
         await self._client()
 
+    def _failed(self, client: CodexClient, prefix: str, err: Any) -> ProviderError:
+        if isinstance(err, dict) and err.get("codexErrorInfo") in ACCOUNT_ERRORS:
+            retire(client)
+        return ProviderError(codex_error(prefix, err, self.model))
+
     def _thread_params(self, instructions: str) -> dict:
         p: dict[str, Any] = {
             "baseInstructions": instructions,
@@ -1356,6 +1394,7 @@ class ChatGPTProvider:
         turn_id = ""
         finished = False
         sent_lines = 0
+        closing = False  # the reply with the lines is complete
         text: list[str] = []
         message = None  # the agentMessage the last chat text belongs to
         # Each tool call runs once: Codex can deliver a call again (the same
@@ -1380,10 +1419,15 @@ class ChatGPTProvider:
             # turn it cancelled (an early done during the Codex turn).
             deadline = asyncio.get_running_loop().time() + self.turn_timeout_s
             while True:
-                if deadline - asyncio.get_running_loop().time() <= 0:
+                if not closing and deadline - asyncio.get_running_loop().time() <= 0:
                     raise TimeoutError
-                async with asyncio.timeout_at(deadline):
-                    msg = await queue.get()
+                try:
+                    async with asyncio.timeout_at(deadline):
+                        msg = await queue.get()
+                except TimeoutError:
+                    if closing:
+                        break  # only the closing message is left: `finally` stops it
+                    raise
                 if msg is None:
                     raise ProviderError(
                         "the Codex CLI stopped mid-turn"
@@ -1441,9 +1485,16 @@ class ChatGPTProvider:
                     last = (params.get("tokenUsage") or {}).get("last") or {}
                     self.timing.input_tokens = last.get("inputTokens", self.timing.input_tokens)
                     self.timing.output_tokens = last.get("outputTokens", self.timing.output_tokens)
+                    if sent_lines and not closing:
+                        # Codex counts tokens when a model reply is complete,
+                        # so its lines are here (a last call may be just
+                        # behind). What is left is a second model request for
+                        # a closing message Freefall never reads.
+                        closing = True
+                        deadline = asyncio.get_running_loop().time() + CLOSING_GRACE_S
                 elif method == "error" and not params.get("willRetry"):
                     err = params.get("error") or {}
-                    raise ProviderError(codex_error("Codex error", err, self.model))
+                    raise self._failed(client, "Codex error", err)
                 elif method == "error":
                     # Codex retries the request but continues the reply: a
                     # tool call it finished was saved before it ran, so the
@@ -1458,7 +1509,7 @@ class ChatGPTProvider:
                     t = params.get("turn") or {}
                     if t.get("status") == "failed":
                         err = t.get("error") or {}
-                        raise ProviderError(codex_error("Codex turn failed", err, self.model))
+                        raise self._failed(client, "Codex turn failed", err)
                     break
             if not sent_lines and "".join(text).strip():
                 # The model wrote its lines as chat text: the parser and the
@@ -1470,7 +1521,8 @@ class ChatGPTProvider:
         finally:
             client.unsubscribe(thread_id)
             if turn_id and not finished and not client.closed:
-                # Stopped (Esc twice, a new utterance, an error): stop Codex too.
+                # Stopped (Esc twice, a new utterance, an error), or only the
+                # closing message is left: stop Codex too.
                 # Fire and forget, so cancellation is never held up.
                 try:
                     task = asyncio.ensure_future(

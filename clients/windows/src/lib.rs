@@ -259,7 +259,7 @@ mod tests {
     fn real_backends_say_where_they_run() {
         #[cfg(not(windows))]
         assert!(
-            real(&runner::parse_args(&[]).unwrap(), None, |_| {})
+            real(&runner::parse_args(&[]).unwrap(), None, None, |_| {})
                 .unwrap_err()
                 .contains("Windows only")
         );

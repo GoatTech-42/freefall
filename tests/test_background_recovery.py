@@ -20,7 +20,7 @@ import pytest
 from freefall.brain.prompt import BACKGROUND_HINT, system_prompt
 from freefall.decide.fake import FakeDecider
 from freefall.providers.fake import FakeProvider
-from freefall.server.dispatch import CLIPBOARD_NOTICE, MAX_RECOVERIES, RECOVERY_HINTS, recoverable
+from freefall.server.dispatch import CLIPBOARD_NOTICE, MAX_RECOVERIES, RECOVERY_HINTS, recoverable, refusal_reason
 from freefall.types import Frame
 from freefall.server.session import HISTORY_END, HISTORY_START, HISTORY_TTL_S, history_hint
 from brain_host import as_brain_host
@@ -223,6 +223,37 @@ def test_recoverable_table_and_prompts():
     for platform in ("windows", "linux"):
         assert system_prompt(platform=platform, app_client=True) == system_prompt(platform=platform)
     assert system_prompt(platform="macos", app_client=True, guide=True) == system_prompt(platform="macos", guide=True)
+
+
+@pytest.mark.parametrize(
+    ("error", "code", "says"),
+    [
+        ("background_click: this app ignores mouse messages in Background mode and ...", "background_click", "#N"),
+        ("other_window: the keyboard is in another window of this app", "other_window", "Click the field"),
+        ("single_line_text_box: nothing was typed, ...", "single_line_text_box", "one field at a time"),
+        (
+            "type_not_delivered: target window has multiple text fields; click one first",
+            "several_text_boxes",
+            "Click the field you mean",
+        ),
+    ],
+)
+def test_a_windows_refusal_before_anything_was_sent_goes_back_to_the_planner(error, code, says):
+    hint = recoverable(error, "background")
+    assert hint == RECOVERY_HINTS[code] and says in hint
+    assert recoverable(error, "drive") is None
+
+
+def test_a_windows_line_that_may_be_half_done_stops_the_task():
+    # Typing it again could type it twice.
+    for error in (
+        "type_not_delivered: only a part of the text was typed (other_window: ...)",
+        "type_not_delivered: the box did not take the text",
+        "app_not_responding: the app does not answer, so the rest was not typed",
+    ):
+        assert recoverable(error, "background") is None
+        said = refusal_reason(parse_line('type "ada"'), error)
+        assert said.startswith("type [redacted] failed: ") and "ada" not in said
 
 
 async def run_tasks(ws, s, texts, via="user"):

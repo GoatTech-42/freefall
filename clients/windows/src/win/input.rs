@@ -1,12 +1,14 @@
 //! Input. Background mode: window messages posted to the bound target only
 //! (the window under the point, or the target's focused window), checked
-//! against the target's pid and start time; the pointer never moves.
+//! against the target's pid and start time; the pointer never moves. Where the
+//! app ignores mouse messages, the control at the point (`at_point`).
 //! Drive mode: SendInput records tagged with EVENT_TAG in dwExtraInfo,
 //! refused while the user holds a modifier (keys the agent holds aside), kept
 //! on the target's window in Private mode; what the agent holds is tracked
 //! and released (`keys::drive`, `Input::release_all`).
 
 use std::mem::ManuallyDrop;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use freefall_client_core::backend::{Input, TypedCheck};
@@ -15,11 +17,10 @@ use freefall_client_core::privacy::TargetBinding;
 use freefall_client_core::protocol::Mode;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, VARIANT_TRUE, WPARAM};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
-use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::Variant::{VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_BOOL};
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationElement, IUIAutomationTextPattern,
-    IUIAutomationValuePattern, TreeScope_Subtree, UIA_IsPasswordPropertyId, UIA_TextPatternId, UIA_ValuePatternId,
+    IUIAutomation, IUIAutomationElement, IUIAutomationTextPattern, IUIAutomationValuePattern, TreeScope_Subtree,
+    UIA_IsPasswordPropertyId, UIA_TextPatternId, UIA_ValuePatternId,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyboardLayout, HKL, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, IsWindowEnabled,
@@ -27,25 +28,34 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VIRTUAL_KEY, VkKeyScanExW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, GUITHREADINFO, GWL_STYLE, GetClassNameW, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo,
-    GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsChild, IsHungAppWindow, IsWindow,
-    IsWindowVisible, PostMessageW, RealGetWindowClassW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_SWAPBUTTON,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_NULL, WindowFromPoint,
+    CS_DBLCLKS, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, ChildWindowFromPointEx, ES_MULTILINE, EnumChildWindows,
+    GA_PARENT, GA_ROOT, GA_ROOTOWNER, GCL_STYLE, GUITHREADINFO, GWL_STYLE, GetAncestor, GetClassLongW, GetClassNameW,
+    GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
+    GetWindowThreadProcessId, IsChild, IsHungAppWindow, IsWindow, IsWindowVisible, PostMessageW, RealGetWindowClassW,
+    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_SWAPBUTTON, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SMTO_ABORTIFHUNG,
+    SMTO_NORMAL, SendMessageTimeoutW, WM_NULL, WindowFromPoint,
 };
-use windows::core::{BOOL, Interface};
+use windows::core::BOOL;
 
-use super::{monitor, probe};
-use crate::background::{self, Msg};
+use super::{at_point, monitor, probe};
+use crate::background::{self, Answer, Msg, TaskWindow};
 use crate::keys::{self, EXTRA_INFO, Record};
+use crate::surface::{self, Gesture};
 use crate::winlist;
 
 const MAX_ANCESTOR_DEPTH: usize = 40;
-/// UIA connection and transaction timeout for this client's own calls.
-const UIA_TIMEOUT_MS: u32 = 2_000;
 /// How long after a Start-key line the next typing may still see Start come
 /// forward (`TypingWatch::after_start_key`). The brain holds the next key
 /// line at most 1.5 s, and a planner may wait a little longer.
 const START_KEY_FRESH: Duration = Duration::from_secs(5);
+
+/// The window the task works in, shared with the element actions (`WinAx`).
+pub type SharedTask = Arc<Mutex<TaskWindow>>;
+
+pub(super) fn task(shared: &SharedTask) -> MutexGuard<'_, TaskWindow> {
+    // One thread runs the session; a poisoned lock holds plain numbers.
+    shared.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 /// Holds what the agent holds down in drive mode (so the modifier guard skips
 /// it and `release_all` lets go), plus lazy UIA and last-clicked state for
@@ -54,6 +64,14 @@ const START_KEY_FRESH: Duration = Duration::from_secs(5);
 pub struct WinInput {
     /// The left and right button were swapped for the last drive batch.
     swapped: bool,
+    task: SharedTask,
+    /// Keys posted down in Background mode: a `SendInput` up cannot undo those.
+    posted: background::Posted,
+    /// The window that took a Return or Tab as the last key of a line: the
+    /// next line's keys wait until it is done with it.
+    moved_on: Option<isize>,
+    /// Whether the last drive post may still bring a window forward (#939).
+    moving: keys::Moving,
     held: Held,
     /// The layout the keys in `held` went down with (public #1561).
     held_layout: keys::HeldLayout<HKL>,
@@ -73,6 +91,76 @@ fn err(what: &'static str) -> impl Fn(windows::core::Error) -> String {
 /// The window is the bound instance's (same pid, same start time).
 fn owned_by(h: HWND, target: TargetBinding) -> bool {
     !h.0.is_null() && probe::pid_of(h) == target.pid && probe::start_time(target.pid) == Some(target.start_time)
+}
+
+/// As `owned_by`, and for real input also the frame and title bar around a
+/// Store app, which the frame host draws (`background::is_targets`).
+fn takes_input(h: HWND, target: TargetBinding) -> bool {
+    if h.0.is_null() || probe::start_time(target.pid) != Some(target.start_time) {
+        return false;
+    }
+    background::is_targets(target.pid, probe::pid_of(h), || {
+        // SAFETY: a plain query; a stale handle gives null, which has no process.
+        let root = unsafe { GetAncestor(h, GA_ROOT) };
+        (probe::pid_of(root), probe::owner_of(root).0)
+    })
+}
+
+/// The main window `h` belongs to: a control's or a dialog's, 0 when it is gone.
+pub(super) fn main_window(h: isize) -> isize {
+    // SAFETY: a plain query; a stale handle gives null.
+    unsafe { GetAncestor(probe::hwnd(h), GA_ROOTOWNER) }.0 as isize
+}
+
+/// The target's visible windows now, for `TaskWindow::acted`.
+pub(super) fn windows_of(target: TargetBinding) -> Vec<isize> {
+    let ours = probe::windows().into_iter().filter(|(_, w)| w.owner == target);
+    ours.map(|(h, _)| h).collect()
+}
+
+/// The focus, the caret's window and the active window of `h`'s thread; none
+/// when that thread has no answer.
+fn thread_windows(h: HWND) -> [HWND; 3] {
+    let mut gui = GUITHREADINFO {
+        cbSize: size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: plain queries into our own struct; both fail for a stale handle.
+    match unsafe { GetGUIThreadInfo(GetWindowThreadProcessId(h, None), &mut gui) } {
+        Ok(()) => [gui.hwndFocus, gui.hwndCaret, gui.hwndActive],
+        Err(_) => [HWND::default(); 3],
+    }
+}
+
+/// Where keys go in Background: the window and what its thread says has the
+/// keyboard there.
+struct KeyWindow {
+    top: HWND,
+    thread: [HWND; 3],
+    /// The thread's keyboard is in another window of the app: `thread` is empty.
+    elsewhere: bool,
+}
+
+fn key_window(target: TargetBinding, task: &TaskWindow) -> Result<KeyWindow, String> {
+    let windows = probe::windows();
+    // File Explorer: its folder window, not the taskbar on top (public #3285).
+    let shared = winlist::shared_windows(winlist::paint_order(&windows, target), |hwnd| {
+        probe::class_name(probe::hwnd(hwnd))
+    });
+    let shared: Vec<(isize, isize)> = shared.iter().map(|(h, _)| (*h, main_window(*h))).collect();
+    // A Store app's input thread is its CoreWindow's, not the frame host's.
+    let input = |h: isize| probe::hwnd(probe::owner_of(probe::hwnd(h)).1);
+    let active = |h: isize| thread_windows(input(h))[2] == input(h);
+    let window = task.for_keys(&shared, &active).ok_or("off_target_window")?;
+    let top = input(window);
+    let mut thread = thread_windows(top);
+    let elsewhere = [thread[0], thread[1]]
+        .iter()
+        .any(|h| !h.0.is_null() && task.elsewhere(&shared, main_window(window), main_window(h.0 as isize)));
+    if elsewhere {
+        thread = [HWND::default(); 3];
+    }
+    Ok(KeyWindow { top, thread, elsewhere })
 }
 
 fn class_name(h: HWND) -> String {
@@ -95,6 +183,17 @@ fn real_class_name(h: HWND) -> String {
 /// from, so its `ES_*` style bits mean what they say.
 fn is_text_control(h: HWND) -> bool {
     winlist::is_text_control_class(&class_name(h)) || winlist::is_text_control_class(&real_class_name(h))
+}
+
+/// A box that takes typed text: those, and a Scintilla editor (Notepad++),
+/// whose style bits mean something else.
+fn is_text_box(h: HWND) -> bool {
+    is_text_control(h) || class_name(h) == "Scintilla"
+}
+
+/// A box that holds one line, by its own style.
+fn is_single_line(h: HWND) -> bool {
+    is_text_control(h) && edit_style(h) & ES_MULTILINE as u32 == 0
 }
 
 fn edit_style(h: HWND) -> u32 {
@@ -178,8 +277,9 @@ fn child_windows(
         .into_iter()
         .filter(|&c| owned_by(c, target))
         .map(|c| {
-            let text_control = is_text_control(c);
-            let style = edit_style(c);
+            let text_control = is_text_box(c);
+            // Another control's style bits mean something else.
+            let style = if is_text_control(c) { edit_style(c) } else { 0 };
             // SAFETY: plain read-only queries on an owned child window.
             let (visible, enabled, rect, under_clicked) = unsafe {
                 let mut r = RECT::default();
@@ -212,40 +312,20 @@ fn child_windows(
 }
 
 /// The target's focus window as main defines it (thread focus, then caret,
-/// then active, then the topmost window, each the target's). The
+/// then active, then the window the keys go to (`TaskWindow::for_keys`), each
+/// the target's). The
 /// accessibility tree marks it as focused, so the gate asks before typing
 /// into a password field there. `key_target` goes further only when focus
 /// and caret are null, and never to a window that is, holds or may be a
 /// password field.
-pub(super) fn focus_window(target: TargetBinding) -> Result<HWND, String> {
-    let windows = probe::windows();
-    // File Explorer: its folder window, not the taskbar on top (public #3285).
-    let top = winlist::shared_windows(winlist::paint_order(&windows, target), |hwnd| {
-        probe::class_name(probe::hwnd(hwnd))
-    })
-    .last()
-    .map(|(h, _)| probe::hwnd(*h))
-    .ok_or("off_target_window")?;
-    // A Store app's input thread is its CoreWindow's, not the frame host's.
-    let top = probe::hwnd(probe::owner_of(top).1);
-    // SAFETY: plain queries on a window of the target.
-    unsafe {
-        let thread = GetWindowThreadProcessId(top, None);
-        let mut gui = GUITHREADINFO {
-            cbSize: size_of::<GUITHREADINFO>() as u32,
-            ..Default::default()
-        };
-        let candidates = if GetGUIThreadInfo(thread, &mut gui).is_ok() {
-            [gui.hwndFocus, gui.hwndCaret, gui.hwndActive].map(|h| h.0 as isize)
-        } else {
-            [0; 3]
-        };
-        let h = probe::hwnd(winlist::first_window(&candidates, top.0 as isize));
-        if !owned_by(h, target) {
-            return Err("off_target_window".into());
-        }
-        Ok(h)
+pub(super) fn focus_window(target: TargetBinding, task: &TaskWindow) -> Result<HWND, String> {
+    let to = key_window(target, task)?;
+    let candidates = to.thread.map(|h| h.0 as isize);
+    let h = probe::hwnd(winlist::first_window(&candidates, to.top.0 as isize));
+    if !owned_by(h, target) {
+        return Err("off_target_window".into());
     }
+    Ok(h)
 }
 
 /// Target window for background keys/chars: thread focus or caret first (each
@@ -258,35 +338,14 @@ pub(super) fn focus_window(target: TargetBinding) -> Result<HWND, String> {
 fn key_target(
     uia: Option<&IUIAutomation>,
     target: TargetBinding,
+    task: &TaskWindow,
     last_clicked: Option<(TargetBinding, isize)>,
 ) -> Result<winlist::KeyTarget, String> {
-    let windows = probe::windows();
-    // File Explorer: its folder window, not the taskbar on top (public #3285).
-    let top = winlist::shared_windows(winlist::paint_order(&windows, target), |hwnd| {
-        probe::class_name(probe::hwnd(hwnd))
-    })
-    .last()
-    .map(|(h, _)| probe::hwnd(*h))
-    .ok_or("off_target_window")?;
-    // A Store app's input thread is its CoreWindow's, not the frame host's.
-    let top = probe::hwnd(probe::owner_of(top).1);
+    let KeyWindow { top, thread, elsewhere } = key_window(target, task)?;
     // SAFETY: plain queries on a window of the target.
     unsafe {
-        let thread_id = GetWindowThreadProcessId(top, None);
-        let mut gui = GUITHREADINFO {
-            cbSize: size_of::<GUITHREADINFO>() as u32,
-            ..Default::default()
-        };
-        let thread = if GetGUIThreadInfo(thread_id, &mut gui).is_ok() {
-            let tag = |h: HWND| (h.0 as isize, !h.0.is_null() && owned_by(h, target));
-            winlist::ThreadFocus {
-                focus: tag(gui.hwndFocus),
-                caret: tag(gui.hwndCaret),
-                active: tag(gui.hwndActive),
-            }
-        } else {
-            winlist::ThreadFocus::default()
-        };
+        let [focus, caret, active] = thread.map(|h| (h.0 as isize, !h.0.is_null() && owned_by(h, target)));
+        let thread = winlist::ThreadFocus { focus, caret, active };
         let last_click = match last_clicked.filter(|(b, _)| *b == target) {
             None => winlist::LastClick::None,
             Some((_, raw)) => {
@@ -310,6 +369,11 @@ fn key_target(
             Vec::new()
         };
         let chosen = winlist::background_key_target(thread, last_click, &children, top.0 as isize)?;
+        // Nothing in the task's own window takes the keys, and the app would
+        // give them to the other one: said, never posted to a bare frame.
+        if elsewhere && matches!(chosen, winlist::KeyTarget::TopFallback(_)) {
+            return Err(background::OTHER_WINDOW.into());
+        }
         let h = probe::hwnd(chosen.hwnd());
         if !owned_by(h, target) {
             return Err("off_target_window".into());
@@ -405,6 +469,15 @@ fn read_value_pattern(el: &IUIAutomationElement) -> Option<String> {
     }
 }
 
+/// The window a line's keys go to, once it is known.
+#[derive(Default)]
+struct KeysTo {
+    hwnd: Option<HWND>,
+    /// The app says it has the keyboard, so it says so again after a Return or
+    /// Tab moved it.
+    has_focus: bool,
+}
+
 impl Readback {
     /// Whether the control's thread handles a message within
     /// `SETTLE_TIMEOUT_MS`: sent messages are handled when it next pumps,
@@ -460,25 +533,160 @@ fn post(h: HWND, msg: u32, wparam: usize, lparam: isize) -> Result<(), String> {
     unsafe { PostMessageW(Some(h), msg, WPARAM(wparam), LPARAM(lparam)) }.map_err(err("post"))
 }
 
+/// Post a key message, as the app that gets it needs it.
+fn post_key(h: HWND, msg: u32, vk: u16) -> Result<(), String> {
+    // SAFETY: a pure mapping call.
+    let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) };
+    if msg == background::WM_KEYDOWN
+        && background::acts_on_the_key(&class_name(h))
+        && let Some(msgs) = background::key_down_once(vk, scan)
+    {
+        return msgs.into_iter().try_for_each(|(msg, w, l)| post(h, msg, w, l));
+    }
+    let extended = keys::EXTENDED_VKS.contains(&vk);
+    post(h, msg, vk as usize, background::key_lparam(msg, scan, extended))
+}
+
+/// How the thread of `h` answers now. A window that is gone has taken its keys.
+fn ask(h: isize) -> Answer {
+    let h = probe::hwnd(h);
+    let start = Instant::now();
+    // SAFETY: WM_NULL does nothing. A zero result is a timeout or a dead window.
+    let sent = unsafe {
+        SendMessageTimeoutW(
+            h,
+            WM_NULL,
+            WPARAM(0),
+            LPARAM(0),
+            SMTO_NORMAL,
+            background::ASK_MS as u32,
+            None,
+        )
+    };
+    // SAFETY: a plain query.
+    if sent.0 == 0 && unsafe { IsWindow(Some(h)) }.as_bool() {
+        Answer::Silent
+    } else if start.elapsed() <= Duration::from_millis(3) || sent.0 == 0 {
+        Answer::AtOnce
+    } else {
+        Answer::Late
+    }
+}
+
+/// Wait until `h` has taken the Return or Tab posted to it.
+fn wait_taken(h: isize, left: &mut u64) -> Result<(), String> {
+    let (mut esc, start) = (background::EscTwice::new(), Instant::now());
+    background::wait_taken(
+        left,
+        &mut || ask(h),
+        // SAFETY: GetAsyncKeyState only reads key state.
+        &mut || esc.pressed(unsafe { GetAsyncKeyState(0x1B) } < 0, start.elapsed().as_secs_f64()),
+        &mut |ms| std::thread::sleep(Duration::from_millis(ms)),
+    )
+}
+
+/// The target's window under a point, the point, and whether another app's
+/// window covers it there: then the innermost control of the target's topmost
+/// window at the point, which takes posted messages all the same.
+fn window_at(x: f64, y: f64, target: TargetBinding) -> Result<(HWND, POINT, bool), String> {
+    let screen = POINT {
+        x: x.floor() as i32,
+        y: y.floor() as i32,
+    };
+    // SAFETY: a plain query; the result is checked before use.
+    let h = unsafe { WindowFromPoint(screen) };
+    if owned_by(h, target) {
+        return Ok((h, screen, false));
+    }
+    let order = winlist::shared_windows(winlist::paint_order(&probe::windows(), target), |hwnd| {
+        probe::class_name(probe::hwnd(hwnd))
+    });
+    let covers = |r: &[f64; 4]| surface::covers(*r, screen.x as f64, screen.y as f64);
+    let (top, _) = order.iter().rev().find(|(_, r)| covers(r)).ok_or("off_target_window")?;
+    // A Store app's controls are under its CoreWindow, not the frame host's.
+    let (_, root) = probe::owner_of(probe::hwnd(*top));
+    // SAFETY: plain queries on windows of the target.
+    let is_on = |raw: isize| unsafe { IsWindowEnabled(probe::hwnd(raw)) }.as_bool();
+    if !is_on(*top) {
+        return Err("element_disabled".into());
+    }
+    let inside = |raw: isize| {
+        let (h, mut client) = (probe::hwnd(raw), screen);
+        // Windows that are off are found too, so what is off refuses the
+        // point instead of leaving it to what is around it.
+        // SAFETY: plain queries on a window of the target.
+        let child = unsafe {
+            if !ScreenToClient(h, &mut client).as_bool() {
+                return None;
+            }
+            ChildWindowFromPointEx(h, client, CWP_SKIPINVISIBLE | CWP_SKIPTRANSPARENT)
+        };
+        (!child.0.is_null()).then_some(child.0 as isize)
+    };
+    let h = background::control_at(root, &is_on, &inside).ok_or("element_disabled")?;
+    let h = probe::hwnd(h);
+    if !owned_by(h, target) {
+        return Err("off_target_window".into());
+    }
+    Ok((h, screen, true))
+}
+
+/// The window a wheel message for `h` goes to (`background::CHROMIUM_PAGE_CLASS`).
+fn wheel_window(h: HWND, target: TargetBinding) -> HWND {
+    if class_name(h) != background::CHROMIUM_PAGE_CLASS {
+        return h;
+    }
+    // SAFETY: a plain query; null without a parent.
+    let around = unsafe { GetAncestor(h, GA_PARENT) };
+    if owned_by(around, target) { around } else { h }
+}
+
 impl WinInput {
+    pub fn new(task: SharedTask) -> Self {
+        WinInput {
+            task,
+            ..Default::default()
+        }
+    }
+
+    /// Do a click or scroll through the control at its point, where the app
+    /// ignores mouse messages. None: it takes them.
+    fn by_element(&mut self, events: &[PlannedEvent], target: TargetBinding) -> Result<Option<&'static str>, String> {
+        let gesture = surface::gesture(events);
+        let (x, y) = match (&gesture, events) {
+            (Some(g), _) => g.point(),
+            (None, [PlannedEvent::MouseMove { x, y }]) => (*x, *y),
+            _ => return Ok(None),
+        };
+        let (h, _, is_covered) = window_at(x, y, target)?;
+        let Some(uia) = self.uia().cloned() else {
+            return Ok(None);
+        };
+        let Some(gesture) = gesture.filter(|_| !is_covered) else {
+            if !at_point::ignores_messages(&uia, h) {
+                return Ok(None);
+            }
+            return Err(if is_covered {
+                surface::covered()
+            } else {
+                surface::refused("pointing at something does nothing there")
+            });
+        };
+        let known = windows_of(target);
+        let via = at_point::act(&uia, gesture, target)?;
+        if via.is_some() && matches!(gesture, Gesture::Click { .. }) {
+            self.last_clicked = Some((target, h.0 as isize));
+            task(&self.task).acted(main_window(h.0 as isize), known);
+        }
+        Ok(via)
+    }
+
     fn uia(&mut self) -> Option<&IUIAutomation> {
         if self.uia.is_none() {
-            // SAFETY: COM (MTA) is initialized by win::init. Without UIA the
-            // readback is skipped and every password check fails closed.
-            self.uia = unsafe {
-                CoCreateInstance::<_, IUIAutomation>(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)
-                    .or_else(|_| CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER))
-            }
-            .ok();
-            // A hung target must not hold a line for UIA's default 20 s per
-            // call: a call that times out fails, and failures fail closed.
-            if let Some(Ok(uia2)) = self.uia.as_ref().map(|u| u.cast::<IUIAutomation2>()) {
-                // SAFETY: plain setters on this client's own UIA object.
-                unsafe {
-                    let _ = uia2.SetConnectionTimeout(UIA_TIMEOUT_MS);
-                    let _ = uia2.SetTransactionTimeout(UIA_TIMEOUT_MS);
-                }
-            }
+            // Without UIA the readback is skipped and every password check
+            // fails closed. A call the app does not answer in time fails, and
+            // failures fail closed. Nothing here ever gives the app the focus.
+            self.uia = super::ax::automation(true).ok();
         }
         self.uia.as_ref()
     }
@@ -520,25 +728,42 @@ impl WinInput {
         })
     }
 
+    /// The window keys go to (`key_target`). With text to type, `goes_on` says
+    /// that it goes past a Return or Tab.
     fn resolve_key_hwnd(
+        &self,
         uia: Option<&IUIAutomation>,
-        focus: &mut Option<HWND>,
+        to: &mut KeysTo,
         target: TargetBinding,
-        last_clicked: Option<(TargetBinding, isize)>,
-        reject_ambiguous: bool,
+        text: Option<bool>,
     ) -> Result<HWND, String> {
-        if let Some(h) = *focus {
+        if let Some(h) = to.hwnd {
             return Ok(h);
         }
-        let chosen = key_target(uia, target, last_clicked)?;
-        if reject_ambiguous && matches!(chosen, winlist::KeyTarget::AmbiguousText(_)) {
+        let chosen = {
+            let task = task(&self.task);
+            key_target(uia, target, &task, self.last_clicked)?
+        };
+        if text.is_some() && matches!(chosen, winlist::KeyTarget::AmbiguousText(_)) {
             return Err("type_not_delivered: target window has multiple text fields; click one first".into());
         }
-        Ok(*focus.insert(probe::hwnd(chosen.hwnd())))
+        let h = probe::hwnd(chosen.hwnd());
+        let has_focus = matches!(chosen, winlist::KeyTarget::Focus(_));
+        if text == Some(true) && !has_focus && is_single_line(h) {
+            return Err(background::SINGLE_LINE.into());
+        }
+        *to = KeysTo {
+            hwnd: Some(h),
+            has_focus,
+        };
+        Ok(h)
     }
 
     fn background(&mut self, events: &[PlannedEvent], target: TargetBinding) -> Result<&'static str, String> {
         let msgs = background::messages(events)?;
+        if let Some(via) = self.by_element(events, target)? {
+            return Ok(via);
+        }
         let expected = background::readback_target(events);
         let has_unicode = background::has_unicode_text(events);
         // Only a click or double line names the window keys go to next, as
@@ -547,43 +772,89 @@ impl WinInput {
         let takes_keys = msgs.iter().any(|m| matches!(m, Msg::Key { .. } | Msg::Char { .. }));
         let uia = if takes_keys { self.uia().cloned() } else { None };
         let uia = uia.as_ref();
-        let mut focus: Option<HWND> = None;
+        let mut to = KeysTo::default();
         let mut readback: Option<Readback> = None;
+        let text = has_unicode.then(|| background::goes_on(&msgs));
+        let known = windows_of(target);
         // Set once the whole click has posted: a refused button-up leaves the
         // core's `clicked` where it was, so the key target stays too.
         let mut clicked_now: Option<isize> = None;
+        // Where the button went down, and how often in this line.
+        let mut pressed: Option<HWND> = None;
+        let mut presses = 0usize;
+        // What this line may still wait for a busy app.
+        let mut left = background::BUSY_LINE_MS;
+        if takes_keys && let Some(h) = self.moved_on.take() {
+            wait_taken(h, &mut left)?;
+        }
 
         // A line whose read-back cannot start is unverified (public #3454),
         // except on a password field, which is never read.
         let mut typed_check = None;
-        if has_unicode && expected.is_some() {
-            let h = Self::resolve_key_hwnd(uia, &mut focus, target, self.last_clicked, true)?;
-            match self.begin_readback(h, target) {
-                Ok(rb) => readback = Some(rb),
-                Err(why) => typed_check = background::check_without_readback(why),
+        if has_unicode {
+            let h = self.resolve_key_hwnd(uia, &mut to, target, text)?;
+            if expected.is_some() {
+                match self.begin_readback(h, target) {
+                    Ok(rb) => readback = Some(rb),
+                    Err(why) => typed_check = background::check_without_readback(why),
+                }
             }
         }
 
+        // Some of the line's text went out: an error is then no refusal, which
+        // the brain would answer by typing all of it again.
+        let mut typed_any = false;
         for m in msgs {
+            let part_typed = |why: String| background::part_typed(typed_any, why);
+            if matches!(m, Msg::Key { .. } | Msg::Char { .. })
+                && let Some(h) = self.moved_on
+                && !matches!(
+                    m,
+                    Msg::Key {
+                        msg: background::WM_KEYUP,
+                        ..
+                    }
+                )
+            {
+                wait_taken(h, &mut left)?;
+                self.moved_on = None;
+                if to.has_focus {
+                    to = KeysTo::default(); // it may have gone on to another field
+                }
+            }
             match m {
                 Msg::Mouse { msg, x, y, wparam } => {
-                    let screen = POINT {
+                    let is_up = matches!(
+                        msg,
+                        background::WM_LBUTTONUP | background::WM_RBUTTONUP | background::WM_MBUTTONUP
+                    );
+                    let mut screen = POINT {
                         x: x.floor() as i32,
                         y: y.floor() as i32,
                     };
-                    // SAFETY: plain queries; the result is checked before use.
-                    let h = unsafe { WindowFromPoint(screen) };
-                    if !owned_by(h, target) {
-                        return Err("off_target_window".into());
-                    }
-                    if matches!(
-                        msg,
-                        background::WM_LBUTTONDOWN | background::WM_RBUTTONDOWN | background::WM_MBUTTONDOWN
-                    ) {
+                    // The button goes up where it went down, also when that
+                    // opened a menu over the point.
+                    let h = match pressed.filter(|_| is_up) {
+                        // SAFETY: a plain query.
+                        Some(h) if !unsafe { IsWindow(Some(h)) }.as_bool() => continue, // the press closed it
+                        Some(h) => h,
+                        None => {
+                            let at = window_at(x, y, target)?;
+                            screen = at.1;
+                            at.0
+                        }
+                    };
+                    let mut msg = msg;
+                    if !is_up && msg != background::WM_MOUSEMOVE {
                         if click_batch {
                             clicked_now = Some(h.0 as isize);
                         }
-                        focus = None;
+                        // SAFETY: a plain read of the class style; 0 when it fails.
+                        let doubles = unsafe { GetClassLongW(h, GCL_STYLE) } & CS_DBLCLKS.0 != 0;
+                        msg = background::press_message(msg, presses, pressed == Some(h), doubles);
+                        presses += 1;
+                        pressed = Some(h);
+                        to = KeysTo::default();
                     }
                     let mut client = screen;
                     // SAFETY: valid window and out pointer.
@@ -593,37 +864,44 @@ impl WinInput {
                     post(h, msg, wparam, background::point_lparam(client.x, client.y))?;
                 }
                 Msg::Wheel { msg, x, y, delta } => {
-                    let screen = POINT {
-                        x: x.floor() as i32,
-                        y: y.floor() as i32,
-                    };
-                    // SAFETY: as above.
-                    let h = unsafe { WindowFromPoint(screen) };
-                    if !owned_by(h, target) {
-                        return Err("off_target_window".into());
-                    }
+                    let (h, screen, _) = window_at(x, y, target)?;
                     post(
-                        h,
+                        wheel_window(h, target),
                         msg,
                         ((delta as u16) as usize) << 16,
                         background::point_lparam(screen.x, screen.y),
                     )?;
                 }
                 Msg::Key { msg, vk } => {
-                    let h = Self::resolve_key_hwnd(uia, &mut focus, target, self.last_clicked, has_unicode)?;
-                    // SAFETY: a pure mapping call.
-                    let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) };
-                    let extended = keys::EXTENDED_VKS.contains(&vk);
-                    post(h, msg, vk as usize, background::key_lparam(msg, scan, extended))?;
+                    // A key goes up in the window it went down in.
+                    let down_in = self.posted.window(vk).filter(|_| msg == background::WM_KEYUP);
+                    if down_in.is_some_and(|h| !owned_by(probe::hwnd(h), target)) {
+                        self.posted.note(msg, vk, 0, target); // the press closed it
+                        continue;
+                    }
+                    let h = match down_in {
+                        Some(h) => probe::hwnd(h),
+                        None => self.resolve_key_hwnd(uia, &mut to, target, text).map_err(part_typed)?,
+                    };
+                    post_key(h, msg, vk)?;
+                    self.posted.note(msg, vk, h.0 as isize, target);
+                    typed_any |= has_unicode;
+                    if background::moves_on(vk) {
+                        self.moved_on = Some(h.0 as isize);
+                    }
                 }
                 Msg::Char { unit } => {
-                    let h = Self::resolve_key_hwnd(uia, &mut focus, target, self.last_clicked, true)?;
+                    let h = self.resolve_key_hwnd(uia, &mut to, target, text).map_err(part_typed)?;
                     post(h, background::WM_CHAR, unit as usize, 1)?;
+                    typed_any = true;
                 }
                 Msg::Sleep { ms } => std::thread::sleep(Duration::from_millis(ms)),
             }
         }
 
+        if let Some(h) = clicked_now.or(to.hwnd.map(|h| h.0 as isize)) {
+            task(&self.task).acted(main_window(h), known);
+        }
         if let Some(h) = clicked_now {
             self.last_clicked = Some((target, h));
         }
@@ -692,7 +970,9 @@ fn screen_and_layout() -> (keys::VirtualScreen, HKL) {
             GetSystemMetrics(SM_CXVIRTUALSCREEN),
             GetSystemMetrics(SM_CYVIRTUALSCREEN),
         ];
-        let thread = GetWindowThreadProcessId(GetForegroundWindow(), None);
+        // A Store app's keys go to its CoreWindow's thread, not the frame host's.
+        let front = probe::owner_of(GetForegroundWindow()).1;
+        let thread = GetWindowThreadProcessId(probe::hwnd(front), None);
         (screen, GetKeyboardLayout(thread))
     }
 }
@@ -729,7 +1009,7 @@ impl WinInput {
             };
             let on_target = |x: f64, y: f64| {
                 // SAFETY: a plain query; the window is checked against the target.
-                owned_by(
+                takes_input(
                     unsafe {
                         WindowFromPoint(POINT {
                             x: x.floor() as i32,
@@ -743,7 +1023,7 @@ impl WinInput {
                 events,
                 (cursor.x as f64, cursor.y as f64),
                 &on_target,
-                owned_by(front, target),
+                takes_input(front, target),
             )?;
         }
         let (screen, front_layout) = screen_and_layout();
@@ -757,10 +1037,16 @@ impl WinInput {
             |held: &Held| keys::modifier_guard(&|vk| unsafe { GetAsyncKeyState(vk as i32) } < 0, &keys::held_vks(held));
         // SAFETY: a plain read.
         let front = || unsafe { GetForegroundWindow() }.0 as isize;
-        let on_target = |w: isize| target.is_none_or(|t| owned_by(HWND(w as *mut _), t));
+        let on_target = |w: isize| target.is_none_or(|t| takes_input(HWND(w as *mut _), t));
         let is_start =
             |w: isize| probe::image_path(probe::pid_of(probe::hwnd(w))).is_some_and(|p| keys::is_start_image(&p));
         let mut watch = keys::TypingWatch::new(&user_input, &modifiers, &front, &on_target);
+        if std::mem::take(&mut task(&self.task).moving) {
+            self.moving.acted();
+        }
+        if after_start || self.moving.before_text(events) {
+            watch = watch.after_a_move();
+        }
         if after_start {
             watch = watch.after_start_key(&is_start);
         }
@@ -782,6 +1068,7 @@ impl WinInput {
             },
         );
         self.held_layout.after_batch(&self.held, layout);
+        self.moving.sent(events, driven.is_ok());
         driven?;
         if keys::is_start_key(events) {
             self.start_key_at = Some(Instant::now());
@@ -817,21 +1104,45 @@ impl Input for WinInput {
     }
 
     fn held(&self) -> Vec<String> {
-        self.held.names()
+        let mut names = self.held.names();
+        names.extend(self.posted.names());
+        names
     }
 
     fn release_all(&mut self) -> Result<Vec<String>, String> {
-        self.release_with(keys::release_records)
+        let posted = self.release_posted();
+        let mut names = self.release_with(keys::release_records)?;
+        names.extend(posted?);
+        Ok(names)
     }
 
     fn let_go(&mut self) -> Result<Vec<String>, String> {
-        self.release_with(keys::let_go_records)
+        let posted = self.release_posted();
+        let mut names = self.release_with(keys::let_go_records)?;
+        names.extend(posted?);
+        Ok(names)
     }
 }
 
 type Records = fn(&Held, keys::VirtualScreen, &dyn Fn(char) -> Option<i16>) -> Vec<keys::Record>;
 
 impl WinInput {
+    /// Let go of the keys posted down in Background mode, each in its own
+    /// window while that is still the app's. Forgotten either way.
+    fn release_posted(&mut self) -> Result<Vec<String>, String> {
+        let names = self.posted.names();
+        let mut result = Ok(names);
+        for (vk, h, target) in self.posted.take() {
+            let h = probe::hwnd(h);
+            if owned_by(h, target)
+                && let Err(e) = post_key(h, background::WM_KEYUP, vk)
+            {
+                result = Err(e);
+            }
+        }
+        result
+    }
+
     fn release_with(&mut self, records_for: Records) -> Result<Vec<String>, String> {
         if self.held.is_empty() {
             return Ok(Vec::new());

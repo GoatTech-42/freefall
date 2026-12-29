@@ -683,6 +683,15 @@ RECOVERY_HINTS = {
     "or say so with say.",
     "background_drag": "the mouse button cannot be held down in Background mode on Windows, so nothing was drawn, "
     "selected or moved. Use the listed elements, menus or single keys instead, or say so with say.",
+    "background_click": "this app ignores mouse messages in Background mode and that place has no control that can be "
+    "used by itself, so nothing was clicked or scrolled. Use a listed element (press #N, type #N), or ask the user "
+    "with say to switch to Drive mode.",
+    "other_window": "nothing was typed or pressed: the keyboard is in another window of this app than the one you "
+    "worked in. Click the field or control you mean, then type or press again.",
+    "single_line_text_box": "nothing was typed: the text goes on after a new line or tab, and that box holds one line. "
+    "Type into one field at a time: click a field (or use type #N), type its text, then do the next one.",
+    "several_text_boxes": "nothing was typed: that window has several text fields and none is known to have the "
+    "keyboard. Click the field you mean (or use type #N), then type again.",
 }
 # The Windows client says these as bad_command, before it sends anything.
 WINDOWS_REFUSALS = {
@@ -690,6 +699,7 @@ WINDOWS_REFUSALS = {
     "bad_command: the field is read-only": "element_read_only",
     "bad_command: could not read the current field value": "element_read_only",
     "bad_command: no point for the click": "background_drag",
+    "type_not_delivered: target window has multiple text fields": "several_text_boxes",
 }
 MAX_RECOVERIES = 2  # refusals in a row before the task stops
 FOCUS_REPORT_LAG_S = 1.2  # a client.state this long after a focus move reflects it
@@ -836,7 +846,7 @@ def refusal_reason(cmd, error, denied=None) -> str:
     return redact(f"{line} {did}: {why}")[:280]
 
 
-POSTED_BUT_FAILED = ("typed_text_not_seen", "type_not_delivered")
+POSTED_BUT_FAILED = ("typed_text_not_seen", "type_not_delivered", "app_not_responding")
 
 
 def _host(link: str) -> str:

@@ -39,6 +39,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{BOOL, BSTR, Interface};
 
+use super::input::{self, SharedTask};
 use super::probe;
 use crate::uia::{self, Patterns, UiaAct, UiaElement, property};
 use crate::winlist;
@@ -179,13 +180,15 @@ pub struct WinAx {
     /// Live elements of the last read, indexed by `UiaElement::handle`.
     store: Vec<IUIAutomationElement>,
     last: Vec<UiaElement>,
+    /// The window the task works in, shared with the raw lines.
+    task: SharedTask,
     /// The app stopped answering during this read: no more live questions,
     /// each would wait for the whole time limit.
     silent: bool,
 }
 
 impl WinAx {
-    pub fn new(background: bool) -> Result<WinAx, String> {
+    pub fn new(background: bool, task: SharedTask) -> Result<WinAx, String> {
         // SAFETY: COM is initialized (MTA) by win::init.
         unsafe {
             let uia = automation(background).map_err(err("CUIAutomation"))?;
@@ -207,6 +210,7 @@ impl WinAx {
                 cache,
                 store: Vec::new(),
                 last: Vec::new(),
+                task,
                 silent: false,
             })
         }
@@ -478,7 +482,9 @@ impl Accessibility for WinAx {
         let mut budget = uia::Budget::default();
         // Keys in Background go to the target's focus window even while
         // another app is in front (UIA then reports no keyboard focus).
-        let focus = super::input::focus_window(target).map(|h| h.0 as isize).unwrap_or(0);
+        let focus = input::focus_window(target, &input::task(&self.task))
+            .map(|h| h.0 as isize)
+            .unwrap_or(0);
         let windows = probe::windows();
         let order = winlist::paint_order(&windows, target);
         let classes: Vec<(isize, String)> = order
@@ -523,7 +529,15 @@ impl Accessibility for WinAx {
 
     fn act(&mut self, target: TargetBinding, element: &AxElement, action: &AxAction) -> Result<&'static str, String> {
         let start = probe::memo_start_time();
-        let found = uia::locate(&self.last, element, &start, target).ok_or("stale_target")?;
+        // One window's tree at a time: which window it is in tells where the
+        // next keys go.
+        let (top, found) = self
+            .last
+            .iter()
+            .find_map(|root| {
+                uia::locate(std::slice::from_ref(root), element, &start, target).map(|e| (root.top_window, e))
+            })
+            .ok_or("stale_target")?;
         let live = self.store.get(found.handle).ok_or("stale_target")?.clone();
         // Only what `plan_act` asks for, never a copy of what is under it.
         let e = UiaElement {
@@ -551,6 +565,7 @@ impl Accessibility for WinAx {
             None
         };
         let act = uia::plan_act(&e, action, current.as_deref(), self.background)?;
+        let known = input::windows_of(target);
         let by_message = match (&act, action) {
             (UiaAct::Invoke | UiaAct::DefaultAction, _) => click_forms_button(&live, target),
             (UiaAct::SetValue(_), AxAction::Insert(text)) => edit_box(&live, target).and_then(|h| {
@@ -565,6 +580,9 @@ impl Accessibility for WinAx {
             _ => None,
         };
         by_message.unwrap_or_else(|| perform(&live, &act))?;
+        let mut task = input::task(&self.task);
+        task.acted(input::main_window(top), known);
+        task.moving = true;
         Ok(act.via())
     }
 }

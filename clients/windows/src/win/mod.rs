@@ -173,10 +173,11 @@ pub fn spawn_alone(cmd: &mut std::process::Command) -> std::io::Result<()> {
 /// Capture, UI Automation, input and the process probe. `target` is the
 /// bound instance in Private mode; None for full screen.
 pub fn backends(target: Option<TargetBinding>, background: bool) -> Result<Backends, String> {
+    let task = input::SharedTask::default();
     Ok(Backends {
         capture: Box::new(capture::WinCapture::new(target)?),
-        ax: Box::new(ax::WinAx::new(background)?),
-        input: Box::new(input::WinInput::default()),
+        ax: Box::new(ax::WinAx::new(background, task.clone())?),
+        input: Box::new(input::WinInput::new(task)),
         probe: Box::new(probe::WinProbe),
     })
 }

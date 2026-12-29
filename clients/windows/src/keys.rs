@@ -137,6 +137,18 @@ pub fn virtual_key(key: &str) -> Result<Vk, String> {
     }
 }
 
+/// A key's name, for what the agent says it holds or let go of.
+pub fn vk_name(vk: u16) -> String {
+    if let Some((name, _)) = NAMED.iter().find(|(_, v)| *v == vk) {
+        return name.to_string();
+    }
+    match vk {
+        0x70..=0x7B => format!("f{}", vk - 0x6F),
+        0x30..=0x39 | 0x41..=0x5A => (vk as u8 as char).to_ascii_lowercase().to_string(),
+        _ => format!("key {vk:#x}"),
+    }
+}
+
 /// The virtual keys of [`EXTENDED`], for messages built from a code.
 pub const EXTENDED_VKS: [u16; 16] = [
     0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2E, 0x5B, 0x5C, 0xA3, 0xA5, 0xAD, 0xAE, 0xAF,
@@ -303,7 +315,9 @@ pub struct TypingWatch<'a> {
 }
 
 impl<'a> TypingWatch<'a> {
-    /// Takes the user-input count now: create it before the batch is sent.
+    /// Takes the user-input count and the window in front now: create it
+    /// before the batch is sent, so a window that comes forward before or
+    /// right after the first character is seen at the first pause.
     pub fn new(
         user_input: &'a dyn Fn() -> u64,
         modifiers: &'a dyn Fn(&Held) -> Result<(), String>,
@@ -316,9 +330,17 @@ impl<'a> TypingWatch<'a> {
             front,
             on_target,
             input_at_start: user_input(),
-            window: None,
+            window: Some(front()),
             start_window: None,
         }
+    }
+
+    /// A click, a key or an element action just before the text may still be
+    /// bringing its window forward ([`Moving`]): the window is taken after the
+    /// first character instead.
+    pub fn after_a_move(mut self) -> Self {
+        self.window = None;
+        self
     }
 
     /// This line comes right after a Start-key line: Start or its search
@@ -328,9 +350,8 @@ impl<'a> TypingWatch<'a> {
         self
     }
 
-    /// Ok while typing may go on. The window in front is taken at the first
-    /// check, after the line's first character, so a click earlier in the
-    /// same batch may still bring a window forward.
+    /// Ok while typing may go on: no user input, no held modifier, and the
+    /// window in front is still the one the text started in.
     pub fn check(&mut self, held: &Held) -> Result<(), String> {
         let input = (self.user_input)();
         if input == u64::MAX {
@@ -356,6 +377,41 @@ impl<'a> TypingWatch<'a> {
             Some(_) => {}
         }
         Ok(())
+    }
+}
+
+/// Whether text follows a click or key that may still bring a window forward
+/// (#939 review). The brain sends `click` and `type` back to back, so the
+/// clicked window may come to the front while the next post types its first
+/// character. Any other text keeps the window from before it.
+#[derive(Debug, Default)]
+pub struct Moving(bool);
+
+impl Moving {
+    fn step(moving: bool, e: &PlannedEvent) -> bool {
+        match e {
+            PlannedEvent::MouseDown { .. } | PlannedEvent::KeyDown { .. } => true,
+            PlannedEvent::Unicode { .. } => false,
+            _ => moving,
+        }
+    }
+
+    /// Something before the first text of this batch may be bringing a window
+    /// forward.
+    pub fn before_text(&self, events: &[PlannedEvent]) -> bool {
+        let before = events.iter().take_while(|e| !matches!(e, PlannedEvent::Unicode { .. }));
+        before.fold(self.0, Self::step)
+    }
+
+    /// The batch was sent. One that failed may never have clicked, so it
+    /// loosens nothing for the next text.
+    pub fn sent(&mut self, events: &[PlannedEvent], ok: bool) {
+        self.0 = ok && events.iter().fold(self.0, Self::step);
+    }
+
+    /// An element action may be bringing its window forward.
+    pub fn acted(&mut self) {
+        self.0 = true;
     }
 }
 
@@ -1562,6 +1618,71 @@ mod tests {
         assert_eq!(typed, 2, "N and o; the check after o sees Start and stops the rest");
     }
 
+    /// One `type` line in drive; the window in front changes from 1 to 2 after
+    /// `change_after` characters. Returns the characters that went out.
+    fn typed_until(change_after: usize, moving: &mut Moving) -> usize {
+        use std::cell::Cell;
+        let front = Cell::new(1isize);
+        let (user_input, modifiers) = (|| 0u64, |_: &Held| Ok(()));
+        let front_now = || front.get();
+        let anywhere = |_: isize| true;
+        let line = [PlannedEvent::Unicode { text: "hello".into() }];
+        let mut watch = TypingWatch::new(&user_input, &modifiers, &front_now, &anywhere);
+        if moving.before_text(&line) {
+            watch = watch.after_a_move();
+        }
+        let mut typed = 0;
+        let r = drive(
+            &line,
+            SCREEN,
+            &no_layout,
+            &mut Held::default(),
+            &mut |b| {
+                typed += 1;
+                if typed == change_after {
+                    front.set(2);
+                }
+                b.len()
+            },
+            &mut |_| {},
+            &mut |_, h| watch.check(h),
+        );
+        moving.sent(&line, r.is_ok());
+        assert_eq!(r.is_ok(), typed == 5);
+        typed
+    }
+
+    #[test]
+    fn a_window_that_pops_up_at_the_first_character_is_not_typed_into() {
+        assert_eq!(typed_until(1, &mut Moving::default()), 1);
+        assert_eq!(typed_until(2, &mut Moving::default()), 2);
+        assert_eq!(typed_until(9, &mut Moving::default()), 5);
+        // Right after a click, a key or an element action that window is the
+        // one it brings forward; it then stays.
+        let click = [
+            PlannedEvent::MouseDown { button: Button::Left },
+            PlannedEvent::MouseUp { button: Button::Left },
+        ];
+        let after = |ok| {
+            let mut m = Moving::default();
+            m.sent(&click, ok);
+            m.sent(&[PlannedEvent::Sleep { ms: 1 }], true);
+            m
+        };
+        let mut moving = after(true);
+        assert_eq!(typed_until(1, &mut moving), 5);
+        assert_eq!(typed_until(1, &mut moving), 1, "the text after that is strict again");
+        assert_eq!(typed_until(2, &mut after(true)), 2);
+        assert_eq!(typed_until(1, &mut after(false)), 1, "a failed click loosens nothing");
+        let mut acted = Moving::default();
+        acted.acted();
+        assert_eq!(typed_until(1, &mut acted), 5);
+        // Text before the click in one batch is strict.
+        let text = [PlannedEvent::Unicode { text: "a".into() }];
+        assert!(!Moving::default().before_text(&[&text[..], &click[..]].concat()));
+        assert!(Moving::default().before_text(&[&click[..], &text[..]].concat()));
+    }
+
     /// What VkKeyScanExW answers for these signs, from Windows' own layout
     /// files: the low byte is the key, 0x01.. means with Shift.
     fn keyboard(name: &'static str) -> impl Fn(char) -> Option<i16> {
@@ -1670,6 +1791,23 @@ mod tests {
         }
         for other in [0x20, 0x40, MOUSEEVENTF_WHEEL, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_ABSOLUTE] {
             assert_eq!(swap_buttons(other), other);
+        }
+    }
+
+    #[test]
+    fn a_key_has_a_name_again() {
+        assert_eq!(
+            (vk_name(0x08), vk_name(0x2E)),
+            ("backspace".into(), "forwarddelete".into())
+        );
+        for (vk, name) in [
+            (0x28, "down"),
+            (0x41, "a"),
+            (0x37, "7"),
+            (0x74, "f5"),
+            (0xE2, "key 0xe2"),
+        ] {
+            assert_eq!(vk_name(vk), name);
         }
     }
 

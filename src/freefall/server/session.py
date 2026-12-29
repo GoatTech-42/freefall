@@ -2130,6 +2130,10 @@ class Session:
         "off_target_app": "this session only acts in its target app",
         "stale_target": "the screen changed; try again",
         "type_not_delivered": "the text did not reach a text field; click the field and try again",
+        "several_text_boxes": "the window has several text fields; click the one you mean and try again",
+        "single_line_text_box": "that field holds one line; say the text for one field at a time",
+        "other_window": "the keyboard is in another window of this app; click the field and try again",
+        "app_not_responding": "the app is not answering; look at it before you try again",
         "mode_unavailable": "that mode is not available",
         "guide_mode": "Guide mode never acts; switch to Background or Drive to run it",
     }

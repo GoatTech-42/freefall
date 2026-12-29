@@ -12,9 +12,11 @@
 use freefall_client_core::backend::TypedCheck;
 use freefall_client_core::lines::Button;
 use freefall_client_core::plan::PlannedEvent;
+use freefall_client_core::privacy::TargetBinding;
+use freefall_client_core::safety::{Decision, InputArbiter, UserEvent, UserEventKind};
 
 use crate::keys::{self, Vk};
-use crate::uia::control;
+use crate::uia::{self, control};
 
 /// Longest field or document read back through UI Automation after background
 /// typing (public #1155). Larger documents skip readback rather than copying megabytes
@@ -34,12 +36,16 @@ pub const SETTLE_TIMEOUT_MS: u32 = 2_000;
 pub const WM_KEYDOWN: u32 = 0x0100;
 pub const WM_KEYUP: u32 = 0x0101;
 pub const WM_CHAR: u32 = 0x0102;
+pub const WM_MOUSEMOVE: u32 = 0x0200;
 pub const WM_LBUTTONDOWN: u32 = 0x0201;
 pub const WM_LBUTTONUP: u32 = 0x0202;
+pub const WM_LBUTTONDBLCLK: u32 = 0x0203;
 pub const WM_RBUTTONDOWN: u32 = 0x0204;
 pub const WM_RBUTTONUP: u32 = 0x0205;
+pub const WM_RBUTTONDBLCLK: u32 = 0x0206;
 pub const WM_MBUTTONDOWN: u32 = 0x0207;
 pub const WM_MBUTTONUP: u32 = 0x0208;
+pub const WM_MBUTTONDBLCLK: u32 = 0x0209;
 pub const WM_MOUSEWHEEL: u32 = 0x020A;
 pub const WM_MOUSEHWHEEL: u32 = 0x020E;
 pub const MK_LBUTTON: usize = 0x0001;
@@ -86,12 +92,28 @@ const MODIFIER_NAMES: [&str; 15] = [
 
 /// The messages for planned events. Mouse events need a point first (every
 /// planned click starts with a move); modifier keys are refused.
+///
+/// A button held while the pointer moves (`drag`) is refused before anything
+/// is posted: its down and up would land in the windows under two points, and
+/// a control that follows a drag reads the real pointer, which never moves.
+/// A move on its own is posted, for what shows under the pointer.
 pub fn messages(events: &[PlannedEvent]) -> Result<Vec<Msg>, String> {
+    if let [PlannedEvent::MouseMove { x, y }] = events {
+        return Ok(vec![Msg::Mouse {
+            msg: WM_MOUSEMOVE,
+            x: *x,
+            y: *y,
+            wparam: 0,
+        }]);
+    }
     let mut out = Vec::new();
     let mut at: Option<(f64, f64)> = None;
     let mut buttons = 0usize;
     for e in events {
         match e {
+            PlannedEvent::MouseMove { .. } if buttons != 0 => {
+                return Err("background_drag: moving with a button held needs drive mode on Windows".into());
+            }
             PlannedEvent::MouseMove { x, y } => at = Some((*x, *y)),
             PlannedEvent::MouseDown { button } | PlannedEvent::MouseUp { button } => {
                 let (x, y) = at.ok_or("bad_command: no point for the click")?;
@@ -166,6 +188,275 @@ pub fn messages(events: &[PlannedEvent]) -> Result<Vec<Msg>, String> {
         }
     }
     Ok(out)
+}
+
+/// The button message for the `nth` press of a click line (0 is the first):
+/// Windows makes a double click of real presses only, so the second of a pair
+/// is posted as one, when it goes to the window of the first and that
+/// window's class asks for double clicks (CS_DBLCLKS).
+pub fn press_message(down: u32, nth: usize, same_window: bool, class_doubles: bool) -> u32 {
+    if nth % 2 == 0 || !same_window || !class_doubles {
+        return down;
+    }
+    match down {
+        WM_LBUTTONDOWN => WM_LBUTTONDBLCLK,
+        WM_RBUTTONDOWN => WM_RBUTTONDBLCLK,
+        WM_MBUTTONDOWN => WM_MBUTTONDBLCLK,
+        other => other,
+    }
+}
+
+/// The page of a Chrome, Edge or Electron window. A wheel message posted to it
+/// scrolls twice as far as the wheel; one posted to the window around it
+/// scrolls once (as measured by the author of public PR 2863).
+pub const CHROMIUM_PAGE_CLASS: &str = "Chrome_RenderWidgetHostHWND";
+
+/// Firefox and Thunderbird act on a posted Return by themselves when its
+/// character is not the next message, and again when the character comes: one
+/// Return pressed two buttons (as measured by the author of public PR 2831).
+pub fn acts_on_the_key(class: &str) -> bool {
+    class.starts_with("Mozilla")
+}
+
+/// The messages (msg, wParam, lParam) of a key that goes down in such a
+/// window, or None for a key without a character. An app makes the character
+/// of a posted key when it takes the key, behind everything already waiting.
+/// The "released" bit keeps it from making one; Return, Tab, Backspace and
+/// Escape work without it. Space, letters and digits do nothing until their
+/// character comes, so it is posted with them.
+pub fn key_down_once(vk: u16, scan: u32) -> Option<Vec<(u32, usize, isize)>> {
+    let unit = match vk {
+        0x08 | keys::VK_TAB | keys::VK_RETURN | 0x1B => None,
+        // Space and digits have the code of their character.
+        0x20 | 0x30..=0x39 => Some(vk),
+        0x41..=0x5A => Some(vk + 0x20),
+        _ => return None,
+    };
+    let down = key_lparam(WM_KEYDOWN, scan, false);
+    let mut out = vec![(WM_KEYDOWN, vk as usize, down | i32::MIN as isize)];
+    out.extend(unit.map(|u| (WM_CHAR, u as usize, down)));
+    Some(out)
+}
+
+/// Return or Tab: the app may go on to another field or window with it.
+pub fn moves_on(vk: u16) -> bool {
+    matches!(vk, keys::VK_RETURN | keys::VK_TAB)
+}
+
+/// Characters follow a Return or a Tab in this line.
+pub fn goes_on(msgs: &[Msg]) -> bool {
+    msgs.iter()
+        .skip_while(|m| !matches!(m, Msg::Key { vk, .. } if moves_on(*vk)))
+        .any(|m| matches!(m, Msg::Char { .. }))
+}
+
+/// A box with one line holds no text past a Return or Tab, and which field is
+/// next is not known while the app does not say which one has the keyboard.
+pub const SINGLE_LINE: &str =
+    "single_line_text_box: nothing was typed, the text goes past a Return or Tab and the box holds one line";
+/// Why a line stopped, once some of its text is posted (`typed`): no code that
+/// says nothing was typed.
+pub fn part_typed(typed: bool, why: String) -> String {
+    if typed {
+        return format!("type_not_delivered: only a part of the text was typed ({why})");
+    }
+    why
+}
+
+/// The keyboard is in a window of the app Freefall did not act in.
+pub const OTHER_WINDOW: &str = "other_window: the keyboard is in another window of this app";
+
+/// How the app answered a question sent to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Answer {
+    AtOnce,
+    Late,
+    Silent,
+}
+
+/// The pause before each question, and how long one waits for its answer.
+pub const TAKE_MS: u64 = 25;
+pub const ASK_MS: u64 = 200;
+/// An app that is busy but answers is waited for this long after one key, and
+/// this long in one line: the brain gives a line 30 s.
+const BUSY_MS: u64 = 1_000;
+pub const BUSY_LINE_MS: u64 = 10_000;
+/// One that does not answer at all is given up on after this long.
+const SILENT_MS: u64 = 2_000;
+
+/// Wait until the app has taken a posted Return or Tab, before the next key or
+/// character goes out: posted characters wait in one queue, but an app that is
+/// still opening the next field or window gives them to the old one. It has
+/// when it answers at once twice in a row. `left` is what the line may still
+/// wait for a busy app. `stopped`: the user pressed Esc twice.
+pub fn wait_taken(
+    left: &mut u64,
+    ask: &mut dyn FnMut() -> Answer,
+    stopped: &mut dyn FnMut() -> bool,
+    sleep: &mut dyn FnMut(u64),
+) -> Result<(), String> {
+    let (mut waited, mut silent, mut at_once) = (0, 0, 0);
+    while *left > 0 {
+        sleep(TAKE_MS);
+        let mut took = TAKE_MS;
+        if stopped() {
+            return Err("interrupted: Esc twice while typing".into());
+        }
+        match ask() {
+            Answer::AtOnce => at_once += 1,
+            Answer::Late => (at_once, took) = (0, took + ASK_MS / 2),
+            Answer::Silent => {
+                (at_once, took) = (0, took + ASK_MS);
+                silent += ASK_MS;
+            }
+        }
+        waited += took;
+        *left = left.saturating_sub(took);
+        if at_once == 2 || (silent == 0 && waited >= BUSY_MS) {
+            return Ok(());
+        }
+        if silent >= SILENT_MS {
+            return Err("app_not_responding: the app does not answer, so the rest was not typed".into());
+        }
+    }
+    Ok(())
+}
+
+/// Esc twice, from whether the key is down now: what stops a line that is
+/// still going out. The session's own rule decides (`InputArbiter`).
+pub struct EscTwice {
+    rule: InputArbiter,
+    down: bool,
+}
+
+impl EscTwice {
+    #[allow(clippy::new_without_default)] // the rule's default has no time window
+    pub fn new() -> Self {
+        EscTwice {
+            rule: InputArbiter::new(),
+            down: false,
+        }
+    }
+
+    pub fn pressed(&mut self, down: bool, t: f64) -> bool {
+        let went_down = down && !self.down;
+        self.down = down;
+        went_down
+            && self.rule.observe(
+                UserEvent {
+                    kind: UserEventKind::KeyDown { escape: true },
+                    tag: 0,
+                    t,
+                },
+                false,
+            ) == Decision::KillAll
+    }
+}
+
+/// Keys posted down in Background mode and not up yet, each with its window
+/// and that window's app. Posted messages do not change the system's keyboard
+/// state, so letting go is one more message to the same window.
+#[derive(Debug, Default)]
+pub struct Posted(Vec<(u16, isize, TargetBinding)>);
+
+impl Posted {
+    /// A key message that went out.
+    pub fn note(&mut self, msg: u32, vk: u16, hwnd: isize, target: TargetBinding) {
+        self.0.retain(|(k, _, _)| *k != vk);
+        if msg == WM_KEYDOWN {
+            self.0.push((vk, hwnd, target));
+        }
+    }
+
+    /// The window a key that is still down went to.
+    pub fn window(&self, vk: u16) -> Option<isize> {
+        self.0.iter().find(|(k, _, _)| *k == vk).map(|(_, h, _)| *h)
+    }
+
+    pub fn names(&self) -> Vec<String> {
+        self.0.iter().map(|(vk, _, _)| keys::vk_name(*vk)).collect()
+    }
+
+    /// Everything still down, the last one first; then this is empty.
+    pub fn take(&mut self) -> Vec<(u16, isize, TargetBinding)> {
+        self.0.drain(..).rev().collect()
+    }
+}
+
+/// Where Freefall works in the app: the main window it last clicked, typed or
+/// used an element in. Shared by element actions and raw lines.
+#[derive(Debug, Default)]
+pub struct TaskWindow {
+    /// 0 before the first action.
+    main: isize,
+    /// The app's windows just before that action.
+    known: Vec<isize>,
+    /// That action may still be bringing its window forward (drive mode).
+    pub moving: bool,
+}
+
+impl TaskWindow {
+    pub fn acted(&mut self, main: isize, known: Vec<isize>) {
+        (self.main, self.known) = (main, known);
+    }
+
+    /// The window the next keys go to. `windows`: the app's on screen, bottom
+    /// first, each with its main window (itself, or the one its dialog belongs
+    /// to). A window that opened since the last action and took the keyboard
+    /// (`active`) belongs to the task; a reminder that did not take it does
+    /// not. Else the topmost of the window Freefall acted in, else the topmost.
+    pub fn for_keys(&self, windows: &[(isize, isize)], active: &dyn Fn(isize) -> bool) -> Option<isize> {
+        let top = windows.last()?.0;
+        let ours = windows
+            .iter()
+            .rev()
+            .find(|(_, main)| self.main != 0 && *main == self.main);
+        let Some((ours, _)) = ours else {
+            return Some(top);
+        };
+        let opened = windows
+            .iter()
+            .rev()
+            .find(|(h, main)| *main != self.main && !self.known.contains(h) && active(*h));
+        Some(opened.map_or(*ours, |(h, _)| *h))
+    }
+
+    /// Is a control in a window the task does not work in, going by its main
+    /// window? Only another window on screen counts, not a helper window that
+    /// is never shown, and nothing does before the first action.
+    pub fn elsewhere(&self, windows: &[(isize, isize)], chosen_main: isize, control_main: isize) -> bool {
+        self.main != 0 && control_main != chosen_main && windows.iter().any(|(_, main)| *main == control_main)
+    }
+}
+
+/// Is a window the target's, for real input (drive mode)? `pid`: the window's
+/// own process. `root`: the process of the top-level window it sits in, and
+/// the app that window belongs to (`winlist::owner`): the two differ only for
+/// a Store app, whose frame and title bar are drawn by the frame host. No
+/// other process's window inside the app counts.
+pub fn is_targets(target: u32, pid: u32, root: impl FnOnce() -> (u32, u32)) -> bool {
+    pid == target || {
+        let (root_pid, app) = root();
+        app == target && pid == root_pid
+    }
+}
+
+/// Walk from a window down to the innermost one under a point. `inside` gives
+/// the child there (or the window itself). None when a window on the way is
+/// off: Windows switches a window off while a dialog of its own is open, and
+/// a message posted to it would act all the same.
+pub fn control_at(top: isize, is_on: &dyn Fn(isize) -> bool, inside: &dyn Fn(isize) -> Option<isize>) -> Option<isize> {
+    let mut h = top;
+    for _ in 0..uia::MAX_DEPTH {
+        if !is_on(h) {
+            return None;
+        }
+        match inside(h) {
+            Some(child) if child != h => h = child,
+            _ => return Some(h),
+        }
+    }
+    None
 }
 
 /// lParam of a WM_KEYDOWN or WM_KEYUP: repeat count 1, the scan code, and
@@ -409,6 +700,212 @@ mod tests {
             messages(&[PlannedEvent::MouseDown { button: Button::Left }]).is_err(),
             "no point"
         );
+    }
+
+    #[test]
+    fn a_drag_is_refused_before_anything_is_posted_and_a_move_alone_is_posted() {
+        for button in [Button::Left, Button::Right, Button::Middle] {
+            let drag = [
+                PlannedEvent::MouseMove { x: 10.0, y: 10.0 },
+                PlannedEvent::MouseDown { button },
+                PlannedEvent::MouseMove { x: 300.0, y: 200.0 },
+                PlannedEvent::MouseUp { button },
+            ];
+            // The brain has a hint for this code.
+            assert!(messages(&drag).unwrap_err().starts_with("background_drag: "));
+            assert!(messages(&drag[..3]).unwrap_err().starts_with("background_drag: "));
+            assert!(keys::records(&drag, [0, 0, 1920, 1080]).is_ok(), "drive mode drags");
+        }
+        let at = |x: f64| PlannedEvent::MouseMove { x, y: 70.25 };
+        let moved = Msg::Mouse {
+            msg: WM_MOUSEMOVE,
+            x: -84.75,
+            y: 70.25,
+            wparam: 0,
+        };
+        assert_eq!(messages(&[at(-84.75)]).unwrap(), [moved]);
+        // Moves before and between clicks only say where the next one is.
+        let (down, up) = (
+            PlannedEvent::MouseDown { button: Button::Left },
+            PlannedEvent::MouseUp { button: Button::Left },
+        );
+        let m = messages(&[at(1.0), at(2.0), down.clone(), up.clone(), at(3.0), down, up]).unwrap();
+        let points: Vec<f64> = m
+            .iter()
+            .map(|m| match m {
+                Msg::Mouse { x, .. } => *x,
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(points, [2.0, 2.0, 3.0, 3.0]);
+    }
+
+    #[test]
+    fn the_second_press_is_a_double_click_only_where_the_window_asks_for_one() {
+        let (down, double) = (WM_LBUTTONDOWN, WM_LBUTTONDBLCLK);
+        let presses = |same, doubles| [0, 1, 2, 3].map(|nth| press_message(down, nth, same, doubles));
+        assert_eq!(presses(true, true), [down, double, down, double]);
+        assert_eq!(presses(true, false), [down; 4], "the class asks for none");
+        assert_eq!(presses(false, true), [down; 4], "another window");
+        assert_eq!(press_message(WM_RBUTTONDOWN, 1, true, true), WM_RBUTTONDBLCLK);
+        assert_eq!(press_message(WM_MBUTTONDOWN, 1, true, true), WM_MBUTTONDBLCLK);
+    }
+
+    #[test]
+    fn firefox_gets_no_character_it_could_act_on_a_second_time() {
+        assert!(acts_on_the_key("MozillaWindowClass"));
+        assert!(!acts_on_the_key(CHROMIUM_PAGE_CLASS));
+        // Bit 31, "released": TranslateMessage makes no character.
+        let key = (WM_KEYDOWN, 0x0D, 0x801C_0001_u32 as i32 as isize);
+        assert_eq!(key_down_once(keys::VK_RETURN, 0x1C), Some(vec![key]));
+        for vk in [0x08, keys::VK_TAB, 0x1B] {
+            assert_eq!(key_down_once(vk, 1).unwrap().len(), 1, "{vk:#x}");
+        }
+        for (vk, unit) in [(0x41, 'a'), (0x37, '7'), (0x20, ' ')] {
+            let got = key_down_once(vk, 1).unwrap();
+            assert_eq!(got[1..], [(WM_CHAR, unit as usize, 0x0001_0001)], "{vk:#x}");
+        }
+        for vk in [0x28, 0x74, 0x24, 0x2E] {
+            assert_eq!(key_down_once(vk, 1), None, "{vk:#x}");
+        }
+    }
+
+    #[test]
+    fn only_characters_after_a_return_or_tab_go_on() {
+        let typed = |text: &str| goes_on(&messages(&[PlannedEvent::Unicode { text: text.into() }]).unwrap());
+        assert!(typed("ada\tlovelace") && typed("one\ntwo"));
+        assert!(!typed("echo one\n") && !typed("hello"));
+        assert!(SINGLE_LINE.starts_with("single_line_text_box: "));
+        assert_eq!(part_typed(false, SINGLE_LINE.into()), SINGLE_LINE);
+        assert!(part_typed(true, OTHER_WINDOW.into()).starts_with("type_not_delivered: "));
+    }
+
+    /// Runs `wait_taken` over a fixed list of answers (the last repeats):
+    /// the result, how many questions it asked and what it left to wait.
+    fn waiting(answers: &[Answer], left: u64, stop_at: usize) -> (Result<(), String>, usize, u64) {
+        let (mut asked, mut looked, mut left) = (0, 0, left);
+        let r = wait_taken(
+            &mut left,
+            &mut || {
+                asked += 1;
+                answers[(asked - 1).min(answers.len() - 1)]
+            },
+            &mut || {
+                looked += 1;
+                looked > stop_at
+            },
+            &mut |_| {},
+        );
+        (r, asked, left)
+    }
+
+    #[test]
+    fn the_next_key_waits_until_the_app_took_a_return_or_tab() {
+        use Answer::*;
+        let line = BUSY_LINE_MS;
+        assert_eq!(
+            waiting(&[AtOnce], line, 99),
+            (Ok(()), 2, line - 2 * TAKE_MS),
+            "an idle app"
+        );
+        let (r, asked, _) = waiting(&[Late, AtOnce, Late, AtOnce, AtOnce], line, 99);
+        assert_eq!((r, asked), (Ok(()), 5), "busy opening the next field");
+        // One that keeps busy but answers gets the rest after a while.
+        let (r, asked, left) = waiting(&[Late], line, 99);
+        assert!(r.is_ok() && asked < 20 && left >= line - 2 * BUSY_MS);
+        // One that never answers gets nothing more, soon.
+        let (r, asked, _) = waiting(&[Silent], line, 99);
+        assert!(r.unwrap_err().starts_with("app_not_responding: "));
+        assert_eq!(asked as u64, SILENT_MS / ASK_MS);
+        // One that comes back is waited for.
+        assert!(waiting(&[Silent, Silent, AtOnce], line, 99).0.is_ok());
+        // Esc twice ends the line, and a line waits only so long in all.
+        assert!(waiting(&[Late], line, 1).0.unwrap_err().starts_with("interrupted"));
+        assert_eq!(waiting(&[Silent], 0, 99), (Ok(()), 0, 0));
+    }
+
+    #[test]
+    fn esc_twice_is_two_presses_soon_after_each_other() {
+        let mut esc = EscTwice::new();
+        let mut at = |down, t| esc.pressed(down, t);
+        assert!(!at(true, 0.0) && !at(true, 0.1), "held down is one press");
+        assert!(!at(false, 0.15) && at(true, 0.2));
+        assert!(!at(false, 0.3) && !at(true, 9.0) && !at(false, 9.1));
+        assert!(!at(true, 20.0), "too slow");
+    }
+
+    #[test]
+    fn a_held_key_goes_up_in_the_window_it_went_down_in() {
+        let app = TargetBinding { pid: 1, start_time: 2 };
+        let mut posted = Posted::default();
+        posted.note(WM_KEYDOWN, 0x41, 7, app);
+        posted.note(WM_KEYUP, 0x41, 7, app);
+        assert!(posted.names().is_empty(), "an ordinary press leaves nothing down");
+        posted.note(WM_KEYDOWN, 0x28, 7, app);
+        posted.note(WM_KEYDOWN, 0x41, 9, app);
+        assert_eq!(posted.names(), ["down", "a"]);
+        assert_eq!((posted.window(0x41), posted.window(0x42)), (Some(9), None));
+        assert_eq!(posted.take(), [(0x41, 9, app), (0x28, 7, app)]);
+        assert!(posted.take().is_empty(), "let go once");
+    }
+
+    #[test]
+    fn keys_stay_in_the_window_the_task_works_in() {
+        // Two main windows (10 with its dialog 12, 20) of one app, bottom first.
+        let windows = [(10, 10), (20, 20)];
+        let none = |_: isize| false;
+        let mut task = TaskWindow::default();
+        assert_eq!(
+            task.for_keys(&windows, &none),
+            Some(20),
+            "the topmost before any action"
+        );
+        assert_eq!(task.for_keys(&[], &none), None);
+        assert!(!task.elsewhere(&windows, 20, 10));
+        task.acted(10, vec![10, 20]);
+        assert_eq!(task.for_keys(&windows, &none), Some(10));
+        assert_eq!(task.for_keys(&windows, &|_| true), Some(10), "the other one is not new");
+        // Its own dialog comes first.
+        assert_eq!(task.for_keys(&[(10, 10), (12, 10), (20, 20)], &none), Some(12));
+        // A window that opened since: only one that took the keyboard.
+        let opened = [(10, 10), (20, 20), (30, 30)];
+        assert_eq!(task.for_keys(&opened, &|h| h == 30), Some(30));
+        assert_eq!(task.for_keys(&opened, &none), Some(10), "a reminder");
+        // The window is gone or minimized: the topmost, as before.
+        assert_eq!(task.for_keys(&[(20, 20)], &none), Some(20));
+        // The thread's keyboard in the other window is not the task's; a
+        // helper window that is never shown is no other window.
+        assert!(task.elsewhere(&windows, 10, 20));
+        assert!(!task.elsewhere(&windows, 10, 10) && !task.elsewhere(&windows, 10, 99));
+        assert!(OTHER_WINDOW.starts_with("other_window: "));
+    }
+
+    #[test]
+    fn a_store_apps_frame_is_its_own_and_no_other_process_is() {
+        let (app, host, other) = (10, 50, 77);
+        let no = || panic!("not asked for the app's own window");
+        assert!(is_targets(app, app, no));
+        // The frame and its title bar: the host's own window, hosting the app.
+        assert!(is_targets(app, host, || (host, app)));
+        assert!(!is_targets(app, host, || (host, other)), "another Store app's frame");
+        assert!(
+            !is_targets(app, other, || (host, app)),
+            "a third process inside the frame"
+        );
+        // A WebView of another process inside an ordinary window of the app.
+        assert!(!is_targets(app, other, || (app, app)));
+    }
+
+    #[test]
+    fn a_covered_window_is_searched_down_to_what_is_on() {
+        // 1 holds 2 holds 3; 3 has no child at the point and names itself.
+        let inside = |h: isize| Some(if h < 3 { h + 1 } else { h });
+        assert_eq!(control_at(1, &|_| true, &inside), Some(3));
+        assert_eq!(control_at(1, &|_| true, &|_| None), Some(1));
+        for off in [1, 2, 3] {
+            assert_eq!(control_at(1, &|h| h != off, &inside), None, "{off} is off");
+        }
+        assert_eq!(control_at(1, &|_| true, &|h| Some(h + 1)), None, "never ends");
     }
 
     #[test]

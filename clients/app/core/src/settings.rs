@@ -391,7 +391,7 @@ mod tests {
             s.brain_args().unwrap(),
             [
                 "--provider",
-                "openrouter:google/gemini-3.1-flash-lite",
+                "openrouter:openai/gpt-6.1-terra",
                 "--stt",
                 "parakeet:v3",
                 "--stt-language",
@@ -425,6 +425,6 @@ mod tests {
         s.consent_given = false;
         assert!(!s.consent_covered(), "the first yes is needed even then");
         s.provider = "openrouter".into();
-        assert_eq!(s.recipients(), ["OpenRouter (Google model)"]);
+        assert_eq!(s.recipients(), ["OpenRouter (OpenAI model)"]);
     }
 }

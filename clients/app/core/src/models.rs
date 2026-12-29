@@ -32,7 +32,7 @@ pub const PROVIDERS: &[Provider] = &[
         name: "OpenRouter",
         vendor: "openrouter",
         key_account: Some("OPENROUTER_API_KEY"),
-        default_model: "google/gemini-3.1-flash-lite",
+        default_model: "openai/gpt-6.1-terra",
         key_page: Some("https://openrouter.ai/keys"),
     },
     Provider {
@@ -40,7 +40,7 @@ pub const PROVIDERS: &[Provider] = &[
         name: "OpenAI",
         vendor: "openai",
         key_account: Some("OPENAI_API_KEY"),
-        default_model: "gpt-6-luna",
+        default_model: "gpt-6.1-terra",
         key_page: Some("https://platform.openai.com/api-keys"),
     },
     Provider {
@@ -142,7 +142,7 @@ mod tests {
 
     #[test]
     fn specs_use_the_vendor_and_the_default_model() {
-        assert_eq!(spec("openai", "").unwrap(), "openai:gpt-6-luna");
+        assert_eq!(spec("openai", "").unwrap(), "openai:gpt-6.1-terra");
         assert_eq!(
             spec("openrouter", " google/gemini-3.1-flash-lite ").unwrap(),
             "openrouter:google/gemini-3.1-flash-lite"

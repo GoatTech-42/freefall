@@ -42,8 +42,8 @@ use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WindowEvent};
 const POPOVER: &str = "popover";
 const OVERLAY: &str = "overlay";
 const PILL: &str = "pill";
-/// Logical size of the confirm pill window.
-const PILL_SIZE: (f64, f64) = (460.0, 200.0);
+/// Logical width of the confirm pill window.
+const PILL_WIDTH: f64 = 460.0;
 /// How long a finished task's companion and drawings stay before the overlay hides.
 const LINGER: std::time::Duration = std::time::Duration::from_secs(6);
 
@@ -325,7 +325,7 @@ fn apply_overlay_windows(app: &AppHandle, m: &OverlayModel) {
         }
     }
     if let Some(w) = app.get_webview_window(PILL) {
-        if m.confirm.is_some() {
+        if let Some(confirm) = &m.confirm {
             let opens = {
                 let state = app.state::<Arc<App>>();
                 let mut pill = state.pill.lock().unwrap();
@@ -333,11 +333,12 @@ fn apply_overlay_windows(app: &AppHandle, m: &OverlayModel) {
                 pill.get_or_insert_with(os::other_in_front);
                 opens
             };
-            // A fixed logical size, bottom centre of the primary monitor.
-            let _ = w.set_size(tauri::LogicalSize::new(PILL_SIZE.0, PILL_SIZE.1));
+            // Bottom centre of the primary monitor.
+            let height = confirm.height();
+            let _ = w.set_size(tauri::LogicalSize::new(PILL_WIDTH, height));
             if let Ok(Some(mon)) = w.primary_monitor() {
                 let k = mon.scale_factor();
-                let (pw, ph) = ((PILL_SIZE.0 * k) as i32, (PILL_SIZE.1 * k) as i32);
+                let (pw, ph) = ((PILL_WIDTH * k) as i32, (height * k) as i32);
                 let p = mon.position();
                 let x = p.x + (mon.size().width as i32 - pw) / 2;
                 let y = p.y + mon.size().height as i32 - ph - (60.0 * k) as i32;

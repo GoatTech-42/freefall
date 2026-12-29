@@ -118,6 +118,20 @@ describe('PillApp', () => {
     expect(w.text()).toContain('in 2 s')
   })
 
+  it('shows a long question whole, in the words of the brain', async () => {
+    const { api, push } = fakeApi()
+    const w = mount(PillApp, { props: { api } })
+    await flushPromises()
+    push({ confirm, rev: 1 })
+    await flushPromises()
+    expect(w.get('[data-testid="pill"]').classes()).not.toContain('long')
+    const summary = `click 410 220 (button "Don't Save" in dialog "Notepad", which loses unsaved work)`
+    push({ confirm: { ...confirm, confirm_id: 'k2', summary }, rev: 2 })
+    await flushPromises()
+    expect(w.get('.summary').text()).toBe(summary)
+    expect(w.get('[data-testid="pill"]').classes()).toContain('long')
+  })
+
   it('Now approves and Cancel denies', async () => {
     const { api, push } = fakeApi()
     const w = mount(PillApp, { props: { api } })

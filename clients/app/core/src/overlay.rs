@@ -115,6 +115,18 @@ impl OverlayModel {
     }
 }
 
+impl ConfirmView {
+    /// Logical height of the pill's window: a question is read whole before it
+    /// is answered, so a long one (who receives the screen) gets more room.
+    pub fn height(&self) -> f64 {
+        if self.summary.chars().count() > 200 {
+            290.0
+        } else {
+            200.0
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -155,6 +167,10 @@ mod tests {
             countdown_s: 5.0,
         });
         assert_eq!(m.confirm.as_ref().unwrap().summary, "send");
+        let mut long = m.confirm.clone().unwrap();
+        assert_eq!(long.height(), 200.0);
+        long.summary = "x".repeat(400);
+        assert!(long.height() > 250.0);
         m.apply(&UiEvent::ConfirmClosed {
             confirm_id: "other".into(),
             approved: false,

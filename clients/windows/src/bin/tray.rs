@@ -251,7 +251,7 @@ mod app {
              FREEFALL_PYTHON to .venv\\Scripts\\python.exe).",
         )?;
         let token = owner::random_hex()?;
-        let mut cmd = brain::command(&python, addr, &token);
+        let mut cmd = brain::command(&python, addr);
         let provider = load_provider();
         if !provider.is_empty() {
             cmd.arg("--app-provider").arg(&provider);
@@ -268,7 +268,7 @@ mod app {
             }
         }
         cmd.creation_flags(CREATE_NO_WINDOW);
-        let started = StartedBrain::start(cmd, addr, brain::START_WAIT)?;
+        let started = StartedBrain::start_with_token(cmd, addr, brain::START_WAIT, Some(&token))?;
         let mut note = format!("Brain ready on {addr}");
         if !provider.is_empty() {
             note.push_str(&format!(" (planner {provider})"));

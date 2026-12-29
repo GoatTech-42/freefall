@@ -207,8 +207,9 @@ work by name in a new terminal (public #1105).
   Freefall again, instead of asking to set the key a second time.
 
 - **The brain proves it is ours.** A brain the client or the Start menu entry
-  starts gets a fresh 32-byte owner token in `FREEFALL_OWNER_TOKEN` (the
-  entry makes it with the bundled Python). Every client run sends a fresh
+  starts gets a fresh 32-byte owner token: from the client on its stdin, from
+  the entry in `FREEFALL_OWNER_TOKEN` (a batch file cannot keep a stdin open;
+  it makes the token with the bundled Python). Every client run sends a fresh
   nonce and HMAC-SHA256(token, "freefall owner app\n" + nonce) in
   `session.create` and needs HMAC-SHA256(token, "freefall owner brain\n" +
   nonce) back in `session.created`: the Mac app's handshake. Until then the

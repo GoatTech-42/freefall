@@ -116,7 +116,12 @@ struct Fixture {
 }
 
 fn fixture() -> Fixture {
+    fixture_with(&[])
+}
+
+fn fixture_with(args: &[&str]) -> Fixture {
     let mut child = Command::new(env!("CARGO_BIN_EXE_freefall-fixture"))
+        .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -466,6 +471,41 @@ fn a_password_field_is_black_in_the_picture() {
     let dark = |x: i32, y: i32| p.at(left + x, top + y).iter().all(|c| *c < 40);
     assert!(dark(250, 66), "the password box: {:?}", p.at(left + 250, top + 66));
     assert!(!dark(250, 26), "the name box: {:?}", p.at(left + 250, top + 26));
+}
+
+/// What a menu or dialog without a capture item is drawn from.
+#[test]
+fn a_dialog_draws_itself_unless_its_app_keeps_it_out_of_pictures() {
+    if !enabled() {
+        return;
+    }
+    win::init().unwrap();
+    // No affinity, WDA_MONITOR and WDA_EXCLUDEFROMCAPTURE.
+    for args in [
+        &["--dialog"][..],
+        &["--dialog", "--affinity=1"],
+        &["--dialog", "--affinity=17"],
+    ] {
+        let fx = fixture_with(args);
+        let target = fixture_target(&fx);
+        let dialog = win::probe::raw_windows()
+            .into_iter()
+            .find(|w| w.pid == target.pid && w.class == "FreefallFixtureDialog")
+            .expect("the dialog is open");
+        let drawn = win::paint::window(dialog.hwnd, dialog.rect());
+        if args.len() > 1 {
+            assert!(drawn.is_err(), "{args:?}");
+            continue;
+        }
+        let img = drawn.unwrap();
+        assert_eq!([img.width as f64, img.height as f64], dialog.rect()[2..]);
+        let middle = (img.height / 2 * img.width + img.width / 2) as usize * 4;
+        assert_eq!(
+            img.data[middle..middle + 3],
+            [0x32, 0x96, 0xC8],
+            "its own pixels, as BGR"
+        );
+    }
 }
 
 /// Windows only sends a frame when the window changed, and a capture's

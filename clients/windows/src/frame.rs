@@ -142,7 +142,8 @@ pub enum WindowRead {
 /// item for or whose pixels were dropped (it changed owner). On Windows 10 a
 /// secondary window (a menu, a list, a helper window) can refuse it with
 /// 0x80070057, and one such window used to fail every frame (public #2538).
-/// Such a window is not left out: it is drawn black at its place in the
+/// Such a window is asked to draw itself (`win::paint`); one that does not
+/// is not left out: it is drawn black at its place in the
 /// paint order (`composite_windows`), so nothing it covers shows through and
 /// the frame never shows what is not on screen. The frame still
 /// fails with the refusal when the refused window is `main` (the target's
@@ -268,7 +269,6 @@ pub fn downscale(src: Bgra, max_width: u32) -> Bgra {
     resize(src, w, h)
 }
 
-fn resize(src: Bgra, w: u32, h: u32) -> Bgra {
 /// Where box `i` of `target` starts in `source` pixels, to the nearest pixel.
 /// Rounded down, a box could miss the pixel at its centre, which is where a
 /// click on it lands (`Mapping::to_global`): the model would not see it.
@@ -296,7 +296,7 @@ fn half_size(src: &Bgra, width: u32, height: u32) -> Bgra {
 }
 
 /// To `w` by `h`, neither larger than it is (box filter).
-    let mut data = vec![0u8; w as usize * h as usize * 4];
+fn resize(src: Bgra, w: u32, h: u32) -> Bgra {
     if (src.width as u64, src.height as u64) == (2 * w as u64, 2 * h as u64) {
         return half_size(&src, w, h);
     }
@@ -304,6 +304,7 @@ fn half_size(src: &Bgra, width: u32, height: u32) -> Bgra {
 }
 
 fn box_filter(src: Bgra, w: u32, h: u32) -> Bgra {
+    let mut data = vec![0u8; w as usize * h as usize * 4];
     for y in 0..h {
         let y0 = box_edge(y, src.height, h);
         let y1 = box_edge(y + 1, src.height, h);
@@ -462,6 +463,22 @@ pub fn is_access_denied_error(msg: &str) -> bool {
         || lower.contains("appropriate capability")
 }
 
+/// Windows made no capture item for a window of the app: which one (`windows`
+/// in paint order) and what had the keyboard right after, so a report shows
+/// whether it was a menu or the app itself.
+pub fn window_item_error(windows: &[isize], failed: isize, front: isize, error: impl std::fmt::Display) -> String {
+    let nth = windows.iter().position(|w| *w == failed).map_or(0, |i| i + 1);
+    let front = match front {
+        0 => "no window was in front",
+        h if h == failed => "it was in front",
+        _ => "another window was in front",
+    };
+    format!(
+        "capture: window item: {error} (window {nth} of {} of the app, bottom first; {front})",
+        windows.len()
+    )
+}
+
 /// `err` with what to check when it is E_ACCESSDENIED (0x80070005); any
 /// other error, or one already explained, is returned unchanged.
 pub fn annotate_wgc_runtime_error(err: String, private: bool) -> String {
@@ -593,6 +610,33 @@ mod tests {
             _ => Ok(WindowRead::Refused(REFUSED.to_string())),
         });
         assert_eq!(dropped_and_refused.unwrap_err(), REFUSED, "nothing was read");
+    }
+
+    #[test]
+    fn only_a_picture_with_no_color_at_all_is_black() {
+        let mut img = Bgra::black(3, 2);
+        assert!(img.is_black());
+        img.data[3] = 0; // alpha
+        assert!(img.is_black());
+        img.data[5 * 4 + 2] = 1; // red of the last pixel
+        assert!(!img.is_black());
+    }
+
+    #[test]
+    fn a_window_error_names_the_window_and_what_was_in_front() {
+        let e = |failed, front| window_item_error(&[301, 514, 818], failed, front, "wrong (0x80070057)");
+        assert_eq!(
+            e(514, 514),
+            "capture: window item: wrong (0x80070057) (window 2 of 3 of the app, bottom first; it was in front)"
+        );
+        assert!(e(301, 514).ends_with("(window 1 of 3 of the app, bottom first; another window was in front)"));
+        assert!(e(818, 0).ends_with("(window 3 of 3 of the app, bottom first; no window was in front)"));
+        assert!(is_access_denied_error(&window_item_error(
+            &[1],
+            1,
+            0,
+            "no (0x80070005)"
+        )));
     }
 
     #[test]

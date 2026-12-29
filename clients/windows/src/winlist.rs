@@ -570,8 +570,7 @@ pub fn find_target_in(
         if missing.starts_with("Private mode cannot share") {
             return missing; // refused, not missed: nothing to look for in a list
         }
-        // An app inside Windows Terminal has no window here to restore or name.
-        let hint = missing.ends_with("start it first");
+        let hint = missing.starts_with("no visible window of an app named");
         let missing = if exe_matches(name, EXPLORER) || names::is_called(EXPLORER, name) {
             "File Explorer has no folder window on screen, and Private mode does not share the desktop or the \
              taskbar. Open a folder, then try again"

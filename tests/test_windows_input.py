@@ -30,7 +30,7 @@ def backend(monkeypatch):
 
     monkeypatch.setattr("freefall.act.windows.time", SimpleNamespace(sleep=lambda _s: None))
     instance = WindowsBackend.__new__(WindowsBackend)
-    instance._user32 = SimpleNamespace(MapVirtualKeyW=lambda vk, mode: 30)
+    instance._user32 = SimpleNamespace(MapVirtualKeyW=lambda vk, mode: 30, GetSystemMetrics=lambda index: 0)
     instance._virtual_screen = lambda: (0, 0, 1920, 1080)
     sent: list = []
     instance._dispatch = sent.append
@@ -136,6 +136,33 @@ def test_mouse_buttons_and_double_click(backend):
     assert [i.mi.dwFlags for i in sent[-1]] == [W.MOUSEEVENTF_RIGHTUP]
     b.post(OSEvent("mouse_move", 30, 40))  # move with a held button is a drag on Windows too
     assert [i.mi.dwFlags for i in sent[-1]] == [W.MOUSEEVENTF_MOVE | W.MOUSEEVENTF_ABSOLUTE | W.MOUSEEVENTF_VIRTUALDESK]
+
+
+def test_a_left_handed_mouse_gets_the_users_left_click(backend):
+    # Idea from public PR 2754: SendInput's buttons are physical.
+    from freefall.act import windows as W
+    from freefall.act.events import OSEvent
+
+    b, sent = backend
+    swapped = True
+    b._user32.GetSystemMetrics = lambda index: int(index == W.SM_SWAPBUTTON and swapped)
+
+    def flags(*events):
+        sent.clear()
+        for kind, button, state in events:
+            b.post(OSEvent(kind, button=button, click_state=state))
+        return [i.mi.dwFlags for batch in sent for i in batch]
+
+    left, right = (W.MOUSEEVENTF_LEFTDOWN, W.MOUSEEVENTF_LEFTUP), (W.MOUSEEVENTF_RIGHTDOWN, W.MOUSEEVENTF_RIGHTUP)
+    middle = (W.MOUSEEVENTF_MIDDLEDOWN, W.MOUSEEVENTF_MIDDLEUP)
+    for button, want in (("left", right), ("right", left), ("middle", middle)):
+        assert flags(("mouse_down", button, 1), ("mouse_up", button, 1)) == list(want)
+    # A change in the settings while the button is down counts from the next click.
+    assert flags(("mouse_down", "left", 1)) == [right[0]]
+    swapped = False
+    again = [("mouse_up", "left", 1), ("mouse_down", "left", 2), ("mouse_up", "left", 2)]
+    assert flags(*again) == [right[1], *right]
+    assert flags(("mouse_down", "left", 1), ("mouse_up", "left", 1)) == list(left)
 
 
 def test_scroll_directions_and_wheel_units(backend):

@@ -38,6 +38,7 @@ SM_XVIRTUALSCREEN = 76
 SM_YVIRTUALSCREEN = 77
 SM_CXVIRTUALSCREEN = 78
 SM_CYVIRTUALSCREEN = 79
+SM_SWAPBUTTON = 23
 
 ULONG_PTR = ctypes.c_size_t
 
@@ -208,6 +209,8 @@ class WindowsBackend:
     # 1,000 characters about 15 s, the Windows client's limit
     # (server/dispatch.py WINDOWS_DRIVE_TYPE_CHARS). Executor refuses longer.
     max_type_chars = 1_000
+    # Whether the left and right button are swapped, None before the first click.
+    _button_swap: bool | None = None
 
     def __init__(self) -> None:
         ensure_dpi_aware()
@@ -372,14 +375,24 @@ class WindowsBackend:
             # the event carries coordinates, matching QuartzBackend's placement.
             if e.x is not None and e.y is not None:
                 inputs += self._move_inputs(e.x, e.y)
+            button = e.button
+            # SendInput's buttons are physical: with the primary button set to the
+            # right one (a left-handed mouse), the user's left click is the right one.
+            if e.kind in {"mouse_down", "mouse_up"} and button in {"left", "right"}:
+                # Asked once per gesture: a button goes up as the one that went
+                # down, and both clicks of a double click are the same button.
+                if self._button_swap is None or (e.kind == "mouse_down" and e.click_state == 1):
+                    self._button_swap = bool(self._user32.GetSystemMetrics(SM_SWAPBUTTON))
+                if self._button_swap:
+                    button = "right" if button == "left" else "left"
             if e.kind == "mouse_down":
                 if e.button not in BUTTON_DOWN:
                     raise ValueError(f"unknown mouse button {e.button!r}")
-                inputs.append(_mouse_input(BUTTON_DOWN[e.button]))
+                inputs.append(_mouse_input(BUTTON_DOWN[button]))
             elif e.kind == "mouse_up":
                 if e.button not in BUTTON_UP:
                     raise ValueError(f"unknown mouse button {e.button!r}")
-                inputs.append(_mouse_input(BUTTON_UP[e.button]))
+                inputs.append(_mouse_input(BUTTON_UP[button]))
             elif e.kind == "scroll":
                 # OSEvent scroll deltas are CGEvent line units: vertical negative
                 # = down (Windows wheel negative = down), horizontal positive =

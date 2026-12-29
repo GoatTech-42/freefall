@@ -7,8 +7,9 @@ WebSocket like the macOS app does.
 ```
 freefall-windows [--brain ws://127.0.0.1:8765/v1/session]
                  [--text "..." | --voice | --voice-file WAV | --live [--live-provider SPEC] [--speak]]
-                 [--mode dry-run|background|guide|drive --drive-consent] [--private APP]
-                 [--seconds N] [--confirm ask|deny] [--yes]
+                 [--mode dry-run|background|guide|drive --drive-consent]
+                 [--private APP | --display N] [--seconds N] [--confirm ask|deny] [--yes]
+freefall-windows --list-displays # the numbers --display takes, with the monitors' names
 freefall-windows --fake ...      # fake backends, any OS: nothing captured or touched
 ```
 
@@ -142,7 +143,10 @@ the Windows shell deny rules.
 
 Coordinates: the client is per-monitor DPI aware (v2), so global points are
 physical pixels and every display reports scale 1. Full-screen capture uses
-the primary monitor (display 1). At startup, `--private APP` picks the monitor
+the primary monitor (display 1) unless `--display N` names another one; a
+number that is not there ends the run before anything is shared. A display
+keeps its number for the whole run, also when others are plugged in or out,
+and one that is plugged in again gets its number back. At startup, `--private APP` picks the monitor
 showing the largest part of the app's topmost visible window. It stays on
 that monitor for the session. If you move the app to another monitor, start
 a new session there.

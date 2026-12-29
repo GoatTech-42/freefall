@@ -8,7 +8,7 @@
 
 use freefall_client_core::backend::Backends;
 use freefall_client_core::fakes;
-use freefall_client_core::protocol::Mode;
+use freefall_client_core::protocol::{DisplayInfo, Mode};
 use freefall_client_core::runner::{FAKE_TARGET, RunHooks};
 
 pub struct Prepared {
@@ -23,6 +23,21 @@ pub struct AppEntry {
     pub pid: u32,
 }
 
+/// One display the user can pick for the full screen.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct DisplayEntry {
+    /// The number the brain and the messages call it by, for now.
+    pub id: u32,
+    /// Its name, such as "DELL U2720Q", or "Display 2".
+    pub name: String,
+    pub primary: bool,
+    /// `[x, y, w, h]`: where it is among the others, to draw them.
+    pub bounds: [f64; 4],
+    /// What to remember and hand to `Bridge::set_display`: numbers can change
+    /// between two tasks, this names the same screen.
+    pub key: String,
+}
+
 pub trait BackendFactory: Send + Sync {
     /// `client` in session.create. Its prefix tells the brain the platform.
     fn client_name(&self) -> String;
@@ -33,6 +48,10 @@ pub trait BackendFactory: Send + Sync {
     fn build(&self, mode: Mode, private: Option<&str>) -> Result<Prepared, String>;
     /// Running apps with a window, for the Private mode picker.
     fn list_apps(&self) -> Result<Vec<AppEntry>, String>;
+    /// The connected displays, the main one first at the start of a run.
+    fn list_displays(&self) -> Result<Vec<DisplayEntry>, String> {
+        Err("this computer's displays cannot be listed".into())
+    }
 }
 
 /// The fake backends: a fixture frame, a scripted tree, an input recorder.
@@ -66,6 +85,28 @@ impl BackendFactory for FakeFactory {
             pid: FAKE_TARGET.pid,
         }])
     }
+    fn list_displays(&self) -> Result<Vec<DisplayEntry>, String> {
+        let (backends, _) = fakes::backends(None);
+        Ok(numbered(&backends.capture.displays()))
+    }
+}
+
+/// Displays without a name of their own: by number, and told apart by where
+/// they are.
+fn numbered(displays: &[DisplayInfo]) -> Vec<DisplayEntry> {
+    displays
+        .iter()
+        .map(|d| {
+            let bounds = [d.origin[0], d.origin[1], d.width_pt, d.height_pt];
+            DisplayEntry {
+                id: d.id,
+                name: format!("Display {}", d.id),
+                primary: d.id == 1,
+                bounds,
+                key: bounds.map(|v| v.to_string()).join(","),
+            }
+        })
+        .collect()
 }
 
 /// The real backends of this OS.
@@ -125,6 +166,34 @@ impl BackendFactory for OsFactory {
         }
         out.sort_by_key(|a| a.name.to_lowercase());
         Ok(out)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn list_displays(&self) -> Result<Vec<DisplayEntry>, String> {
+        let x = freefall_linux::x11::X11::connect()
+            .map_err(|e| format!("the displays are listed on X11; on Wayland the portal asks which screen: {e}"))?;
+        let info = |(i, m): (usize, &[f64; 4])| DisplayInfo {
+            id: i as u32 + 1,
+            width_pt: m[2],
+            height_pt: m[3],
+            scale: 1.0,
+            origin: [m[0], m[1]],
+        };
+        Ok(numbered(&x.monitors().iter().enumerate().map(info).collect::<Vec<_>>()))
+    }
+
+    #[cfg(windows)]
+    fn list_displays(&self) -> Result<Vec<DisplayEntry>, String> {
+        freefall_windows::win::init()?;
+        let list = freefall_windows::win::displays::list()?;
+        let entry = |d: freefall_windows::displays::Display| DisplayEntry {
+            id: d.id,
+            name: d.name,
+            primary: d.primary,
+            bounds: d.bounds,
+            key: d.key,
+        };
+        Ok(list.into_iter().map(entry).collect())
     }
 
     // Unverified: written against clients/windows/src/lib.rs `real`, type-checked

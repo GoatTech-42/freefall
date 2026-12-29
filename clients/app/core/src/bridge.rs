@@ -21,7 +21,7 @@ use freefall_client_core::session::UserMonitor;
 use freefall_client_core::ui::{AudioMsg, CompanionState, ConfirmAnswer, UiEvent};
 use serde::Serialize;
 
-use crate::os::{AppEntry, BackendFactory};
+use crate::os::{AppEntry, BackendFactory, DisplayEntry};
 use crate::overlay::OverlayModel;
 use crate::owner::OwnerToken;
 
@@ -114,6 +114,8 @@ struct Shared {
     owner: Option<OwnerToken>,
     /// Where the brain really is when the launcher moved it off a busy port.
     brain_url: Option<String>,
+    /// The display full screen tasks share, by its key. None: display 1.
+    display: Option<String>,
 }
 
 #[derive(Clone)]
@@ -141,6 +143,7 @@ impl Bridge {
                 drive_consent: false,
                 owner: None,
                 brain_url: None,
+                display: None,
             })),
         }
     }
@@ -190,6 +193,29 @@ impl Bridge {
     /// Running apps for the Private mode picker.
     pub fn list_apps(&self) -> Result<Vec<AppEntry>, AppError> {
         self.factory.list_apps().map_err(|e| AppError::with("backend", e))
+    }
+
+    /// Displays for the full screen picker.
+    pub fn list_displays(&self) -> Result<Vec<DisplayEntry>, AppError> {
+        self.factory.list_displays().map_err(|e| AppError::with("backend", e))
+    }
+
+    /// The display the next full screen tasks share: a `DisplayEntry::key`,
+    /// or None for the main one. A Private mode task follows its app instead.
+    pub fn set_display(&self, key: Option<&str>) {
+        self.shared.lock().unwrap().display = key.map(str::to_string);
+    }
+
+    /// The number the chosen display has now. One that is gone fails the
+    /// task: it never falls back to a screen the user did not choose.
+    fn display_now(&self) -> Result<Option<u32>, String> {
+        let Some(key) = self.shared.lock().unwrap().display.clone() else {
+            return Ok(None);
+        };
+        let there = self.factory.list_displays()?;
+        there.iter().find(|d| d.key == key).map(|d| Some(d.id)).ok_or_else(|| {
+            "the display you chose is not connected, so nothing was shared. Connect it or choose another one".into()
+        })
     }
 
     /// The user's answer from the confirm pill. Only an open confirmation
@@ -424,6 +450,7 @@ impl Bridge {
         private: Option<&str>,
         stop: &Arc<AtomicBool>,
     ) -> Result<(), String> {
+        let display = if private.is_none() { self.display_now()? } else { None };
         let mut prepared = self.factory.build(mode, private)?;
         prepared.hooks.user_events = with_stop(prepared.hooks.user_events, stop.clone());
         // The brain this app started proves its token before anything is sent
@@ -468,6 +495,7 @@ impl Bridge {
             confirm_ask: false,
             // Password manager windows stay black in every frame.
             show_password_managers: false,
+            display,
         };
         let name = self.factory.client_name();
         let this = self.clone();
@@ -581,6 +609,28 @@ mod tests {
         b.set_drive_consent(false);
         assert_eq!(b.ask("do it", "drive", None).unwrap_err().code, "drive_gated");
         assert!(MODES.contains(&Mode::Drive), "still listed for the UI");
+    }
+
+    #[test]
+    fn a_chosen_display_that_is_gone_fails_the_task_instead_of_sharing_another() {
+        let (b, _) = bridge("ws://127.0.0.1:1/v1/session");
+        assert_eq!(b.display_now(), Ok(None));
+        let there = b.list_displays().unwrap();
+        assert_eq!(
+            (there.len(), there[0].name.as_str(), there[0].primary),
+            (1, "Display 1", true)
+        );
+        b.set_display(Some(&there[0].key));
+        assert_eq!(b.display_now(), Ok(Some(1)));
+        b.set_display(Some("unplugged"));
+        let t = wait_not_running(&b, b.ask("look", "dry-run", None).unwrap());
+        assert_eq!(t.state, TaskState::Failed);
+        assert!(t.error.unwrap().contains("not connected"));
+        // An app has its own display.
+        let t = wait_not_running(&b, b.ask("look", "dry-run", Some("FixtureApp")).unwrap());
+        assert!(!t.error.unwrap().contains("the display you chose"));
+        b.set_display(None);
+        assert_eq!(b.display_now(), Ok(None));
     }
 
     #[test]

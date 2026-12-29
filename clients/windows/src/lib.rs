@@ -54,7 +54,7 @@ pub const CLIENT_NAME: &str = concat!(
 pub fn disclosure(a: &Args) -> String {
     let what = match &a.private {
         Some(name) => format!("only the windows of {name} (Private mode)"),
-        None => "your full screen (display 1)".into(),
+        None => format!("your full screen (display {})", a.display.unwrap_or(1)),
     };
     let what = if a.live {
         format!("{what} and your microphone (Live)")
@@ -75,6 +75,10 @@ pub fn disclosure(a: &Args) -> String {
 /// The binary: `--fake` runs the fake backends on any OS; otherwise the real
 /// Windows backends (Windows only).
 pub fn main() -> i32 {
+    // Asked alone: which numbers `--display` takes. Nothing is captured.
+    if std::env::args().skip(1).eq(["--list-displays"]) {
+        return runner::exit_code(list_displays().map(|lines| println!("{lines}")));
+    }
     let a = match runner::cli_args() {
         Ok(a) => a,
         Err(code) => return code,
@@ -89,6 +93,18 @@ pub fn main() -> i32 {
         run_real(&a, print)
     };
     runner::exit_code(result)
+}
+
+#[cfg(windows)]
+fn list_displays() -> Result<String, String> {
+    win::init()?;
+    let lines: Vec<String> = win::displays::list()?.iter().map(displays::Display::line).collect();
+    Ok(lines.join("\n"))
+}
+
+#[cfg(not(windows))]
+fn list_displays() -> Result<String, String> {
+    Err("--list-displays runs on Windows only".into())
 }
 
 /// A real run, with the bundled brain started first when none listens
@@ -222,6 +238,8 @@ mod tests {
             disclosure(&full).contains("running as administrator has focus"),
             "the hooks' known gap is said"
         );
+        let second = runner::parse_args(&["--display".to_string(), "2".to_string()]).unwrap();
+        assert!(disclosure(&second).contains("your full screen (display 2)"));
         let private = runner::parse_args(&["--private".to_string(), "notepad".to_string()]).unwrap();
         assert!(disclosure(&private).contains("only the windows of notepad"));
         let talk = runner::parse_args(&["--voice".to_string()]).unwrap();

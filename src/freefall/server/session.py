@@ -18,7 +18,7 @@ from .. import __version__, draw, instant
 from ..app_notes import AppNotes
 from ..audio import local_speech
 from ..audio.local_speech import LocalSpeechError, is_local, voice_stays_local
-from ..audio.utterance import clean_transcript, heard_speech, is_stop
+from ..audio.utterance import clean_transcript, heard_speech, is_stop, is_wait
 from ..brain.prompt import BACKGROUND_HINT
 from ..commands import PIXELS
 from ..config import read_back_flags, split_spec
@@ -1076,9 +1076,11 @@ class Session:
                 await self.emit("error", code="audio", message=CUT_OFF_OPEN)
                 return
             failure = "Speech recognized. Task did not start."
-            if is_stop(text):
+            if is_stop(text) or (is_wait(text) and self.turn_busy()):
                 # "stop", "arrête", "توقف" ...: stop like Esc twice, even while
                 # a task runs (a new task would only be refused as busy).
+                # "Wait" and "hold on" only then: with nothing running they
+                # ask for nothing.
                 failure = "Heard stop. Could not stop the task."
                 await self.stop()
                 return

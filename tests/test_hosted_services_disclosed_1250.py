@@ -201,3 +201,23 @@ def test_with_only_named_hosted_the_planners_saved_key_turns_speech_into_text(en
     args = cli.build_parser().parse_args(["serve", "--provider", "deepseek:deepseek-v4", "--only-named-hosted"])
     args.func(args)
     assert (seen["cfg"].decider, seen["cfg"].stt) == ("local", "deepseek:asr")
+
+
+def test_a_downloaded_speech_model_is_named_and_loaded_and_live_stays_on(env, capsys):
+    """PR 2329: the note asked for a speech model that was already there."""
+    from freefall.audio import local_speech
+
+    loaded = []
+    env.setattr(local_speech, "problem", lambda spec: None if spec == "parakeet:v3" else "not downloaded")
+    env.setattr(local_speech, "preload", loaded.append)
+    cfg = serve_config(env, "--only-named-hosted")
+    assert loaded == ["parakeet:v3"] and cfg.stt == "off"
+    assert not local_speech.voice_stays_local(cfg)  # Live mode
+    out = capsys.readouterr().out
+    assert f"push to talk uses parakeet:v3 on this computer instead of {HOSTED_STT}" in out
+    assert "pick a speech model" not in out
+
+    loaded.clear()
+    env.setenv("FREEFALL_STT", "off")
+    serve_config(env, "--only-named-hosted")
+    assert loaded == []  # the user said off

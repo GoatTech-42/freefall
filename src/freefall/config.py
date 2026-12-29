@@ -15,6 +15,8 @@ from __future__ import annotations
 import ipaddress
 import math
 import os
+import re
+import stat
 import sys
 import tomllib
 from dataclasses import dataclass, field, fields
@@ -123,6 +125,8 @@ def read_windows_env(winreg, name: str) -> str | None:
 # A config file is a page of settings, not a data file: cap what is read so a
 # path that is a device or a runaway file cannot be pulled into memory.
 MAX_CONFIG_BYTES = 1024 * 1024
+# %LOCALAPPDATA%, %ProgramFiles(x86)%: overlapping, as in "5%%TEMP%".
+_WINDOWS_VARIABLE = re.compile(r"(?=(%([^%=\s]+)%))")
 CWD_CONFIG = Path("freefall.toml")
 CONFIG_PATHS = [
     Path.home() / ".config" / "freefall" / "config.toml",
@@ -273,11 +277,41 @@ def host_kind(host: str | None) -> str:
     return "lan" if any(ip in n for n in _LAN_NETS) else "remote"
 
 
-def ws_proxy(url: str) -> bool | None:
+def socks_url(proxy: str | None, proxies: dict[str, str]) -> str | None:
+    """`proxy` when it is a SOCKS address, else None. The Windows settings
+    write `socks=host:port`, which Python names socks4:// for https: any
+    program that listens there speaks SOCKS5, some only that."""
+    if not proxy or not proxy.lower().startswith("socks"):
+        return None
+    scheme, _, address = proxy.partition("://")
+    windows = proxies.get("socks", "")
+    if scheme.lower() == "socks" or windows.lower() == f"socks://{address}".lower():
+        return f"socks5h://{address}"
+    return proxy
+
+
+def ws_proxy(url: str) -> str | bool | None:
     """`proxy=` for websockets' connect: None (direct) for a loopback host, so
     a local server never sends its key and frames through a proxy (as the
-    httpx clients and dexter do); True (the system proxy) otherwise."""
-    return None if _is_loopback(urlsplit(url).hostname) else True
+    httpx clients and dexter do); True (the system proxy) otherwise, or its
+    address where websockets does not read it: Windows' `socks://`, and
+    ALL_PROXY when nothing else is set."""
+    host = urlsplit(url).hostname
+    if _is_loopback(host):
+        return None
+    import urllib.request  # not at start: only an outgoing connection needs it
+
+    if not host or urllib.request.proxy_bypass(host):
+        return True  # websockets reads the exceptions too
+    proxies = urllib.request.getproxies()
+    if proxies.get("wss"):
+        return True
+    if (socks := proxies.get("socks", "")).lower().startswith("socks://"):
+        return socks_url(socks, proxies)
+    if socks or proxies.get("https"):
+        return True
+    every = proxies.get("all")
+    return socks_url(every, proxies) or every or True
 
 
 def check_base_url(vendor: str, url: str) -> None:
@@ -813,6 +847,42 @@ def _app_provider(cfg: Config, app: str, user_named: bool) -> None:
     cfg.provider = app
 
 
+def _config_path(path: str | Path) -> Path:
+    """The file an explicit --config names. After ./ (or .\\ on Windows) a ~
+    is part of the name: pathlib drops the ./ and would read the home folder."""
+    here = ("./", ".\\") if sys.platform == "win32" else ("./",)
+    return Path(path) if os.fspath(path).startswith(here) else Path(path).expanduser()
+
+
+def _config_text(raw: bytes) -> str:
+    """Windows PowerShell 5.1 writes a leading BOM with -Encoding UTF8, and
+    UTF-16 with a BOM with `>` or Out-File."""
+    return raw.decode("utf-16" if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else "utf-8-sig")
+
+
+def _missing_link(path: Path) -> Path | None:
+    """The link (or Windows junction) that `path` goes through when its target
+    is away: a removed drive, a synced folder that is offline."""
+    for part in (path, *path.parents):
+        try:
+            info = os.lstat(part)
+        except OSError:
+            continue
+        junction = getattr(info, "st_reparse_tag", 0) == getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", -1)
+        return part if (stat.S_ISLNK(info.st_mode) or junction) and not os.path.exists(part) else None
+    return None
+
+
+def _unexpanded(value: str, platform: str = sys.platform) -> str | None:
+    """The %NAME% of a set variable that a Windows folder setting still holds.
+    Only ~ is expanded: such a folder would sit under whatever folder each
+    process starts in, so the app and `freefall doctor` kept different data."""
+    if platform != "win32":
+        return None
+    known = {name.upper() for name in os.environ}
+    return next((ref for ref, name in _WINDOWS_VARIABLE.findall(value) if name.upper() in known), None)
+
+
 def load_config(
     path: str | Path | None = None,
     overrides: dict[str, Any] | None = None,
@@ -826,10 +896,18 @@ def load_config(
     # Where the risk_threshold in effect came from (the last source that set
     # it), so a refused value names the file or variable to fix.
     threshold_from = "the built-in default"
-    paths = [Path(path).expanduser()] if path is not None else CONFIG_PATHS
+    paths = [_config_path(path)] if path is not None else CONFIG_PATHS
     for p in paths:
         if not p.is_file():
             if path is None:
+                # A config behind a link that points nowhere is a config that
+                # is away: the hosted defaults must not take its place without
+                # a word. A cloned repo's freefall.toml cannot stop Freefall.
+                if p != CWD_CONFIG and (link := _missing_link(p)):
+                    where = "it links" if link == p else f"{link} links"
+                    raise ConfigError(
+                        f"cannot read config {p}: {where} to a place that is not there (reconnect it or remove the link)"
+                    )
                 continue
             # An explicit --config that is a directory, a device or a FIFO is
             # not a config file: /dev/zero never ends (MemoryError) and a FIFO
@@ -842,8 +920,7 @@ def load_config(
         elif p.stat().st_size > MAX_CONFIG_BYTES:
             raise ConfigError(f"cannot read config {p}: larger than {MAX_CONFIG_BYTES} bytes")
         try:
-            # Windows PowerShell 5.1 writes a leading BOM with -Encoding UTF8.
-            data = tomllib.loads(p.read_bytes().decode("utf-8-sig"))
+            data = tomllib.loads(_config_text(p.read_bytes()))
             if path is None and p == CWD_CONFIG:
                 data = _only_adds_exclusions(cfg, _untrusted(data))
             applied = _apply(cfg, data)
@@ -899,6 +976,13 @@ def load_config(
         raise ConfigError("data_dir cannot be blank (check FREEFALL_DATA_DIR or the config file)")
     if not cfg.runs_dir.strip():
         raise ConfigError("runs_dir cannot be blank (check --runs-dir, FREEFALL_RUNS_DIR or the config file)")
+    for name, where in (("data_dir", "FREEFALL_DATA_DIR"), ("runs_dir", "--runs-dir, FREEFALL_RUNS_DIR")):
+        # Only a folder the user named: the default follows the profile folder.
+        if name in named and (ref := _unexpanded(getattr(cfg, name), sys.platform)):
+            raise ConfigError(
+                f"{name} has {ref}, which Freefall does not expand: use ~ or a full path "
+                f"(check {where} or the config file)"
+            )
     # A zero-length deque silently drops every frame. A turn needs at least one.
     if not 1 <= cfg.ring_size <= sys.maxsize:
         raise ConfigError(

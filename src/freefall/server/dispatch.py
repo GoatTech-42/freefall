@@ -29,7 +29,7 @@ from ..brain.loop import (
 )
 from ..brain.done_proof import _NAME_TASK as NAME_TASK
 from ..brain.say_turn import SAID_CONFIRM
-from ..brain.prompt import BACKGROUND_HINT
+from ..brain.prompt import is_background_hint
 from ..clock import ActionTiming
 from ..commands import (
     COORD_VERBS,
@@ -45,10 +45,10 @@ from ..commands import (
 )
 from ..config import split_spec
 from ..open_links import SCHEME, planner_link
-from ..elements import _clean_text
+from ..elements import TEXT_KEYS, _clean_text
 from ..redact import redact
 from ..typed_text import scrub as scrub_typed
-from ..platforms import resolve_platform
+from ..platforms import resolve_platform, this_computer
 from ..act.keys import normalize_key
 from ..safety.gate import (
     FLOOR_UNASKED_NOTE,
@@ -160,6 +160,8 @@ def _reported_name(name: str) -> str:
 
 
 class WireGate(SafetyGate):
+    lands_on: tuple[dict, ...] = ()  # the controls a line of SessionBrain.raw points at, for the question
+
     def __init__(self, session, decider):
         self.s = session
         cfg = session.cfg
@@ -248,7 +250,7 @@ class WireGate(SafetyGate):
             verdict.reason.removeprefix("target is ")
             if verdict.reason.startswith("target is ")
             else (verdict.reason if verdict.reason.startswith("the focused element") else "")
-        )
+        ) or ", ".join(dict.fromkeys(self._describe(cmd, "", [el]) for el in self.lands_on))
         what = f"{cmd.raw} ({target})" if target else describe_command(cmd)
         said = verdict.reason.startswith(SAID_CONFIRM)
         if said:
@@ -685,6 +687,13 @@ RECOVERY_HINTS = {
     "another listed element that leads to the same place, or say so with say.",
     "element_read_only": "that field cannot be written to, so nothing was typed. Look for another way to change it, "
     "or say so with say.",
+    "element_no_text": "that element takes no text, so nothing was typed. Pick an editable field from this turn's "
+    "elements, or click into the field first; never repeat the same line.",
+    # Windows: the window in front (or under the point) runs as administrator,
+    # and Windows drops input from every app that does not. Nothing was sent.
+    "elevated_target": "that window runs as administrator, and Windows lets no ordinary app click or type in it, so "
+    "nothing was sent. Do not try it again. Do the rest without that window if you can; otherwise use say to ask the "
+    "user to do that step themselves.",
     "background_drag": "the mouse button cannot be held down in Background mode on Windows, so nothing was drawn, "
     "selected or moved. Use the listed elements, menus or single keys instead, or say so with say.",
     "background_click": "this app ignores mouse messages in Background mode and that place has no control that can be "
@@ -702,6 +711,7 @@ WINDOWS_REFUSALS = {
     "bad_command: element has no press action": "element_no_press",
     "bad_command: the field is read-only": "element_read_only",
     "bad_command: could not read the current field value": "element_read_only",
+    "bad_command: element takes no text": "element_no_text",
     "bad_command: no point for the click": "background_drag",
     "type_not_delivered: target window has multiple text fields": "several_text_boxes",
 }
@@ -977,7 +987,7 @@ def guess_hint(guess: str | None) -> str:
     return f' The app looked for a close match: did you mean "{guess}"? If that is the app the user meant, write open "{guess}".'
 
 
-def not_installed(name: str, guess: str | None = None) -> str:
+def not_installed(name: str, guess: str | None = None, platform: str | None = "macos") -> str:
     """The stop reason when a Drive `open` found no app, even after its recovery turn."""
     shown = name.strip()[:80] or "that app"
     if guess:
@@ -985,7 +995,7 @@ def not_installed(name: str, guess: str | None = None) -> str:
             f"I could not find an app called “{shown}”; did you mean “{guess}”? "
             "Freefall does not search the web or download apps for it."
         )
-    return f"No app named “{shown}” is on this Mac. Freefall does not search the web or download apps for it."
+    return f"No app named “{shown}” is on {this_computer(platform)}. Freefall does not search the web or download apps for it."
 
 
 def recoverable(error, mode):
@@ -1007,9 +1017,23 @@ def recoverable(error, mode):
 # the line was approved for, which selected nothing), or posted nothing at all
 # (inside_control and ambiguous_element: refused before the click). They keep their RECOVERY_HINTS
 # hint; DRIVE_RECOVERABLE is the open-not-found path with its own hint.
+# elevated_target: Windows would have dropped the input, so none was sent.
 DRIVE_RETRYABLE = frozenset(
-    {"input_not_focused", "read_only_field", "inside_control", "not_selected", "ambiguous_element"}
+    {"input_not_focused", "read_only_field", "inside_control", "not_selected", "ambiguous_element", "elevated_target"}
 )
+
+
+def failed_partway(error) -> str | None:
+    """The feedback for a Windows element line that failed while the app was
+    handling it ("uia: Invoke: ..."), else None. The control may have done it
+    before it failed (a dialog closed under the call), so it is never repeated
+    unseen and a send in it counts as sent."""
+    if error_code(error) != "uia":
+        return None
+    return (
+        "the app reported an error while it handled that line, and it may have been done all the same. Look at the "
+        "new screenshot and element list first: go on if it worked, and only if it plainly did not, do it another way."
+    )
 
 
 def in_parts(cmd):
@@ -1087,6 +1111,7 @@ class SessionBrain(Brain):
     _recoveries = 0
     _stale_numbers = 0  # numbered lines in a row that found their control changed
     _refused_line = None  # the last action line, when the client refused it
+    _named: tuple[dict, ...] = ()  # see `raw`
     stops_on_refused_line = False  # _dispatch below stops or recovers on each line
     # Planner turns of the last refused line and of the last line that ran:
     # a turn whose last line was refused counts as refused even when a line
@@ -1143,33 +1168,22 @@ class SessionBrain(Brain):
         rid = f"d_{s.drive_serial:04d}"
         task_id = str(s.current)  # a string on the wire, as the app's task.updated id is read
         self._log("drive_asked", task_id=task_id, request_id=rid, reason=reason, verb=cmd.verb)
-        loop = asyncio.get_running_loop()
-        # The wait is the user's: the task's time limit (the session's and
-        # this brain's own turn clock) stops while the ask is open and goes on
-        # with what was left after it.
-        deadline = s.task_deadline
-        left = None
-        if deadline is not None and not deadline.expired() and deadline.when() is not None:
-            left = max(0.0, deadline.when() - loop.time())
-            deadline.reschedule(None)
-        asked_at = loop.time()
         s.drive_open = rid
         try:
-            answer = await s.request(
-                rid,
-                "drive.request",
-                DRIVE_ASK_TIMEOUT_S,
-                request_id=rid,
-                task_id=task_id,
-                reason=reason,
-                summary=DRIVE_ASKS[reason],
-                countdown_s=DRIVE_ASK_TIMEOUT_S,
-            )
+            # The wait is the user's, not the task's.
+            with s.users_time(self.cfg):
+                answer = await s.request(
+                    rid,
+                    "drive.request",
+                    DRIVE_ASK_TIMEOUT_S,
+                    request_id=rid,
+                    task_id=task_id,
+                    reason=reason,
+                    summary=DRIVE_ASKS[reason],
+                    countdown_s=DRIVE_ASK_TIMEOUT_S,
+                )
         finally:
             s.drive_open = None
-            if left is not None and not deadline.expired():
-                deadline.reschedule(loop.time() + left)
-            self.cfg.max_seconds += loop.time() - asked_at  # this task's brain only
         by = s.drive_by.pop(rid, None) or ("button" if answer is not None else "timeout")
         consent = bool(s.consent) and "drive" in s.modes
         approved = answer is True and consent
@@ -1190,8 +1204,7 @@ class SessionBrain(Brain):
         self.executor.drive_task = grant
         self.cfg.background = False  # system shortcuts are Drive lines now; the gate still checks each
         for hints in (self.hints, self.private_hints):
-            while BACKGROUND_HINT in hints:
-                hints.remove(BACKGROUND_HINT)
+            hints[:] = [h for h in hints if not is_background_hint(h)]
 
     def carry_drive(self, replayed) -> None:
         """A routine handing off to the planner (Session.plan, only there):
@@ -1333,7 +1346,7 @@ class SessionBrain(Brain):
         """A line the Windows app refused for another window in front, after
         it may have sent part of it (a Return in a typed text can have gone
         out): a send in it counts as sent, so the next send there asks."""
-        if super()._may_have_sent(cmd, error):
+        if super()._may_have_sent(cmd, error) or failed_partway(error):
             return True
         return bool(covered(error, cmd, self.executor.s)) and in_parts(cmd)
 
@@ -1892,6 +1905,13 @@ class SessionBrain(Brain):
                 seen = s.ring.newest()
                 if in_parts(cmd) and not await s.ring.wait_for(lambda f: f.seq > seen.seq, 5):
                     self.killswitch.trigger("no fresh frame")
+            elif (partway := failed_partway(error)) and self._count_refusal() < MAX_RECOVERIES:
+                self._recoveries += 1
+                self.feedback.append(f"{cmd.raw} failed: {partway}")
+                self._refused_may_have_run = True
+                seen = s.ring.newest()
+                if seen is not None and not await s.ring.wait_for(lambda f: f.seq > seen.seq, 5):
+                    self.killswitch.trigger("no fresh frame")
             elif task_mode(self) == "drive" and error_code(error) in DRIVE_RECOVERABLE:
                 # Drive: one recovery turn per name not found, never a loop.
                 if self._not_found is None and self._count_refusal() < MAX_RECOVERIES:
@@ -1904,7 +1924,7 @@ class SessionBrain(Brain):
                     )
                 else:
                     name = self._not_found[1] if self._not_found else cmd.args["text"]
-                    self.killswitch.trigger(not_installed(name, did_you_mean(error) or self._guess))
+                    self.killswitch.trigger(not_installed(name, did_you_mean(error) or self._guess, s.platform))
             elif self.drive_can_ask() and (reason := DRIVE_NEEDS.get(error_code(error))):
                 # Background: only Drive can do this step. Ask once for this
                 # task; the step is planned again after a yes, never replayed.
@@ -1938,7 +1958,7 @@ class SessionBrain(Brain):
                     else:
                         note += f" The text is inside: {inside}."
                 self.feedback.append(note)
-            elif self._repeat_blocked and (why or hint):
+            elif self._repeat_blocked and (why or partway or hint):
                 # The repeat guard already skipped a line of this turn, a third
                 # copy of the last two: the turn ends as stuck with its reason.
                 pass
@@ -1998,7 +2018,7 @@ class SessionBrain(Brain):
         self._done_summary = None
         self._refused_turn = True
         self.interrupt("command rejected")
-        self.killswitch.trigger(not_installed(self._not_found[1], self._guess))
+        self.killswitch.trigger(not_installed(self._not_found[1], self._guess, self.executor.s.platform))
         return True
 
     def refuses_long_type(self, cmd, timing, assessment) -> bool:
@@ -2024,7 +2044,7 @@ class SessionBrain(Brain):
         self._done_summary = None
         self._refused_turn = True
         self.interrupt("command rejected")
-        if self._recoveries < MAX_RECOVERIES:
+        if self._count_refusal() < MAX_RECOVERIES:
             self._recoveries += 1
             self.feedback.append(why)
         else:
@@ -2369,7 +2389,19 @@ class SessionBrain(Brain):
         if held:
             self._log("say_quiet", status=result.status, held=len(held), shown=len(shown))
 
-    async def raw(self, lines, untasked=True, *, frame=None, check=None):
+    def _plan(self, cmd):
+        """The controls the caller of `raw` found where a pointer line lands
+        are targets too: with the whole screen shared there is often no
+        element table, and coordinates do not say that they are a Send
+        button. One more target can only add a reason to ask."""
+        plan = super()._plan(cmd)
+        self.gate.lands_on = ()
+        if self._named and cmd.verb in ("click", "double", "drag"):
+            plan["targets"] = [*plan["targets"], *self._named]
+            self.gate.lands_on = tuple(t for t in plan["targets"] if t)
+        return plan
+
+    async def raw(self, lines, untasked=True, *, frame=None, check=None, named=()):
         """Run command lines the caller wrote (MCP act, Live act, Insert,
         Instant) through the gate and the client. `untasked`: no task text
         stands behind them, so a pixel line on no known element asks when the
@@ -2378,7 +2410,10 @@ class SessionBrain(Brain):
         lines were mapped on (Instant's pointer), else the newest. `check`:
         called with the element table the lines were parsed with, before any
         line runs; it raises to send none of them (an instant named press
-        whose control the table no longer names alone)."""
+        whose control the table no longer names alone). `named`: what the
+        caller already knows is under these lines, as element dicts (Live
+        finds a control by name and sends its centre)."""
+        self._named = tuple({k: v for k in ("role", *TEXT_KEYS) if (v := _clean_text(el.get(k)))} for el in named)
         if frame is None:
             frame = self.ring.newest()
         if not frame or not lines:
@@ -2401,8 +2436,16 @@ class SessionBrain(Brain):
         if check is not None:
             check(table)
         commands = [parse_line(line, width=frame.width, height=frame.height, elements=table) for line in lines]
-        if any(not isinstance(c, Command) or "\n" in line or "\r" in line for c, line in zip(commands, lines)):
-            raise ValueError("invalid command batch")
+        # One line that cannot be read refuses the whole batch before anything
+        # runs, and the caller hears which line and why, to fix only that one.
+        for n, (cmd, line) in enumerate(zip(commands, lines), 1):
+            if "\n" in line or "\r" in line:
+                why = "it holds a line break"
+            elif not isinstance(cmd, Command):
+                why = getattr(cmd, "reason", "") or "it is not a command"
+            else:
+                continue
+            raise ValueError(f"invalid command batch: line {n} of {len(lines)} could not be read ({why}); none ran")
         self.task = "Direct commands"
         self._step_start_t = self.clock.now()  # a `wait` in this batch counts from its own lines
         # The gate names what a pixel click lands on from this table (a

@@ -164,6 +164,7 @@ class OpenAIRealtimeBackend:
             additional_headers={"Authorization": f"Bearer {self._key}"},
             max_size=16 << 20,
             proxy=ws_proxy(url),
+            happy_eyeballs_delay=0.25,  # IPv6 may lead nowhere: try the next address too
         )
         self._ws = await self._cm.__aenter__()
         await self._send(self.session_update(system, tools))

@@ -185,6 +185,7 @@ def test_drive_recovers_only_from_open_not_found():
         "inside_control",
         "not_selected",
         "ambiguous_element",
+        "elevated_target",
     }
     assert recoverable("input_not_focused: x", "drive") == RECOVERY_HINTS["input_not_focused"]
     assert recoverable('inside_control: link "Buy now"', "drive") == RECOVERY_HINTS["inside_control"]

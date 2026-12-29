@@ -69,5 +69,6 @@ def check(vendor: str, key: str, cfg: Config, transport: httpx.BaseTransport | N
         with httpx.Client(timeout=TIMEOUT, follow_redirects=False, transport=transport) as client:
             with client.stream("GET", base + path, headers=headers(key)) as response:
                 return verdict(response.status_code, custom)
-    except (httpx.HTTPError, httpx.InvalidURL):
+    except (httpx.HTTPError, httpx.InvalidURL, ValueError, ImportError):
+        # ValueError, ImportError: a system proxy httpx cannot use (SOCKS).
         return verdict(None, custom)

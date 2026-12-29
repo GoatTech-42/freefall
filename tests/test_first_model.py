@@ -113,6 +113,9 @@ def test_vision_model_prefers_the_local_default_then_a_vision_name():
     assert first_model.vision_model(["llama3:8b", "qwen2.5vl:7b"]) == "qwen2.5vl:7b"
     assert first_model.vision_model(["ahmadwaqar/holo-3.1:4b-q4"]) == "ahmadwaqar/holo-3.1:4b-q4"
     assert first_model.vision_model(["llama3:8b", " "]) is None
+    # A cloud model runs on Ollama's servers: the screen would leave this computer.
+    assert first_model.vision_model(["qwen3-vl:235b-cloud", "gemma3:cloud"]) is None
+    assert first_model.vision_model(["qwen3-vl:235b-cloud", "gemma3:4b"]) == "gemma3:4b"
 
 
 def test_the_app_uses_the_same_static_defaults_and_hints():

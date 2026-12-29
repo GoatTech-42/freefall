@@ -22,6 +22,7 @@ from test_protocol_spec import errors
 from test_server import DELETE, client, frame, send
 from ws_test_server import APP_OWNER_TOKEN, owner_fields, socket_dir, ws_connection
 
+from freefall.brain.prompt import BACKGROUND_HINT
 from freefall.config import Config
 from freefall.providers.fake import FakeProvider
 from freefall.server import Hub, dispatch
@@ -433,7 +434,7 @@ def test_a_routine_handing_off_keeps_the_one_ask_and_its_yes():
 
     def brain():
         b = SessionBrain.__new__(SessionBrain)
-        b.hints, b.private_hints = [dispatch.BACKGROUND_HINT], [dispatch.BACKGROUND_HINT]
+        b.hints, b.private_hints = [BACKGROUND_HINT], [BACKGROUND_HINT]
         b.cfg = SimpleNamespace(background=True)
         b.executor = SimpleNamespace(drive_task=None)
         b._drive_asked, b.drive_grant = False, None
@@ -444,7 +445,7 @@ def test_a_routine_handing_off_keeps_the_one_ask_and_its_yes():
     routine.executor.drive_task = routine.drive_grant
     plan.carry_drive(routine)
     assert plan._drive_asked and plan.drive_grant == ("3", "d_0001") and plan.executor.drive_task == ("3", "d_0001")
-    assert plan.cfg.background is False and dispatch.BACKGROUND_HINT not in plan.hints + plan.private_hints
+    assert plan.cfg.background is False and BACKGROUND_HINT not in plan.hints + plan.private_hints
     assert routine.drive_grant is None and routine.executor.drive_task is None  # Drive ends once, with the task
 
     asked_no = brain()

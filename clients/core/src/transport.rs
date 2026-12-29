@@ -6,9 +6,12 @@
 
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel, sync_channel};
 use std::time::{Duration, Instant};
 
+use tungstenite::protocol::WebSocketConfig;
 use tungstenite::{Message, WebSocket};
 
 use crate::protocol::SESSION_PATH;
@@ -28,6 +31,11 @@ pub trait Transport {
     /// The reason the brain gave when it closed the connection, if any.
     fn close_reason(&self) -> Option<String> {
         None
+    }
+    /// The brain has not taken all of the last binary message: a new frame
+    /// would only wait behind it.
+    fn behind(&self) -> bool {
+        false
     }
 }
 
@@ -58,6 +66,10 @@ pub fn loopback_addrs(url: &str) -> Result<Vec<SocketAddr>, String> {
     }
     if !addrs.iter().all(|a| a.ip().is_loopback()) {
         return Err("the brain must be on this machine (loopback)".into());
+    }
+    // `--port 0` lets the brain pick a port; it is never the port it is on.
+    if addrs.iter().any(|a| a.port() == 0) {
+        return Err("cannot connect to port 0: give the port the brain is on (1-65535) with --brain".into());
     }
     order_loopback_addrs(&mut addrs);
     Ok(addrs)
@@ -124,6 +136,19 @@ fn handshake_error<R: tungstenite::handshake::HandshakeRole>(
 /// up (at most 64 KiB each), so a busy brain is held back by TCP, not memory.
 const PIPE_CHUNKS: usize = 64;
 
+/// Bytes that may wait for a brain that is not reading. Frames stop at the
+/// first one it has not taken, so only a stuck brain gets here; a write then
+/// waits for room, for as long as the socket's write timeout.
+const PIPE_WAITING: usize = 32 << 20;
+
+/// How long the end of a session waits for its last messages (the NACK after
+/// Esc twice) to go out to a brain that is slow to read.
+const LAST_WRITES: Duration = Duration::from_millis(250);
+
+/// The biggest message taken from the brain. Its commands, tables and voice
+/// are far smaller; the library's own limit is 64 MiB.
+const MAX_MESSAGE_SIZE: usize = 8 << 20;
+
 /// `timeout` from now, or a year from now when that would overflow.
 pub(crate) fn deadline_after(timeout: Duration) -> Instant {
     let now = Instant::now();
@@ -138,18 +163,20 @@ fn reader_gone() -> io::Error {
     io::Error::other("stopped without an end of stream")
 }
 
-/// The brain socket's bytes, read by a thread of their own.
+/// The brain socket's bytes, read and written by a thread each.
 ///
 /// The socket is never polled with a read timeout (SO_RCVTIMEO). On Windows a
 /// blocking recv that times out leaves the socket in an indeterminate state,
 /// and a later call failed with WSA_IO_PENDING ("Overlapped I/O operation is
 /// in progress", os error 997), which ended the session. Instead one thread
 /// blocks in `read` with no timeout and hands each chunk over a channel;
-/// `recv` waits on the channel for at most its timeout. Writes stay blocking
-/// writes on the socket, as before. Dropping the pipe shuts the socket down;
-/// the thread ends when the brain closes its end (on Windows, a shutdown does
-/// not wake a read that is already blocked, so a brain that hangs with the
-/// socket open keeps one parked thread until it closes or exits).
+/// `recv` waits on the channel for at most its timeout. A write blocks while
+/// the brain is not reading, so another thread does those, in order: the
+/// session goes on hearing Esc twice and its time limit. Dropping the pipe
+/// shuts the socket down; the threads end when the brain closes its end (on
+/// Windows, a shutdown does not wake a read or write that is already blocked,
+/// so a brain that hangs with the socket open keeps them parked until it
+/// closes or exits).
 struct Pipe {
     tcp: TcpStream,
     rx: Receiver<io::Result<Vec<u8>>>,
@@ -161,6 +188,17 @@ struct Pipe {
     err: Option<io::Error>,
     /// While set (the handshake), reads wait for data until this instant.
     block_until: Option<Instant>,
+    /// Bytes for the writer thread; None once the pipe closes.
+    out: Option<Sender<Vec<u8>>>,
+    /// Bytes given to the writer thread, and how many of them the socket took.
+    queued: usize,
+    taken: Arc<AtomicUsize>,
+    /// `queued` at the end of the last binary message.
+    binary_end: usize,
+    /// The error that stopped the writer thread. Closed once it ended.
+    writer: Receiver<io::Error>,
+    /// That error, once it was read from `writer`.
+    write_failed: Option<ErrorKind>,
 }
 
 impl Pipe {
@@ -183,6 +221,26 @@ impl Pipe {
                     }
                 }
             })?;
+        Pipe::with_reader(tcp, rx)
+    }
+
+    fn with_reader(tcp: TcpStream, rx: Receiver<io::Result<Vec<u8>>>) -> io::Result<Pipe> {
+        let mut socket = tcp.try_clone()?;
+        let (out, bytes) = channel::<Vec<u8>>();
+        let (failed, writer) = channel();
+        let taken = Arc::new(AtomicUsize::new(0));
+        let count = taken.clone();
+        std::thread::Builder::new()
+            .name("brain-socket-writer".into())
+            .spawn(move || {
+                for b in bytes {
+                    if let Err(e) = socket.write_all(&b) {
+                        let _ = failed.send(e);
+                        return;
+                    }
+                    count.fetch_add(b.len(), Ordering::Release);
+                }
+            })?;
         Ok(Pipe {
             tcp,
             rx,
@@ -191,7 +249,35 @@ impl Pipe {
             done: false,
             err: None,
             block_until: None,
+            out: Some(out),
+            queued: 0,
+            taken,
+            binary_end: 0,
+            writer,
+            write_failed: None,
         })
+    }
+
+    fn waiting(&self) -> usize {
+        self.queued - self.taken.load(Ordering::Acquire)
+    }
+
+    /// What stopped the writer thread, waiting up to `wait` for it to stop.
+    fn writer_error(&mut self, wait: Duration) -> Option<io::Error> {
+        if self.write_failed.is_none() {
+            self.write_failed = match self.writer.recv_timeout(wait) {
+                Ok(e) => Some(e.kind()),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => Some(ErrorKind::BrokenPipe),
+            };
+        }
+        self.write_failed.map(io::Error::from)
+    }
+
+    /// The brain has read nothing for the whole write timeout.
+    fn stopped_reading(&mut self) -> bool {
+        self.writer_error(Duration::ZERO)
+            .is_some_and(|e| matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut))
     }
 
     /// Wait up to `timeout` for bytes (or the end of the stream) to read.
@@ -264,16 +350,31 @@ impl Read for Pipe {
 }
 
 impl Write for Pipe {
+    /// Hands the bytes to the writer thread. An error is that of an earlier write.
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.tcp.write(bytes)
+        while self.waiting() > 0 && self.waiting() + bytes.len() > PIPE_WAITING {
+            if let Some(e) = self.writer_error(Duration::from_millis(10)) {
+                return Err(e);
+            }
+        }
+        if !self.out.as_ref().is_some_and(|out| out.send(bytes.to_vec()).is_ok()) {
+            return Err(self
+                .writer_error(Duration::ZERO)
+                .unwrap_or_else(|| ErrorKind::BrokenPipe.into()));
+        }
+        self.queued += bytes.len();
+        Ok(bytes.len())
     }
     fn flush(&mut self) -> io::Result<()> {
-        self.tcp.flush()
+        Ok(())
     }
 }
 
 impl Drop for Pipe {
     fn drop(&mut self) {
+        // The writer thread ends once it has written what is queued.
+        self.out = None;
+        let _ = self.writer_error(LAST_WRITES);
         // Wakes the reader thread out of its blocking read so it can exit.
         let _ = self.tcp.shutdown(Shutdown::Both);
     }
@@ -300,15 +401,19 @@ impl WsTransport {
         let addrs = loopback_addrs(url)?;
         let (stream, addr) = connect_loopback(&addrs, timeout)?;
         stream.set_nodelay(true).ok();
-        // Writes stay blocking writes on the socket, bounded by SO_SNDTIMEO; a
-        // write that times out ends the session (see `send_error`). Reads never
-        // use a socket timeout: the reader thread in `Pipe` waits instead.
+        // The writer thread's writes are bounded by SO_SNDTIMEO; one that
+        // times out ends the session (see `send_error`). Reads never use a
+        // socket timeout: the reader thread in `Pipe` waits instead.
         stream
             .set_write_timeout(Some(write_timeout))
             .map_err(|e| e.to_string())?;
         let mut pipe = Pipe::new(stream).map_err(|e| e.to_string())?;
         pipe.block_until = Some(deadline_after(timeout));
-        let (mut ws, _resp) = tungstenite::client::client(url, pipe).map_err(|e| handshake_error(addr, e))?;
+        let config = WebSocketConfig::default()
+            .max_message_size(Some(MAX_MESSAGE_SIZE))
+            .max_frame_size(Some(MAX_MESSAGE_SIZE));
+        let (mut ws, _resp) =
+            tungstenite::client::client_with_config(url, pipe, Some(config)).map_err(|e| handshake_error(addr, e))?;
         ws.get_mut().block_until = None;
         Ok(WsTransport { ws, close_reason: None })
     }
@@ -320,10 +425,12 @@ fn send_error(e: tungstenite::Error) -> String {
     if let tungstenite::Error::Io(io) = &e
         && matches!(io.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
     {
-        return "the brain stopped reading (write timed out)".into();
+        return STOPPED_READING.into();
     }
     e.to_string()
 }
+
+const STOPPED_READING: &str = "the brain stopped reading (write timed out)";
 
 #[cfg(test)]
 impl WsTransport {
@@ -337,7 +444,10 @@ impl Transport for WsTransport {
         self.ws.send(Message::text(text)).map_err(send_error)
     }
     fn send_binary(&mut self, bytes: Vec<u8>) -> Result<(), String> {
-        self.ws.send(Message::binary(bytes)).map_err(send_error)
+        self.ws.send(Message::binary(bytes)).map_err(send_error)?;
+        let pipe = self.ws.get_mut();
+        pipe.binary_end = pipe.queued;
+        Ok(())
     }
     fn recv(&mut self, timeout: Duration) -> Result<Option<Incoming>, String> {
         // At least 1 ms, as when recv waited with SO_RCVTIMEO: bytes the brain
@@ -349,12 +459,18 @@ impl Transport for WsTransport {
                 Ok(Message::Binary(b)) => Ok(Some(Incoming::Binary(b.to_vec()))),
                 Ok(Message::Close(frame)) => {
                     self.close_reason = frame.map(|f| f.reason.to_string()).filter(|r| !r.is_empty());
+                    // Answers the close: the brain waits for the answer before
+                    // it lets the session go.
+                    let _ = self.ws.flush();
                     Ok(Some(Incoming::Closed))
                 }
                 Ok(_) => continue, // ping/pong: tungstenite answers on the next write
                 // Only the pipe says WouldBlock (nothing buffered yet); a timeout
                 // from the socket itself is an error, not "nothing arrived".
                 Err(tungstenite::Error::Io(e)) if e.kind() == ErrorKind::WouldBlock => {
+                    if self.ws.get_mut().stopped_reading() {
+                        return Err(STOPPED_READING.into());
+                    }
                     let left = deadline.saturating_duration_since(Instant::now());
                     if left.is_zero() {
                         return Ok(None);
@@ -371,6 +487,10 @@ impl Transport for WsTransport {
     }
     fn close_reason(&self) -> Option<String> {
         self.close_reason.clone()
+    }
+    fn behind(&self) -> bool {
+        let pipe = self.ws.get_ref();
+        pipe.taken.load(Ordering::Acquire) < pipe.binary_end
     }
 }
 
@@ -415,6 +535,9 @@ mod tests {
         assert!(loopback_addr("ws://8.8.8.8:80/v1/session").is_err());
         assert!(loopback_addr("wss://127.0.0.1:8765/v1/session").is_err());
         assert!(loopback_addr("ws://127.0.0.1:8765/other").is_err());
+        for url in ["ws://127.0.0.1:0/v1/session", "ws://localhost:0/v1/session"] {
+            assert!(loopback_addrs(url).unwrap_err().contains("port 0"), "{url}");
+        }
         let with_credentials = format!("ws://user{}127.0.0.1:8765/v1/session", '@');
         assert!(loopback_addr(&with_credentials).is_err());
         assert!(!loopback_addrs("ws://localhost:8765/v1/session").unwrap().is_empty());
@@ -517,15 +640,7 @@ mod tests {
         let tcp = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (tx, rx) = std::sync::mpsc::sync_channel(PIPE_CHUNKS);
         feed(tx);
-        Pipe {
-            tcp,
-            rx,
-            buf: Vec::new(),
-            pos: 0,
-            done: false,
-            err: None,
-            block_until: None,
-        }
+        Pipe::with_reader(tcp, rx).unwrap()
     }
 
     #[test]
@@ -761,6 +876,112 @@ mod tests {
                 Ok(Some(Incoming::Closed)) | Err(_) => break,
                 Ok(other) => assert!(std::time::Instant::now() < deadline, "still {other:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn a_brain_that_does_not_read_holds_up_neither_a_send_nor_the_end() {
+        const FRAMES: usize = 16;
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let (url, brain) = brain(move |mut ws| {
+            let _ = wait.recv_timeout(Duration::from_secs(10));
+            // It reads again: everything is there, in order.
+            for n in 0..FRAMES {
+                assert_eq!(ws.read().unwrap().into_data(), vec![n as u8; 1 << 20]);
+            }
+            assert_eq!(ws.read().unwrap().into_text().unwrap(), "after");
+            ws.send(Message::text("done")).unwrap();
+            let _ = wait.recv_timeout(Duration::from_secs(10)); // and stops again
+        });
+        let mut t = WsTransport::connect(&url, Duration::from_secs(5)).unwrap();
+        assert!(!t.behind());
+        let start = Instant::now();
+        for n in 0..FRAMES {
+            t.send_binary(vec![n as u8; 1 << 20]).unwrap();
+        }
+        t.send_text("after".into()).unwrap();
+        assert!(start.elapsed() < Duration::from_secs(8), "{:?}", start.elapsed());
+        assert!(t.behind(), "more than any socket buffer holds");
+        assert_eq!(t.recv(Duration::from_millis(20)).unwrap(), None);
+        go.send(()).unwrap();
+        assert_eq!(
+            t.recv(Duration::from_secs(30)).unwrap(),
+            Some(Incoming::Text("done".into()))
+        );
+        assert!(!t.behind());
+        for _ in 0..FRAMES {
+            t.send_binary(vec![0; 1 << 20]).unwrap();
+        }
+        let end = Instant::now();
+        drop(t);
+        assert!(end.elapsed() < Duration::from_secs(5), "{:?}", end.elapsed());
+        drop(go);
+        brain.join().unwrap();
+    }
+
+    #[test]
+    fn what_was_sent_last_still_goes_out_at_the_end() {
+        let (url, brain) = brain(|mut ws| {
+            assert_eq!(ws.read().unwrap().into_data().len(), 1 << 19);
+            assert_eq!(ws.read().unwrap().into_text().unwrap(), "last");
+        });
+        let mut t = WsTransport::connect(&url, Duration::from_secs(5)).unwrap();
+        t.send_binary(vec![7; 1 << 19]).unwrap(); // more than a write takes at once on Windows
+        t.send_text("last".into()).unwrap();
+        drop(t);
+        brain.join().unwrap();
+    }
+
+    #[test]
+    fn a_brain_that_stops_reading_ends_a_run_that_only_waits() {
+        // The write that times out is on its own thread: `recv` says so.
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let (url, brain) = brain(move |_ws| {
+            let _ = wait.recv_timeout(Duration::from_secs(20));
+        });
+        let mut t = WsTransport::connect_with(&url, Duration::from_secs(5), Duration::from_millis(300)).unwrap();
+        t.send_binary(vec![0; 16 << 20]).unwrap();
+        let end = Instant::now() + Duration::from_secs(15);
+        let why = loop {
+            match t.recv(Duration::from_millis(50)) {
+                Err(e) => break e,
+                Ok(m) => assert!(m.is_none() && Instant::now() < end, "{m:?}"),
+            }
+        };
+        assert_eq!(why, STOPPED_READING);
+        drop(go);
+        brain.join().unwrap();
+    }
+
+    #[test]
+    fn a_close_from_the_brain_is_answered_at_once() {
+        let (answered, done) = std::sync::mpsc::channel();
+        let (url, brain) = brain(move |mut ws| {
+            ws.close(None).unwrap();
+            // The answer to a close, not just a socket that went away.
+            let _ = answered.send(matches!(ws.read(), Ok(Message::Close(_))));
+        });
+        let mut t = WsTransport::connect(&url, Duration::from_secs(5)).unwrap();
+        assert_eq!(t.recv(Duration::from_secs(5)).unwrap(), Some(Incoming::Closed));
+        // `t` is still open here, as while a run prints its last lines.
+        assert_eq!(done.recv_timeout(Duration::from_secs(5)), Ok(true));
+        drop(t);
+        brain.join().unwrap();
+    }
+
+    #[test]
+    fn a_message_far_too_big_is_refused_before_it_is_held() {
+        for (size, fits) in [(MAX_MESSAGE_SIZE - 1024, true), (MAX_MESSAGE_SIZE + 1024, false)] {
+            let (url, brain) = brain(move |mut ws| {
+                let _ = ws.send(Message::binary(vec![0; size]));
+                let _ = ws.read();
+            });
+            let mut t = WsTransport::connect(&url, Duration::from_secs(5)).unwrap();
+            let got = t.recv(Duration::from_secs(20));
+            assert_eq!(matches!(got, Ok(Some(Incoming::Binary(_)))), fits, "{size}");
+            assert_eq!(got.is_err(), !fits, "{size}");
+            drop(t);
+            brain.join().unwrap();
         }
     }
 }

@@ -4,7 +4,7 @@
 //! `ClientConfig::owner_token`); this only makes and holds the token.
 //!
 //! The token is 32 random bytes from the OS generator, kept in memory: it
-//! goes to the brain as an environment variable at start, never into
+//! goes to the brain on its stdin at start, never into its environment,
 //! arguments, files or logs, and never over the socket.
 
 pub use freefall_client_core::owner::TOKEN_ENV;
@@ -28,7 +28,7 @@ impl OwnerToken {
         OwnerToken(s.to_string())
     }
 
-    /// The value for the brain's environment and the session's proof. The one place it leaves.
+    /// The value for the brain's stdin and the session's proof. The one place it leaves.
     pub fn expose(&self) -> &str {
         &self.0
     }

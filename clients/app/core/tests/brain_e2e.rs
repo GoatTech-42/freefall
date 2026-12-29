@@ -539,8 +539,8 @@ mod drive {
         }
     }
 
-    /// The real brain, started the way the app starts it (owner token in its
-    /// environment), with the scripted Demo model.
+    /// The real brain, started the way the app starts it (owner token on its
+    /// stdin), with the scripted Demo model.
     fn owned_brain(py: &str) -> (BrainManager, String) {
         let mut tries = 0;
         loop {

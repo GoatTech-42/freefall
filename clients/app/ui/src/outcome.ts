@@ -37,14 +37,17 @@ export function readLines(lines: string[]): Outcome {
   return o
 }
 
-export type FailureKind = 'no_window' | 'brain' | 'time' | 'unheard' | 'declined' | 'speech' | 'key' | 'limit' | 'other'
+export type FailureKind = 'no_window' | 'closed' | 'hidden' | 'monitor' | 'brain' | 'time' | 'unheard' | 'declined' | 'speech' | 'key' | 'limit' | 'other'
 
 /** What went wrong, from the reason the backend gives. */
 export function failure(error: string | null): { kind: FailureKind; app: string } {
   const e = error ?? ''
   const app = e.match(/no visible window of (?:an app named )?"([^"]+)"/)
   if (app) return { kind: 'no_window', app: app[1]! }
-  if (/cannot reach the brain|brain closed|connection (refused|reset)/i.test(e)) return { kind: 'brain', app: '' }
+  if (e === 'The app you shared has closed.') return { kind: 'closed', app: '' }
+  if (e.startsWith('The window you shared is minimized or closed')) return { kind: 'hidden', app: '' }
+  if (e.startsWith('the input monitor stopped')) return { kind: 'monitor', app: '' }
+  if (/cannot reach the brain|brain closed|brain stopped reading|connection (refused|reset)/i.test(e)) return { kind: 'brain', app: '' }
   if (/timed out before the task ended/i.test(e)) return { kind: 'time', app: '' }
   if (e.startsWith('no screen sent')) return { kind: 'declined', app: '' }
   if (/^no (audio|speech heard)/i.test(e)) return { kind: 'unheard', app: '' }

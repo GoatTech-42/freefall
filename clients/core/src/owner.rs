@@ -1,7 +1,8 @@
 //! The owner proof between a launcher-started brain and this client, the
 //! same handshake as the Mac app (`BrainLaunch.ownerProof`) and the brain
 //! (`server/__init__.py`): whoever starts the brain gives it a fresh random
-//! token in `FREEFALL_OWNER_TOKEN`. The client sends a fresh nonce and
+//! token, on its stdin (`serve --owner-token-stdin`) or in
+//! `FREEFALL_OWNER_TOKEN`. The client sends a fresh nonce and
 //! HMAC-SHA256(token, "freefall owner app\n" + nonce) in `session.create`;
 //! the brain answers HMAC-SHA256(token, "freefall owner brain\n" + nonce) in
 //! `session.created`. The token itself never crosses the socket, and a
@@ -13,7 +14,7 @@ pub const TOKEN_ENV: &str = "FREEFALL_OWNER_TOKEN";
 /// a brain at this address.
 pub const BRAIN_ENV: &str = "FREEFALL_OWNER_BRAIN";
 
-use std::net::{SocketAddr, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::time::{Duration, Instant};
 
 use tungstenite::Message;
@@ -66,19 +67,36 @@ pub fn from_env(brain: &str) -> Option<String> {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Listener {
     Nothing,
+    /// Nothing answers, and no program may listen there either: Windows
+    /// keeps ranges of ports for Hyper-V, WSL and Docker.
+    Kept,
     /// A Freefall brain: it upgrades `/v1/freefall-probe` and closes it with
     /// 1008 before any session exists (`server/__init__.py` `websocket`).
     /// No session, key or frame is involved.
     Freefall,
+    /// A Freefall brain started for one app: it refuses every other client,
+    /// and says "owner-only" to the probe.
+    OwnerOnly,
     /// Any other program (another app holding the port).
     Other,
 }
 
-/// Probe `addr`: the connect within `timeout`, then the handshake and the
-/// close within `timeout` more, however much the program there sends.
+/// The longest a connect may take. A program on this computer answers at
+/// once, and Windows retries a refused connect for as long as it is let.
+const CONNECT_WAIT: Duration = Duration::from_millis(300);
+
+/// The reason of the 1008 close an owner's brain answers the probe with.
+const OWNER_ONLY: &str = "owner-only";
+
+/// Probe `addr`: a short connect, then the handshake and the close within
+/// `timeout`, however much the program there sends.
 pub fn listener(addr: SocketAddr, timeout: Duration) -> Listener {
-    let Ok(stream) = TcpStream::connect_timeout(&addr, timeout) else {
-        return Listener::Nothing;
+    let Ok(stream) = TcpStream::connect_timeout(&addr, timeout.min(CONNECT_WAIT)) else {
+        // The socket closes again at once: the brain listens there next.
+        return match TcpListener::bind(addr) {
+            Ok(_) => Listener::Nothing,
+            Err(_) => Listener::Kept,
+        };
     };
     let deadline = Instant::now() + timeout;
     let _ = stream.set_read_timeout(Some(timeout));
@@ -93,7 +111,13 @@ pub fn listener(addr: SocketAddr, timeout: Duration) -> Listener {
             return Listener::Other;
         }
         match ws.read() {
-            Ok(Message::Close(Some(frame))) if frame.code == CloseCode::Policy => return Listener::Freefall,
+            Ok(Message::Close(Some(frame))) if frame.code == CloseCode::Policy => {
+                return if frame.reason.as_str() == OWNER_ONLY {
+                    Listener::OwnerOnly
+                } else {
+                    Listener::Freefall
+                };
+            }
             Ok(Message::Close(_)) | Err(_) => return Listener::Other,
             Ok(_) => {}
         }
@@ -103,8 +127,8 @@ pub fn listener(addr: SocketAddr, timeout: Duration) -> Listener {
 /// Where this launch's brain goes, for the address the client was given.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Place {
-    /// Start our brain here. `moved`: the asked port was held by another
-    /// program, and this note says so.
+    /// Start our brain here. `moved`: the asked port could not be used, and
+    /// this note says why.
     Start { addr: SocketAddr, moved: Option<String> },
     /// A Freefall brain someone else runs answers at the asked address: use
     /// it, unverified.
@@ -116,7 +140,8 @@ pub const MORE_PORTS: u16 = 10;
 
 /// Pick the place for `asked` with `probe` (`listener` outside tests).
 pub fn place(asked: SocketAddr, probe: &dyn Fn(SocketAddr) -> Listener) -> Result<Place, String> {
-    match probe(asked) {
+    let found = probe(asked);
+    let why = match found {
         Listener::Nothing => {
             return Ok(Place::Start {
                 addr: asked,
@@ -124,21 +149,31 @@ pub fn place(asked: SocketAddr, probe: &dyn Fn(SocketAddr) -> Listener) -> Resul
             });
         }
         Listener::Freefall => return Ok(Place::Use(asked)),
-        Listener::Other => {}
-    }
+        Listener::OwnerOnly => "is used by another Freefall session",
+        Listener::Other => "is used by another program (not a Freefall brain)",
+        Listener::Kept => "cannot be used on this computer right now",
+    };
+    let moved_to = |addr: SocketAddr| Place::Start {
+        addr,
+        moved: Some(format!(
+            "Port {} {why}, so Freefall's brain listens on {} this time.",
+            asked.port(),
+            addr.port()
+        )),
+    };
     let last = asked.port().saturating_add(MORE_PORTS);
     for port in asked.port().saturating_add(1)..=last {
         let addr = SocketAddr::new(asked.ip(), port);
         if probe(addr) == Listener::Nothing {
-            let moved = format!(
-                "Port {} is used by another program (not a Freefall brain), so Freefall's brain listens on {port} this time.",
-                asked.port()
-            );
-            return Ok(Place::Start {
-                addr,
-                moved: Some(moved),
-            });
+            return Ok(moved_to(addr));
         }
+    }
+    // Windows keeps ports by the hundred, so the next ones are often kept
+    // too: take any port it gives.
+    if found == Listener::Kept
+        && let Ok(free) = TcpListener::bind(SocketAddr::new(asked.ip(), 0)).and_then(|l| l.local_addr())
+    {
+        return Ok(moved_to(free));
     }
     let p = asked.port();
     let which = if cfg!(windows) {
@@ -147,7 +182,7 @@ pub fn place(asked: SocketAddr, probe: &dyn Fn(SocketAddr) -> Listener) -> Resul
         format!("ss -ltnp | grep :{p}")
     };
     Err(format!(
-        "Port {p} is used by another program (not a Freefall brain), and so are ports {} to {last}. \
+        "Port {p} {why}, and ports {} to {last} are taken too. \
          Close the program using port {p} (see which one with: {which}), then start Freefall again.",
         p.saturating_add(1)
     ))
@@ -342,13 +377,63 @@ mod tests {
         let full = |_: SocketAddr| Listener::Other;
         let err = place(addr(8765), &full).unwrap_err();
         assert!(err.contains("8766 to 8775"), "{err}");
+        // A brain another Freefall started would refuse us: ours goes next to it.
+        let owned = |a: SocketAddr| match a.port() {
+            8765 | 8766 => Listener::OwnerOnly,
+            _ => Listener::Nothing,
+        };
+        match place(addr(8765), &owned).unwrap() {
+            Place::Start {
+                addr: a,
+                moved: Some(note),
+            } => {
+                assert_eq!(a, addr(8767));
+                assert!(note.contains("Port 8765 is used by another Freefall session"), "{note}");
+            }
+            other => panic!("{other:?}"),
+        }
         assert_eq!(url(addr(8767)), "ws://127.0.0.1:8767/v1/session");
+    }
+
+    #[test]
+    fn a_port_the_system_keeps_moves_our_brain_to_a_free_one() {
+        let kept = |a: SocketAddr| match a.port() {
+            8765..=8769 => Listener::Kept,
+            _ => Listener::Nothing,
+        };
+        // The next ten can be kept as well: then any free port will do.
+        let all_kept = |_: SocketAddr| Listener::Kept;
+        for (probe, next) in [
+            (&kept as &dyn Fn(SocketAddr) -> Listener, Some(8770)),
+            (&all_kept, None),
+        ] {
+            match place(addr(8765), probe).unwrap() {
+                Place::Start {
+                    addr: a,
+                    moved: Some(note),
+                } => {
+                    assert!(next.is_none_or(|p| p == a.port()) && a.port() != 0, "{a}");
+                    assert!(note.contains("Port 8765 cannot be used on this computer"), "{note}");
+                    assert!(note.contains(&a.port().to_string()), "{note}");
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn an_address_nothing_can_listen_on_is_not_an_empty_port() {
+        // A test address of no computer: no answer, and no listening there,
+        // as with a port Windows keeps. The connect is short, not `timeout`.
+        let start = Instant::now();
+        let nowhere = SocketAddr::from(([192, 0, 2, 1], 8765));
+        assert_eq!(listener(nowhere, Duration::from_secs(20)), Listener::Kept);
+        assert!(start.elapsed() < Duration::from_secs(10), "{:?}", start.elapsed());
     }
 
     #[test]
     fn the_probe_tells_a_freefall_brain_from_another_program_and_an_empty_port() {
         use std::io::{Read, Write};
-        use std::net::TcpListener;
 
         let wait = Duration::from_secs(2);
         let empty = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
@@ -366,20 +451,26 @@ mod tests {
         assert_eq!(listener(other_addr, wait), Listener::Other);
         t.join().unwrap();
 
-        // A brain: upgrades the probe, then closes it with 1008.
-        let brain = TcpListener::bind("127.0.0.1:0").unwrap();
-        let brain_addr = brain.local_addr().unwrap();
-        let t = std::thread::spawn(move || {
-            let (s, _) = brain.accept().unwrap();
-            let mut ws = tungstenite::accept(s).unwrap();
-            let frame = tungstenite::protocol::CloseFrame {
-                code: CloseCode::Policy,
-                reason: "expected /v1/session".into(),
-            };
-            let _ = ws.close(Some(frame));
-            let _ = ws.read();
-        });
-        assert_eq!(listener(brain_addr, wait), Listener::Freefall);
-        t.join().unwrap();
+        // A brain: upgrades the probe, then closes it with 1008. One that
+        // serves only the app that started it says so.
+        for (reason, found) in [
+            ("expected /v1/session", Listener::Freefall),
+            ("owner-only", Listener::OwnerOnly),
+        ] {
+            let brain = TcpListener::bind("127.0.0.1:0").unwrap();
+            let brain_addr = brain.local_addr().unwrap();
+            let t = std::thread::spawn(move || {
+                let (s, _) = brain.accept().unwrap();
+                let mut ws = tungstenite::accept(s).unwrap();
+                let frame = tungstenite::protocol::CloseFrame {
+                    code: CloseCode::Policy,
+                    reason: reason.into(),
+                };
+                let _ = ws.close(Some(frame));
+                let _ = ws.read();
+            });
+            assert_eq!(listener(brain_addr, wait), found);
+            t.join().unwrap();
+        }
     }
 }

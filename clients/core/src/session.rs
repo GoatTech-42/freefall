@@ -199,6 +199,10 @@ const STALE: &str = "stale_target";
 /// More than one control matches a numbered line. The brain has the model
 /// click by position instead.
 const AMBIGUOUS: &str = "ambiguous_element: more than one control here has this role, name and place";
+/// Failed grabs in a row before the run ends with the reason. One is tried
+/// again (a device reset, a window being redrawn); at one frame a second this
+/// is about half a minute.
+const MAX_CAPTURE_FAILURES: u32 = 30;
 /// How long after a command a focus read is sent again: the brain counts a
 /// `client.state` focus only once it arrives 1.2 s after a line that may
 /// have moved focus (`FOCUS_REPORT_LAG_S` in server/dispatch.py), plus room
@@ -363,6 +367,8 @@ pub struct Client<T: Transport> {
     pub session: Option<String>,
     seq: u32,
     frames: VecDeque<Sent>,
+    /// Failed grabs in a row.
+    capture_failures: u32,
     /// Only ax.query needs the mask, and it always uses the newest frame.
     last_keep: Option<Vec<[f64; 4]>>,
     guard: FrameGuard,
@@ -466,6 +472,7 @@ impl<T: Transport> Client<T> {
             session: None,
             seq: 0,
             frames: VecDeque::new(),
+            capture_failures: 0,
             last_keep: None,
             guard,
             tables: VecDeque::new(),
@@ -587,6 +594,22 @@ impl<T: Transport> Client<T> {
         self.stopped
     }
 
+    /// Why everything stopped: Esc pressed twice, or the input monitor stopped.
+    pub fn stop_reason(&self) -> Option<&str> {
+        self.arbiter.kill.reason()
+    }
+
+    /// The app this session shares has ended (its pid may be another's now).
+    pub fn app_closed(&self) -> bool {
+        self.binding()
+            .is_some_and(|t| self.b.probe.start_time(t.pid) != Some(t.start_time))
+    }
+
+    /// The app this session shares had no window on screen at the last capture.
+    pub fn app_hidden(&self) -> bool {
+        self.frames_held.is_some()
+    }
+
     fn record_action(&mut self) {
         if self.cfg.mode == Mode::Background {
             self.background_actions = self.background_actions.saturating_add(1);
@@ -703,7 +726,12 @@ impl<T: Transport> Client<T> {
         Err(format!("{NOT_OURS} (no session.created from the brain)"))
     }
 
+    /// Nothing once the user stopped: the brain already has the stop, so the
+    /// request would start a new task after it.
     pub fn send_text(&mut self, text: &str) -> Result<(), String> {
+        if self.stopped {
+            return Ok(());
+        }
         self.send(ev::INPUT_TEXT_APPEND, &json!({ "text": text }))
     }
 
@@ -711,6 +739,10 @@ impl<T: Transport> Client<T> {
     /// element table (Private mode). Returns whether a frame was sent.
     pub fn capture_once(&mut self) -> Result<bool, String> {
         if self.stopped || self.guard.tripped().is_some() {
+            return Ok(false);
+        }
+        if self.t.behind() {
+            self.log.push("no frame: the brain has not read the last one".into());
             return Ok(false);
         }
         // Live layout first (#748): bounds, windows and input must agree
@@ -750,18 +782,29 @@ impl<T: Transport> Client<T> {
         // was posted before this instant and none during the grab.
         let grabbed = self.now();
         let frame = match self.b.capture.grab(display, &plan) {
-            Ok(f) => f,
-            Err(e) => {
-                // The monitor can go between the layout read above and the
-                // grab. Any other failure is a real one.
+            Ok(frame) => frame,
+            Err(why) => {
+                // The monitor can go between the layout read above and the grab.
                 self.b.capture.refresh();
-                if self.b.capture.display_bounds(display).is_some() {
-                    return Err(e);
+                if self.b.capture.display_bounds(display).is_none() {
+                    return self.no_display(display);
                 }
-                return self.no_display(display);
+                self.log.push(format!("no frame: {why}"));
+                self.capture_failures += 1;
+                if self.capture_failures >= MAX_CAPTURE_FAILURES {
+                    return Err(format!("capture failed {MAX_CAPTURE_FAILURES} times in a row: {why}"));
+                }
+                return Ok(false);
             }
         };
+        self.capture_failures = 0;
         let captured = captured_at(grabbed, frame.age);
+        // A stop or a takeover during the grab is reported here, and the brain
+        // takes a frame that arrives after that notice as a newer screen. This
+        // one is older, so it is dropped.
+        if self.poll_user()? != Decision::Ignore {
+            return Ok(false);
+        }
         if !self.guard.allow(frame.owner, self.b.probe.as_ref()) {
             self.log
                 .push(format!("capture stopped: {}", self.guard.tripped().unwrap_or("guard")));
@@ -840,21 +883,38 @@ impl<T: Transport> Client<T> {
     }
 
     fn send_table(&mut self, target: TargetBinding, seq: u32, region: [f64; 4], size: [u32; 2]) -> Result<(), String> {
-        let tree = self.b.ax.tree(target, region, size)?;
-        self.secure = privacy::secure_rects(&tree, target);
-        self.report_focus(&tree, target)?;
-        // Focus can still be on its way after a line of this client: only a
-        // settled one is worth comparing with later.
-        if self.last_ran_at.is_none_or(|t| t.elapsed() >= FOCUS_SETTLE)
-            && let Some(sent) = self.frames.back_mut()
-        {
-            sent.focus = privacy::focus_of(&tree, target);
+        let tree = self.b.ax.tree(target, region, size);
+        if self.stopped_during_read()? {
+            return Ok(());
         }
-        let (rows, more) = privacy::table_rows(&tree, target, size);
-        // Cut short either way: by the table's limit or by the read's own.
-        let truncated = more || self.b.ax.cut_short();
-        let elements: Vec<AxElement> = rows.iter().map(|r| r.el.clone()).collect();
-        let offscreen = privacy::gate_table(&tree, target, size, &elements);
+        let (rows, truncated, offscreen) = match tree {
+            Ok(tree) => {
+                self.secure = privacy::secure_rects(&tree, target);
+                self.report_focus(&tree, target)?;
+                // Focus can still be on its way after a line of this client:
+                // only a settled one is worth comparing with later.
+                if self.last_ran_at.is_none_or(|t| t.elapsed() >= FOCUS_SETTLE)
+                    && let Some(sent) = self.frames.back_mut()
+                {
+                    sent.focus = privacy::focus_of(&tree, target);
+                }
+                let (rows, more) = privacy::table_rows(&tree, target, size);
+                let elements: Vec<AxElement> = rows.iter().map(|r| r.el.clone()).collect();
+                let offscreen = privacy::gate_table(&tree, target, size, &elements);
+                // Cut short either way: by the table's limit or by the read's own.
+                (rows, more || self.b.ax.cut_short(), offscreen)
+            }
+            // A busy app that did not answer in time does not end the run. This
+            // frame gets an empty table marked as cut short, which proves
+            // nothing to the brain; the old one could name controls that are
+            // gone. The password fields stay as last seen.
+            Err(why) => {
+                self.log.push(format!("no table: {why}"));
+                self.last_table = None;
+                self.report_focus(&[], target)?;
+                (Vec::new(), true, Vec::new())
+            }
+        };
         let gate = (offscreen.clone(), size, truncated);
         if self.last_table.as_ref() == Some(&gate)
             && let Some(last) = self.tables.back_mut()
@@ -880,6 +940,7 @@ impl<T: Transport> Client<T> {
                 },
             );
         }
+        let elements: Vec<AxElement> = rows.iter().map(|r| r.el.clone()).collect();
         self.table_serial += 1;
         let table = format!("t{}", self.table_serial);
         self.tables.push_back(Table {
@@ -938,7 +999,16 @@ impl<T: Transport> Client<T> {
             Some(Incoming::Closed) => return Err(closed(self.t.close_reason())),
             Some(Incoming::Text(t)) => t,
         };
-        let event = BrainEvent::parse(&text)?;
+        let Ok(event) = BrainEvent::parse(&text) else {
+            // One event this client cannot read is dropped, as in the Mac app.
+            // Its kind only: the parser's words can quote what was in it.
+            let kind = serde_json::from_str::<Value>(&text)
+                .ok()
+                .and_then(|v| Some(v.get("type")?.as_str()?.chars().take(60).collect::<String>()));
+            self.log
+                .push(format!("bad event: {}", kind.as_deref().unwrap_or("not a message")));
+            return Ok(None);
+        };
         self.handle(&event)?;
         Ok(Some(event))
     }
@@ -1011,14 +1081,24 @@ impl<T: Transport> Client<T> {
             }
             BrainEvent::AxQuery(q) => {
                 // Only the bound target's elements; without one, nothing (no other app is read).
-                let (elements, frame, windows) = match (self.binding(), self.frames.back()) {
-                    (Some(target), Some(Sent { map: m, .. })) => {
-                        let tree = self.b.ax.tree(target, m.region, m.frame)?;
+                let (elements, frame, windows) = match (self.binding(), self.frames.back().map(|sent| sent.map)) {
+                    (Some(target), Some(m)) => {
+                        let tree = self.b.ax.tree(target, m.region, m.frame);
+                        if self.stopped_during_read()? {
+                            return Ok(());
+                        }
                         let windows = self
                             .last_keep
                             .as_ref()
                             .map(|rects| rects.iter().map(|&r| m.mask_rect(r)).collect());
-                        (privacy::element_table(&tree, target, m.frame).0, Some(m.frame), windows)
+                        let elements = match tree {
+                            Ok(tree) => privacy::element_table(&tree, target, m.frame).0,
+                            Err(why) => {
+                                self.log.push(format!("no elements: {why}"));
+                                Vec::new()
+                            }
+                        };
+                        (elements, Some(m.frame), windows)
                     }
                     _ => (Vec::new(), None, None),
                 };
@@ -1745,6 +1825,14 @@ impl<T: Transport> Client<T> {
         }
         self.record_action();
         Ok(json!({ "via": via, "element": read_back }))
+    }
+
+    /// A control read can take seconds in a busy app. Looks at the user's
+    /// input again after one: true when they stopped, and then nothing of that
+    /// read may be sent or kept.
+    fn stopped_during_read(&mut self) -> Result<bool, String> {
+        self.poll_user()?;
+        Ok(self.stopped)
     }
 
     /// Feed one user input event from the OS monitor. Esc twice stops the

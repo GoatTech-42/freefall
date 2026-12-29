@@ -10,7 +10,7 @@
 //!
 //! OS-neutral: the tests stand a shell script in for the brain's Python.
 
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use freefall_client_core::owner::{self, Place};
+use freefall_client_core::owner::{self, Listener, Place};
 
 /// How long a brain may take to listen. Its first start can be slow while
 /// Windows scans the files; the Start menu entry waits as long.
@@ -28,6 +28,8 @@ const KEEP_LINES: usize = 200;
 /// How long stopping the brain may take: the kill, the wait for it to exit,
 /// and the readers that collect what it printed.
 pub const STOP_WAIT: Duration = Duration::from_secs(5);
+/// Of that, how long the brain gets to stop by itself.
+const CLEAN_STOP_WAIT: Duration = Duration::from_secs(2);
 
 /// The bundled brain's Python for the client at `exe`:
 /// `<install>\bin\freefall-windows.exe` -> `<install>\brain\python\python.exe`.
@@ -38,12 +40,13 @@ pub fn bundled_python(exe: &Path) -> Option<PathBuf> {
 }
 
 /// The brain command `freefall-brain` (bin\freefall-brain.exe) runs, on `addr`.
-/// `token`: the owner token the brain proves to this client.
-pub fn command(python: &Path, addr: SocketAddr, token: &str) -> Command {
+/// It reads the owner token it proves to this client from its stdin.
+pub fn command(python: &Path, addr: SocketAddr) -> Command {
     let mut cmd = Command::new(python);
     // -I: isolated, so user site-packages, PYTHONPATH and PYTHONUSERBASE
     // cannot load code into the brain (as freefall-brain).
-    cmd.args(["-I", "-B", "-m", "freefall.cli", "serve", "--host"])
+    // -X utf8: what it prints is read as UTF-8, whatever the code page.
+    cmd.args(["-I", "-B", "-X", "utf8", "-m", "freefall.cli", "serve", "--host"])
         .arg(addr.ip().to_string())
         .arg("--port")
         .arg(addr.port().to_string())
@@ -55,9 +58,11 @@ pub fn command(python: &Path, addr: SocketAddr, token: &str) -> Command {
         // The brain exits when its stdin closes: when this client exits,
         // even if it crashes, so no brain outlives the run.
         .env("FREEFALL_EXIT_WITH_APP", "1")
-        // A brain given an owner token serves only the app holding it.
-        // The brain reads it once and removes it from its environment.
-        .env(owner::TOKEN_ENV, token);
+        // A brain given an owner token serves only the app holding it. It
+        // comes on stdin (`StartedBrain::start_with_token`): other programs
+        // of the user can read a process's arguments and environment.
+        .arg("--owner-token-stdin")
+        .env_remove(owner::TOKEN_ENV);
     cmd
 }
 
@@ -76,7 +81,18 @@ pub struct StartedBrain {
 impl StartedBrain {
     /// Start `cmd` and wait up to `wait` for it to listen at `addr`. The
     /// error says why it did not, with what the brain printed.
-    pub fn start(mut cmd: Command, addr: SocketAddr, wait: Duration) -> Result<Self, String> {
+    pub fn start(cmd: Command, addr: SocketAddr, wait: Duration) -> Result<Self, String> {
+        Self::start_with_token(cmd, addr, wait, None)
+    }
+
+    /// [`StartedBrain::start`], with the owner token for a brain that reads
+    /// it from its stdin.
+    pub fn start_with_token(
+        mut cmd: Command,
+        addr: SocketAddr,
+        wait: Duration,
+        token: Option<&str>,
+    ) -> Result<Self, String> {
         let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -97,6 +113,10 @@ impl StartedBrain {
             readers.push(read_lines(err, output.clone()));
         }
         let mut brain = StartedBrain { child, output, readers };
+        if let (Some(token), Some(stdin)) = (token, brain.child.stdin.as_mut()) {
+            // A brain that is already gone cannot read it: the loop below says why.
+            let _ = stdin.write_all(format!("{token}\n").as_bytes());
+        }
         let start = Instant::now();
         loop {
             if let Ok(Some(status)) = brain.child.try_wait() {
@@ -163,9 +183,16 @@ impl StartedBrain {
     /// screen and no way out but closing the terminal.
     fn stop_within(&mut self, wait: Duration) -> Option<String> {
         let pid = self.child.id();
+        let start = Instant::now();
+        let deadline = start + wait;
+        // Closing stdin asks the brain to stop: it lets go of what it holds
+        // and removes its control file. Then, or when it does not, the kill.
         drop(self.child.stdin.take());
+        let clean = start + CLEAN_STOP_WAIT.min(wait / 2);
+        while Instant::now() < clean && matches!(self.child.try_wait(), Ok(None)) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
         let _ = self.child.kill();
-        let deadline = Instant::now() + wait;
         loop {
             match self.child.try_wait() {
                 Ok(Some(_)) | Err(_) => break,
@@ -226,13 +253,21 @@ fn read_lines(stream: impl Read + Send + 'static, output: Arc<Mutex<Vec<String>>
     std::thread::spawn(move || {
         let mut reader = BufReader::new(stream);
         let mut buf = Vec::new();
-        while matches!(reader.read_until(b'\n', &mut buf), Ok(n) if n > 0) {
-            let line = String::from_utf8_lossy(&buf).trim_end().to_string();
-            buf.clear();
-            let mut lines = output.lock().unwrap_or_else(|e| e.into_inner());
-            lines.push(line);
-            if lines.len() > KEEP_LINES {
-                lines.remove(0);
+        loop {
+            let more = matches!(reader.read_until(b'\n', &mut buf), Ok(n) if n > 0);
+            // A pipe that breaks in the middle of a line leaves its start in
+            // `buf`: often the brain's last words.
+            if !buf.is_empty() {
+                let line = String::from_utf8_lossy(&buf).trim_end().to_string();
+                buf.clear();
+                let mut lines = output.lock().unwrap_or_else(|e| e.into_inner());
+                lines.push(line);
+                if lines.len() > KEEP_LINES {
+                    lines.remove(0);
+                }
+            }
+            if !more {
+                break;
             }
         }
     })
@@ -270,6 +305,21 @@ pub fn ensure(url: &str, exe: &Path, wait: Duration) -> Result<Ensured, String> 
     ensure_with(url, exe, wait, owner::from_env(url))
 }
 
+/// [`owner::place`] for every address `url` names. `localhost` is two of
+/// them: when nothing answers at the first, a brain someone else runs on the
+/// second is used. Only the same port counts, and only no answer looks further.
+fn place_for_url(addrs: &[SocketAddr], probe: &dyn Fn(SocketAddr) -> Listener) -> Result<Place, String> {
+    let (&first, rest) = addrs.split_first().ok_or("bad brain address")?;
+    let place = owner::place(first, probe)?;
+    if matches!(place, Place::Start { moved: None, .. })
+        && let Some(&other) = rest.iter().find(|&&a| a != first)
+        && probe(other) == Listener::Freefall
+    {
+        return Ok(Place::Use(other));
+    }
+    Ok(place)
+}
+
 /// [`ensure`] with the launcher's token for `url` (None: no launcher).
 pub fn ensure_with(url: &str, exe: &Path, wait: Duration, launcher: Option<String>) -> Result<Ensured, String> {
     let unverified = || Ensured {
@@ -277,12 +327,12 @@ pub fn ensure_with(url: &str, exe: &Path, wait: Duration, launcher: Option<Strin
         url: url.to_string(),
         owner_token: None,
     };
-    let addr = freefall_client_core::transport::loopback_addr(url)?;
+    let addrs = freefall_client_core::transport::loopback_addrs(url)?;
     // The launcher's brain, while it still listens. If it has gone (its
     // window was closed), start our own below with a fresh token, as when no
     // launcher was involved.
     if let Some(token) = launcher
-        && listening(addr)
+        && listening(addrs[0])
     {
         return Ok(Ensured {
             owner_token: Some(token),
@@ -292,15 +342,19 @@ pub fn ensure_with(url: &str, exe: &Path, wait: Duration, launcher: Option<Strin
     let Some(python) = bundled_python(exe) else {
         return Ok(unverified());
     };
-    match owner::place(addr, &|a| owner::listener(a, PROBE_WAIT))? {
-        Place::Use(_) => Ok(unverified()),
+    match place_for_url(&addrs, &|a| owner::listener(a, PROBE_WAIT))? {
+        Place::Use(addr) if addr == addrs[0] => Ok(unverified()),
+        Place::Use(addr) => Ok(Ensured {
+            url: owner::url(addr),
+            ..unverified()
+        }),
         Place::Start { addr, moved } => {
             if let Some(note) = moved {
                 eprintln!("{note}");
             }
             eprintln!("Starting the bundled brain on {addr}. It stops when this run ends.");
             let token = owner::random_hex()?;
-            let started = StartedBrain::start(command(&python, addr, &token), addr, wait)?;
+            let started = StartedBrain::start_with_token(command(&python, addr), addr, wait, Some(&token))?;
             Ok(Ensured {
                 started: Some(started),
                 url: owner::url(addr),
@@ -326,6 +380,34 @@ mod tests {
     }
 
     #[test]
+    fn a_brain_on_the_second_address_of_a_name_is_used() {
+        let v4 = SocketAddr::from(([127, 0, 0, 1], 8765));
+        let v6 = SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 8765));
+        let asked = std::cell::RefCell::new(Vec::new());
+        let find = |addrs: &[SocketAddr], at: Option<(SocketAddr, Listener)>| {
+            asked.borrow_mut().clear();
+            place_for_url(addrs, &|a| {
+                asked.borrow_mut().push(a);
+                at.filter(|(b, _)| *b == a).map_or(Listener::Nothing, |(_, l)| l)
+            })
+            .unwrap()
+        };
+        let start = Place::Start { addr: v4, moved: None };
+        assert_eq!(find(&[v4, v4, v6], Some((v6, Listener::Freefall))), Place::Use(v6));
+        assert_eq!(*asked.borrow(), [v4, v6]);
+        // One another app started would refuse us, another program is no brain.
+        assert_eq!(find(&[v4, v6], Some((v6, Listener::OwnerOnly))), start);
+        assert_eq!(find(&[v4, v6], Some((v6, Listener::Other))), start);
+        assert_eq!(find(&[v4], None), start);
+        // An answer at the first address ends the search there.
+        assert!(matches!(
+            find(&[v4, v6], Some((v4, Listener::Other))),
+            Place::Start { addr, moved: Some(_) } if addr.is_ipv4() && addr.port() == 8766
+        ));
+        assert!(!asked.borrow().contains(&v6));
+    }
+
+    #[test]
     fn the_bundled_python_is_one_folder_above_bin() {
         let root = std::env::temp_dir().join(format!("freefall-brain-layout-{}", std::process::id()));
         let python = root.join("brain").join("python");
@@ -342,13 +424,15 @@ mod tests {
     #[test]
     fn the_command_is_freefall_brain_cmd_on_the_clients_port() {
         let addr: SocketAddr = "127.0.0.1:8799".parse().unwrap();
-        let cmd = command(Path::new("python.exe"), addr, &"a".repeat(64));
+        let cmd = command(Path::new("python.exe"), addr);
         let args: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
         assert_eq!(
             args,
             [
                 "-I",
                 "-B",
+                "-X",
+                "utf8",
                 "-m",
                 "freefall.cli",
                 "serve",
@@ -356,13 +440,16 @@ mod tests {
                 "127.0.0.1",
                 "--port",
                 "8799",
-                "--only-named-hosted"
+                "--only-named-hosted",
+                "--owner-token-stdin"
             ]
         );
         let envs: Vec<_> = cmd.get_envs().collect();
         assert!(envs.contains(&("FREEFALL_EXIT_WITH_APP".as_ref(), Some("1".as_ref()))));
-        let token = "a".repeat(64);
-        assert!(envs.contains(&("FREEFALL_OWNER_TOKEN".as_ref(), Some(token.as_ref()))));
+        assert!(
+            envs.contains(&("FREEFALL_OWNER_TOKEN".as_ref(), None)),
+            "never a stale one"
+        );
     }
 
     #[test]
@@ -416,6 +503,49 @@ mod tests {
         let mut cmd = Command::new("sh");
         cmd.args(["-c", script]);
         cmd
+    }
+
+    #[test]
+    fn a_pipe_that_breaks_keeps_the_start_of_the_last_line() {
+        struct Broken(&'static [u8]);
+        impl Read for Broken {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                match self.0.read(buf)? {
+                    0 => Err(std::io::ErrorKind::BrokenPipe.into()),
+                    n => Ok(n),
+                }
+            }
+        }
+        let output = Arc::new(Mutex::new(Vec::new()));
+        read_lines(Broken(b"note: ready\nerror: no mem"), output.clone())
+            .join()
+            .unwrap();
+        assert_eq!(*output.lock().unwrap(), ["note: ready", "error: no mem"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stdin_stays_open_after_the_token_line() {
+        // The brain exits when its stdin closes, so the pipe must outlive the
+        // token. This stand-in exits then too, and first cleans up.
+        let addr = free_addr();
+        let marker = std::env::temp_dir().join(format!("freefall-clean-win-{}-{}", std::process::id(), addr.port()));
+        let script = format!(
+            "exec python3 -c 'import socket, sys; print(\"note: token\", sys.stdin.readline().strip(), flush=True); \
+             s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); \
+             s.bind((\"127.0.0.1\", {})); s.listen(); sys.stdin.read(); open(\"{}\", \"w\").close()'",
+            addr.port(),
+            marker.display()
+        );
+        let token = "a".repeat(64);
+        let mut brain =
+            StartedBrain::start_with_token(sh(&script), addr, Duration::from_secs(20), Some(&token)).unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(brain.exited(), None, "stdin closed while the run was on");
+        assert!(brain.printed().contains(&format!("note: token {token}")));
+        drop(brain);
+        assert!(marker.is_file(), "the brain was killed before it could clean up");
+        let _ = std::fs::remove_file(&marker);
     }
 
     #[cfg(unix)]

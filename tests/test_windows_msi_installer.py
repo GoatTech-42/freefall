@@ -189,8 +189,8 @@ def test_freefall_brain_works_by_name_from_path():
     brain = (PKG / "freefall-brain.py").read_text(encoding="utf-8")
     assert brain.isascii() and brain.startswith("#!python\n"), "pip wraps only a #!python script"
     # The brain's serve command, with every argument (--port and the like) as typed.
-    assert 'sys.exit(main(["serve", *sys.argv[1:]]))' in brain
-    assert "from freefall.cli import main" in brain
+    assert 'sys.exit(entry(["serve", *sys.argv[1:]]))' in brain
+    assert "from freefall.cli import entry" in brain
     for needle in (
         '"bin\\freefall-brain.exe"',
         '@("freefall-brain.cmd", "bin\\freefall-brain.cmd", "bin\\freefall.cmd")',
@@ -231,7 +231,7 @@ def test_the_launcher_starts_the_brain_once_and_runs_tasks_in_dry_run():
     assert 'start "Freefall brain" /min "%HERE%bin\\freefall-brain.exe" --only-named-hosted' in body
     # A typed task stays text: delayed expansion, quotes dropped, one argument.
     assert "setlocal EnableDelayedExpansion" in body and 'set "TASK=!TASK:"=!"' in body
-    assert '"!CLIENT!" --text "!TASK!"' in body
+    assert '"!CLIENT!" --seconds 180 --text "!TASK!"' in body
     assert "--mode" not in body, "the Start menu entry runs in the client's default mode, dry-run"
 
 
@@ -404,7 +404,7 @@ def test_freefall_on_path_is_pips_launcher_and_cmd_never_parses_its_arguments():
     assert 'foreach ($Command in @("freefall.exe", "freefall-brain.exe"))' in SCRIPT, "the build runs both once"
     assert '& (Join-Path $Stage "bin\\$Command") --help' in SCRIPT
     assert LAUNCHER_TOOL.isascii()
-    assert 'DEFAULT_ENTRY = "freefall = freefall.cli:main"' in LAUNCHER_TOOL
+    assert 'DEFAULT_ENTRY = "freefall = freefall.cli:entry"' in LAUNCHER_TOOL
     assert 'DEFAULT_PYTHON = "..\\\\brain\\\\python\\\\python.exe"' in LAUNCHER_TOOL
     assert "maker.executable = '\"<launcher_dir>\\\\' + args.python + '\" -I -B'" in LAUNCHER_TOOL
     assert "from pip._vendor.distlib.scripts import ScriptMaker" in LAUNCHER_TOOL

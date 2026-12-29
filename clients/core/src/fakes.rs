@@ -24,6 +24,8 @@ pub struct FakeCapture {
     /// The owner the next frames report (Private mode). None = full screen.
     pub owner: Option<TargetBinding>,
     pub grabs: Rc<RefCell<u32>>,
+    /// Every grab fails with this error while it is set (a device reset).
+    pub grab_fail: Rc<RefCell<Option<String>>>,
     /// Windows the fake reports as password managers (global points).
     pub password_managers: Rc<RefCell<Vec<[f64; 4]>>>,
     /// The target pid each password manager read was scoped to.
@@ -55,6 +57,7 @@ impl FakeCapture {
             windows: Rc::default(),
             owner: None,
             grabs: Rc::new(RefCell::new(0)),
+            grab_fail: Rc::default(),
             password_managers: Rc::default(),
             password_manager_targets: Rc::default(),
             plans: Rc::default(),
@@ -96,6 +99,9 @@ impl Capture for FakeCapture {
     }
     fn grab(&mut self, _display: u32, plan: &CapturePlan) -> Result<Frame, String> {
         *self.grabs.borrow_mut() += 1;
+        if let Some(e) = self.grab_fail.borrow().clone() {
+            return Err(e);
+        }
         self.plans.borrow_mut().push(plan.clone());
         let opened: Vec<[f64; 4]> = self.opens_during_grab.borrow_mut().drain(..).collect();
         self.password_managers.borrow_mut().extend(opened);
@@ -237,6 +243,7 @@ impl ProcessProbe for FakeProbe {
 pub struct FakeHandles {
     pub windows: Rc<RefCell<Vec<WindowInfo>>>,
     pub grabs: Rc<RefCell<u32>>,
+    pub grab_fail: Rc<RefCell<Option<String>>>,
     pub tree: Rc<RefCell<Vec<AxNode>>>,
     pub acted: Rc<RefCell<Vec<(String, AxAction)>>>,
     pub ax_reads: Rc<RefCell<Vec<TargetBinding>>>,
@@ -275,6 +282,7 @@ pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
     let handles = FakeHandles {
         windows: capture.windows.clone(),
         grabs: capture.grabs.clone(),
+        grab_fail: capture.grab_fail.clone(),
         tree: ax.tree.clone(),
         acted: ax.acted.clone(),
         ax_reads: ax.reads.clone(),

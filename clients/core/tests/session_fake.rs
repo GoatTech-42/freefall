@@ -2001,3 +2001,186 @@ fn non_focusing_element_actions_keep_password_focus_until_another_element_is_foc
     assert_eq!(r[1]["ok"], json!(true), "{r:?}");
     assert!(h.posted.borrow().len() > before, "typed into User field");
 }
+
+/// Hands out `events` once, as soon as `read` says the slow read ran.
+fn after(read: impl Fn() -> bool + 'static, events: Vec<UserEvent>) -> Box<dyn FnMut() -> Vec<UserEvent>> {
+    let mut events = Some(events);
+    Box::new(move || {
+        if read() {
+            events.take().unwrap_or_default()
+        } else {
+            Vec::new()
+        }
+    })
+}
+
+fn esc_after(read: impl Fn() -> bool + 'static) -> Box<dyn FnMut() -> Vec<UserEvent>> {
+    after(read, vec![esc(1.0), esc(1.2)])
+}
+
+#[test]
+fn a_stop_during_a_screen_read_sends_nothing_of_it() {
+    // Esc twice while the frame is grabbed: the frame stays here.
+    let (mut c, mut brain, h) = session(Mode::DryRun, true);
+    h.tree.borrow_mut().push(button("Send", [40, 50, 100, 40], true));
+    let grabs = h.grabs.clone();
+    c.set_user_monitor(esc_after(move || *grabs.borrow() == 1));
+    assert!(!c.capture_once().unwrap(), "no frame was sent");
+    assert!(c.stopped());
+    assert_eq!(brain.expect("computer.input.nack")["scope"], json!("escape"));
+    assert!(brain.idle(), "neither the frame nor the controls");
+    assert!(h.ax_reads.borrow().is_empty(), "the controls are not read any more");
+    c.send_text("open the menu").unwrap();
+    assert!(brain.idle(), "a request after the stop would start a task");
+
+    // While the controls are read: they stay here.
+    let (mut c, mut brain, h) = session(Mode::DryRun, true);
+    h.tree.borrow_mut().push(button("Send", [40, 50, 100, 40], true));
+    let reads = h.ax_reads.clone();
+    c.set_user_monitor(esc_after(move || reads.borrow().len() == 1));
+    c.capture_once().unwrap();
+    assert!(c.stopped());
+    brain.expect("media");
+    brain.expect("media.frame.meta");
+    assert_eq!(brain.expect("computer.input.nack")["scope"], json!("escape"));
+    assert!(brain.idle(), "no controls after the stop");
+
+    // While the brain's own question about the controls is answered.
+    let (mut c, mut brain, h) = session(Mode::DryRun, true);
+    h.tree.borrow_mut().push(button("Send", [40, 50, 100, 40], true));
+    assert!(c.capture_once().unwrap());
+    for kind in ["media", "media.frame.meta", "ax.elements"] {
+        brain.expect(kind);
+    }
+    let reads = h.ax_reads.clone();
+    c.set_user_monitor(esc_after(move || reads.borrow().len() == 2));
+    brain.say("ax.query", json!({"query_id": "q1", "query": "elements"}));
+    c.pump(T).unwrap();
+    assert!(c.stopped());
+    assert_eq!(brain.expect("computer.input.nack")["scope"], json!("escape"));
+    assert!(brain.idle(), "no answer after the stop");
+}
+
+#[test]
+fn a_takeover_during_the_grab_drops_the_frame_from_before_it() {
+    // The brain takes a frame that follows the notice as a newer screen.
+    let (mut c, mut brain, h) = drive_session();
+    brain.say(
+        "computer.commands",
+        json!({"cmds": [cmd("c1", "wait 5000"), cmd("c2", "press a")]}),
+    );
+    c.pump(T).unwrap();
+    let before = *h.grabs.borrow();
+    let grabs = h.grabs.clone();
+    c.set_user_monitor(after(move || *grabs.borrow() > before, vec![CLICK]));
+    assert!(!c.capture_once().unwrap(), "the frame from before the click is dropped");
+    assert!(!c.stopped());
+    let nack = brain.expect("computer.input.nack");
+    assert_eq!(
+        (&nack["scope"], &nack["cmd_ids"]),
+        (&json!("user-input"), &json!(["c1", "c2"]))
+    );
+    brain.expect("computer.command.results"); // both refused
+    assert!(brain.idle(), "no frame follows the notice");
+    assert!(c.capture_once().unwrap(), "the next frame is sent");
+    brain.expect("media");
+}
+
+#[test]
+fn other_input_during_a_screen_read_still_sends_it() {
+    // One Esc, or a click while nothing runs, is not a stop.
+    for event in [esc(1.0), CLICK] {
+        let (mut c, mut brain, h) = session(Mode::DryRun, true);
+        h.tree.borrow_mut().push(button("Send", [40, 50, 100, 40], true));
+        c.set_user_monitor(monitor(vec![vec![event], vec![]]));
+        assert!(c.capture_once().unwrap());
+        assert!(!c.stopped());
+        for kind in ["media", "media.frame.meta", "ax.elements"] {
+            brain.expect(kind);
+        }
+        assert!(brain.idle());
+    }
+}
+
+#[test]
+fn a_failed_grab_is_tried_again_and_thirty_in_a_row_end_the_run() {
+    let (mut c, mut brain, h) = session(Mode::DryRun, true);
+    let lost = || Some("capture: the device was reset".to_string());
+    *h.grab_fail.borrow_mut() = lost();
+    for n in 1..30 {
+        assert!(!c.capture_once().unwrap(), "failure {n} is tried again");
+    }
+    assert!(brain.idle(), "no frame and no table");
+    *h.grab_fail.borrow_mut() = None;
+    assert!(c.capture_once().unwrap(), "one good frame starts the count again");
+    *h.grab_fail.borrow_mut() = lost();
+    for _ in 1..30 {
+        assert!(!c.capture_once().unwrap());
+    }
+    assert_eq!(
+        c.capture_once().unwrap_err(),
+        "capture failed 30 times in a row: capture: the device was reset"
+    );
+    assert!(c.log.contains(&"no frame: capture: the device was reset".to_string()));
+}
+
+#[test]
+fn an_event_the_client_cannot_read_is_dropped_and_not_quoted() {
+    let (mut c, mut brain, _h) = session(Mode::DryRun, false);
+    brain.say("computer.commands", json!({"cmds": "type \"hunter2\""}));
+    assert!(c.pump(T).unwrap().is_none());
+    brain.0.send_text("hunter2".into()).unwrap();
+    assert!(c.pump(T).unwrap().is_none());
+    assert_eq!(c.log, ["bad event: computer.commands", "bad event: not a message"]);
+    brain.say("say", json!({"text": "still here"}));
+    assert!(matches!(c.pump(T).unwrap(), Some(BrainEvent::Say(_))));
+}
+
+#[test]
+fn a_failed_control_read_keeps_the_run_and_clears_the_old_table() {
+    let (mut c, mut brain, h) = session(Mode::DryRun, true);
+    let field = AxNode {
+        role: "edit".into(),
+        focused: true,
+        ..button("Name", [40, 50, 100, 40], true)
+    };
+    h.tree.borrow_mut().push(field);
+    assert!(c.capture_once().unwrap());
+    brain.expect("media");
+    brain.expect("media.frame.meta");
+    assert!(!brain.expect("client.state")["ax_focus"].is_null());
+    assert_eq!(brain.expect("ax.elements")["elements"][0]["title"], json!("Name"));
+
+    *h.ax_fail.borrow_mut() = Some("uia: no answer".into());
+    assert!(c.capture_once().unwrap(), "the frame still goes out");
+    brain.expect("media");
+    brain.expect("media.frame.meta");
+    let state = brain.expect("client.state");
+    assert!(
+        state["ax_focus"].is_null(),
+        "where the focus is now is unknown: {state}"
+    );
+    let table = brain.expect("ax.elements");
+    assert_eq!(table["elements"], json!([]), "{table}");
+    assert_eq!(
+        table["truncated"],
+        json!(true),
+        "not a proof of an empty window: {table}"
+    );
+    assert!(c.log.contains(&"no table: uia: no answer".to_string()));
+
+    // The brain's own question gets an answer without controls.
+    brain.say("ax.query", json!({"query_id": "q1", "query": "elements"}));
+    c.pump(T).unwrap();
+    assert_eq!(brain.expect("ax.result")["elements"], json!([]));
+    assert!(c.log.contains(&"no elements: uia: no answer".to_string()));
+
+    // The same controls again go out in full, not as `unchanged`.
+    *h.ax_fail.borrow_mut() = None;
+    assert!(c.capture_once().unwrap());
+    brain.expect("media");
+    brain.expect("media.frame.meta");
+    brain.expect("client.state");
+    let table = brain.expect("ax.elements");
+    assert_eq!(table["elements"][0]["title"], json!("Name"), "{table}");
+}

@@ -148,6 +148,9 @@ impl Accessibility for RecordingAx {
         self.trees.borrow_mut().push(t.clone());
         Ok(t)
     }
+    fn cut_short(&self) -> bool {
+        self.inner.cut_short()
+    }
     fn act(&mut self, target: TargetBinding, element: &AxElement, action: &AxAction) -> Result<&'static str, String> {
         self.inner.act(target, element, action)
     }

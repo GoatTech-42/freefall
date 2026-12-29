@@ -303,7 +303,8 @@ pub struct UiaElement {
     /// Among the first MAX_NODES elements the read looked at: what the read
     /// kept before out-of-view elements were left out (`AxNode::first_read`).
     pub first_read: bool,
-    /// The top-level window this tree was read from, set on its root only.
+    /// The top-level window this tree was read from (0 unknown), set on its
+    /// root only.
     pub top_window: isize,
     pub children: Vec<UiaElement>,
 }
@@ -340,7 +341,8 @@ pub struct Budget {
 }
 
 impl Budget {
-    fn spent(&self) -> bool {
+    /// The read is over, whatever is left: after it, the list is not complete.
+    pub fn spent(&self) -> bool {
         self.kept >= MAX_NODES || self.seen >= MAX_SEEN
     }
 }
@@ -492,6 +494,7 @@ pub fn to_ax(e: &UiaElement, start_time: &dyn Fn(u32) -> Option<u64>) -> AxNode 
         dialog: !e.is_password && is_dialog(e),
         offscreen: e.offscreen,
         first_read: e.first_read,
+        window: (e.top_window != 0).then_some(e.top_window as i64),
         children: if e.is_password {
             Vec::new()
         } else {
@@ -576,7 +579,10 @@ pub fn locate<'a>(
             .filter(|c| !is_file_column(e, c))
             .find_map(|c| walk(c, el, start_time, target))
     }
-    roots.iter().find_map(|r| walk(r, el, start_time, target))
+    // Only in the window the line was planned for: a second window of the
+    // app can hold the same button in the same place.
+    let there = |r: &&UiaElement| r.top_window == 0 || el.window.is_none_or(|w| w == r.top_window as i64);
+    roots.iter().filter(there).find_map(|r| walk(r, el, start_time, target))
 }
 
 /// A Windows Forms push button, by window class. It answers UI Automation only
@@ -1184,6 +1190,22 @@ mod tests {
         let pw = table.iter().find(|e| e.role == "password").unwrap();
         assert_eq!(pw.title, None);
         assert_eq!(locate(std::slice::from_ref(&window), pw, &start, me).unwrap().handle, 3);
+    }
+
+    #[test]
+    fn locate_stays_in_the_window_the_element_was_read_from() {
+        // Two windows of the app with the same button in the same place.
+        let (mut front, me) = fixture();
+        let mut back = front.clone();
+        (front.top_window, back.top_window) = (0x10, 0x20);
+        back.children[2].handle = 9;
+        let start = |pid: u32| (pid == 10).then_some(99);
+        let (table, _) = element_table(&[to_ax(&back, &start)], me, [400, 300]);
+        let button = table.iter().find(|e| e.role == "button").unwrap();
+        assert_eq!(button.window, Some(0x20));
+        let both = [front, back];
+        assert_eq!(locate(&both, button, &start, me).unwrap().handle, 9);
+        assert!(locate(&both[..1], button, &start, me).is_none(), "its window closed");
     }
 
     #[test]

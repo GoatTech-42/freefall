@@ -17,6 +17,7 @@ from freefall.elements import ElementStore, ElementTable, parse_table
 from freefall.providers.fake import FakeProvider
 from freefall.safety.gate import SafetyGate
 from freefall.server import Hub
+from freefall.server.dispatch import STALE_NUMBERS
 from freefall.server.session import ACTION_TIMES_KEPT
 from freefall.types import Frame
 
@@ -446,6 +447,36 @@ def test_stale_element_result_replans_on_a_newer_frame(monkeypatch):
             await until(ws, "task.updated", state="done")
             # The replanned turn saw the stale_target feedback.
             assert "stale_target" in planner.calls[1]["messages"][1].content
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("platform", ["windows", "linux"])
+def test_a_number_that_is_stale_twice_is_to_be_clicked_by_its_position(monkeypatch, platform):
+    """What surrounds a control can change again each time the planner has answered.
+    Linux takes no click in the background, so nothing sends the planner there."""
+    as_brain_host(monkeypatch, platform)
+    planner = FakeProvider(script=["press #2\n"] * 3 + ['done "kept"'])
+    monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: planner)
+
+    async def run():
+        async with client(decider="fake", platform=platform) as (ws, s):
+            await send(ws, "ax.elements", **payload(FIELD, SEARCH))
+            await asyncio.sleep(0.05)
+            await send(ws, "input.text.append", text="press search")
+            for i in range(3):
+                c = (await until(ws, "computer.commands"))["cmds"][0]
+                assert c["line"] == "press #2"
+                result = dict(cmd_id=c["cmd_id"], at=1, ok=i == 2)
+                if i < 2:
+                    result["error"] = "stale_target"
+                await send(ws, "computer.command.results", results=[result])
+                await ws.send(frame(18 + i, ["red", "blue", "green"][i]))
+            c = (await until(ws, "computer.commands"))["cmds"][0]
+            await send(ws, "computer.command.results", results=[dict(cmd_id=c["cmd_id"], at=1, ok=True)])
+            await until(ws, "task.updated", state="done")
+        told = [STALE_NUMBERS in call["messages"][-1].content for call in planner.calls]
+        assert told[:3] == [False, False, platform == "windows"]
 
     asyncio.run(run())
 

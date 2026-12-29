@@ -31,6 +31,7 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO};
+use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::System::WinRT::Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess};
@@ -151,6 +152,9 @@ struct Stream {
     last: Option<Bgra>,
     /// The running capture has sent no frame yet.
     waiting: bool,
+    /// How old the frame was that this read took. None when nothing new had
+    /// come: an unchanged screen still looks like the last frame now.
+    age: Option<Duration>,
     /// The content size the capture was last started again for.
     regrown: Option<SizeInt32>,
 }
@@ -167,6 +171,7 @@ impl Stream {
             size,
             last: None,
             waiting: true,
+            age: None,
             regrown: None,
         })
     }
@@ -210,6 +215,7 @@ impl Stream {
     /// `last` holds a frame of the running capture. On an error the stream
     /// is not to be used again (`WinCapture::latest` drops it).
     fn update(&mut self, d3d: &D3d) -> Result<(), String> {
+        self.age = None;
         let mut deadline = Instant::now()
             + if self.last.is_none() {
                 FIRST_FRAME_WAIT
@@ -219,12 +225,14 @@ impl Stream {
         loop {
             if let Some(f) = self.take() {
                 let read = Self::read(d3d, &f);
+                let drawn = f.SystemRelativeTime().map(|t| t.Duration).ok();
                 let _ = f.Close(); // hands the buffer back to the pool
                 // A minimized window can send a frame with no pixels: the last
                 // frame with pixels stands, and no buffers are made for it.
                 if let Some((img, content)) = read? {
                     self.last = Some(img);
                     self.waiting = false;
+                    self.age = drawn.zip(ticks_now()).map(|(drawn, now)| frame::age(drawn, now));
                     let cut_off = frame::cut_off([content.Width, content.Height], [self.size.Width, self.size.Height]);
                     if cut_off && self.regrown != Some(content) {
                         // The window or monitor grew past the buffers, so this
@@ -440,15 +448,32 @@ impl WinCapture {
         self.latest(hwnd).map_err(|e| annotate_runtime_error(e, private))
     }
 
-    fn encode(&self, img: Bgra, owner: Option<TargetBinding>) -> Result<Frame, String> {
+    /// The oldest of the frames this grab took from these streams.
+    fn age(&self, keys: &[isize]) -> Option<Duration> {
+        keys.iter().filter_map(|k| self.streams.get(k)?.age).max()
+    }
+
+    fn encode(&self, img: Bgra, owner: Option<TargetBinding>, age: Option<Duration>) -> Result<Frame, String> {
         let img = frame::fit(img, frame::MAX_EDGE);
         Ok(Frame {
             jpeg: self.jpeg.encode(&img)?,
             width: img.width,
             height: img.height,
             owner,
+            age,
         })
     }
+}
+
+/// The clock of `SystemRelativeTime` now, in its ticks of 100 ns.
+fn ticks_now() -> Option<i64> {
+    let (mut count, mut per_second) = (0i64, 0i64);
+    // SAFETY: plain out-parameter calls.
+    unsafe {
+        QueryPerformanceCounter(&mut count).ok()?;
+        QueryPerformanceFrequency(&mut per_second).ok()?;
+    }
+    frame::ticks(count, per_second)
 }
 
 fn annotate_runtime_error(err: String, private: bool) -> String {
@@ -511,7 +536,8 @@ impl Capture for WinCapture {
             let mut img = frame::crop(img, [rect[0] as f64, rect[1] as f64], plan.region)?;
             let hide = plan.hidden_after_grab(|| probe::password_manager_windows_for(plan.target_pid));
             black_out(&mut img.data, img.width, img.height, 4, plan.region, &hide);
-            return self.encode(img, None);
+            let age = self.age(&[-(display as isize)]);
+            return self.encode(img, None, age);
         };
         // Private mode: only the bound instance's own windows, each from its
         // own capture item. Anything missing fails closed.
@@ -594,7 +620,8 @@ impl Capture for WinCapture {
         let mut img = frame::composite_windows(plan.region, &wanted, &read);
         let hide = plan.hidden_after_grab(|| probe::password_manager_windows_for(plan.target_pid));
         black_out(&mut img.data, img.width, img.height, 4, plan.region, &hide);
-        self.encode(img, Some(target))
+        let age = self.age(&hwnds);
+        self.encode(img, Some(target), age)
     }
 
     fn password_manager_windows(&self) -> Vec<[f64; 4]> {

@@ -333,6 +333,10 @@ pub struct AxElement {
     /// safety gate; omitted outside a dialog.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dialog: Option<String>,
+    /// The top-level window it is in, known to the client that read it only:
+    /// a numbered line stays in the window it was planned for.
+    #[serde(skip)]
+    pub window: Option<i64>,
     pub x: i64,
     pub y: i64,
     pub w: i64,
@@ -504,6 +508,9 @@ pub struct TaskUpdated {
     pub task_id: Value,
     pub state: String,
     pub title: String,
+    /// What the model noted about it: a list of texts, or one text.
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub notes: Value,
     /// "user" for a task the user started, "model" for one the model added.
     /// Missing from older brains.
     #[serde(default, skip_serializing_if = "Option::is_none")]

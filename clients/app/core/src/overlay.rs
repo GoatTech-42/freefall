@@ -197,6 +197,7 @@ mod tests {
         m.apply(&UiEvent::Task {
             state: "done".into(),
             title: "t".into(),
+            note: None,
         });
         assert_eq!(m.state, CompanionState::Done);
         m.begin_task();

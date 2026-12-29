@@ -179,7 +179,13 @@ def test_drive_recovers_only_from_open_not_found():
         assert recoverable(code, "drive") is None, code
     # Nothing was typed (public #1368): the planner gets the field hint again.
     # Nothing was clicked (text inside a control): it presses the control.
-    assert DRIVE_RETRYABLE == {"input_not_focused", "read_only_field", "inside_control", "not_selected"}
+    assert DRIVE_RETRYABLE == {
+        "input_not_focused",
+        "read_only_field",
+        "inside_control",
+        "not_selected",
+        "ambiguous_element",
+    }
     assert recoverable("input_not_focused: x", "drive") == RECOVERY_HINTS["input_not_focused"]
     assert recoverable('inside_control: link "Buy now"', "drive") == RECOVERY_HINTS["inside_control"]
     for error in ("open_failed", "stale_target", "deny", "", None):
@@ -613,3 +619,10 @@ def test_a_routine_step_refused_as_not_found_keeps_the_link_block_after_the_hand
     assert calls == 1, "the hand-off ran the planner"
     assert done["state"] == "stopped", done
     assert lines == ['type #1 "Jev"'], "the link never went out"
+
+
+@pytest.mark.parametrize("mode", ["background", "drive"])
+def test_two_controls_that_look_the_same_lead_to_a_click_not_to_the_end(mode):
+    # The client names no control and pressed nothing: the planner points at one.
+    error = "ambiguous_element: more than one control here has this role, name and place"
+    assert "by its position" in recoverable(error, mode)

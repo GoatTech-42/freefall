@@ -78,6 +78,10 @@ pub enum UiEvent {
     Task {
         state: String,
         title: String,
+        /// The answer of a task that ended without saying it (the note of its
+        /// last step). None when it was said, or there is none.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
     },
     /// Esc twice (or the OS stop): everything ends, drawings go.
     Stopped,
@@ -175,6 +179,7 @@ mod tests {
                 UiEvent::Task {
                     state: "done".into(),
                     title: "t".into(),
+                    note: None,
                 },
                 CompanionState::Done,
             ),

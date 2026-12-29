@@ -185,6 +185,9 @@ pub struct WinAx {
     /// The app stopped answering during this read: no more live questions,
     /// each would wait for the whole time limit.
     silent: bool,
+    /// The last read left something out: it ended at its bounds
+    /// (`uia::Budget`), or the app stopped answering.
+    cut_short: bool,
 }
 
 impl WinAx {
@@ -212,6 +215,7 @@ impl WinAx {
                 last: Vec::new(),
                 task,
                 silent: false,
+                cut_short: false,
             })
         }
     }
@@ -480,6 +484,7 @@ impl Accessibility for WinAx {
         // Only the target's own top-level windows: no other process is read.
         // File Explorer's desktop and taskbars are left out (winlist::ax_windows).
         let mut budget = uia::Budget::default();
+        let mut unread = false;
         // Keys in Background go to the target's focus window even while
         // another app is in front (UIA then reports no keyboard focus).
         let focus = input::focus_window(target, &input::task(&self.task))
@@ -508,6 +513,7 @@ impl Accessibility for WinAx {
                     let mut e = uia::unread_window(hwnd, pid, at.map(|v| v.round() as i64));
                     map_rects(&mut e, region, frame);
                     self.last.push(e);
+                    unread = true;
                     continue;
                 }
                 Err(_) => continue, // closed between the list and the read
@@ -520,11 +526,16 @@ impl Accessibility for WinAx {
                 self.last.push(e);
             }
         }
+        self.cut_short = budget.spent() || self.silent || unread;
         for e in &mut self.last {
             uia::mark_focus_window(e, focus);
         }
         let start = probe::memo_start_time();
         Ok(self.last.iter().map(|e| uia::to_ax(e, &start)).collect())
+    }
+
+    fn cut_short(&self) -> bool {
+        self.cut_short
     }
 
     fn act(&mut self, target: TargetBinding, element: &AxElement, action: &AxAction) -> Result<&'static str, String> {

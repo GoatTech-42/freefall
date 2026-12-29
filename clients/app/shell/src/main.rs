@@ -70,6 +70,8 @@ pub(crate) struct App {
     cancelled: AtomicU64,
     /// One settings change at a time: each one reads, merges and writes.
     pub(crate) changing: Mutex<()>,
+    /// A task runs: Freefall's windows are out of every screen capture.
+    unseen: AtomicBool,
     /// The confirm pill is open, and the window it took the keyboard from.
     pill: Mutex<Option<Option<isize>>>,
     /// When the popover last lost the focus (a click on the tray icon takes it).
@@ -166,6 +168,8 @@ struct Sink {
 
 impl EventSink for Sink {
     fn task_changed(&self, task: &TaskInfo) {
+        // Before the first picture is taken, and off again however the task ends.
+        task_runs(&self.app, task.state == TaskState::Running);
         self.history.record(task);
         let _ = self.app.emit_to(POPOVER, "task-changed", task);
         if task.state == TaskState::Failed && task.error.as_deref().is_some_and(lost_brain) {
@@ -224,6 +228,24 @@ impl EventSink for Sink {
             });
         }
     }
+}
+
+/// While a task runs, Freefall's own windows stay out of the picture the model
+/// gets. Only then: the user can record and capture them at any other time.
+/// Windows keeps them out of every other program's capture too, until the end.
+fn task_runs(app: &AppHandle, running: bool) {
+    let state = app.state::<Arc<App>>();
+    if state.unseen.swap(running, Ordering::SeqCst) == running {
+        return;
+    }
+    let handle = app.clone();
+    on_main(app, move || {
+        for label in [POPOVER, OVERLAY, PILL] {
+            if let Some(w) = handle.get_webview_window(label) {
+                let _ = w.set_content_protected(running);
+            }
+        }
+    });
 }
 
 /// Run `f` on the main thread, where window changes are done when it returns.
@@ -747,6 +769,7 @@ fn main() {
                 foreign_brain: AtomicBool::new(false),
                 cancelled: AtomicU64::new(0),
                 changing: Mutex::new(()),
+                unseen: AtomicBool::new(false),
                 pill: Mutex::new(None),
                 blurred: Mutex::new(None),
             });

@@ -365,7 +365,12 @@ impl Bridge {
     }
 
     fn run(&self, id: u64, text: Option<String>, mode: Mode, private: Option<String>, stop: Arc<AtomicBool>) {
-        let result = self.run_session(id, text.as_deref(), mode, private.as_deref(), &stop);
+        // A crash in here is a failed task too: everything that waits for its
+        // end (Stop, the next request, the windows kept out of the picture) goes on.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.run_session(id, text.as_deref(), mode, private.as_deref(), &stop)
+        }))
+        .unwrap_or_else(|_| Err("Freefall ran into a problem of its own and ended the task".into()));
         let stopped = stop.load(Ordering::SeqCst);
         self.update(id, |t| match (&result, stopped) {
             (_, true) => t.state = TaskState::Stopped,
@@ -725,6 +730,40 @@ mod tests {
         assert!(rec.0.lock().unwrap().len() >= 2, "started and finished events");
         // The slot is free again.
         assert!(b.ask("again", "guide", None).is_ok());
+    }
+
+    #[test]
+    fn a_crash_ends_the_task_like_any_other_failure() {
+        struct Crash;
+        impl BackendFactory for Crash {
+            fn client_name(&self) -> String {
+                "crash/1".into()
+            }
+            fn label(&self) -> &'static str {
+                "fake"
+            }
+            fn build(&self, _: Mode, _: Option<&str>) -> Result<crate::os::Prepared, String> {
+                panic!("a backend that crashes (expected in this test)")
+            }
+            fn list_apps(&self) -> Result<Vec<AppEntry>, String> {
+                Ok(vec![])
+            }
+        }
+        let rec = Arc::new(Rec::default());
+        let cfg = BridgeConfig {
+            brain_url: "ws://127.0.0.1:1/v1/session".into(),
+            seconds: 5,
+        };
+        let b = Bridge::new(cfg, Arc::new(Crash), rec.clone());
+        let id = b.ask("hello", "dry-run", None).unwrap();
+        assert_eq!(wait_not_running(&b, id).state, TaskState::Failed);
+        let last = rec.0.lock().unwrap().last().unwrap().state;
+        assert_eq!(last, TaskState::Failed, "the window hears of the end");
+        let end = std::time::Instant::now() + TEST_WAIT;
+        while b.busy() && std::time::Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(b.ask("again", "dry-run", None).is_ok(), "the slot is free again");
     }
 
     #[test]

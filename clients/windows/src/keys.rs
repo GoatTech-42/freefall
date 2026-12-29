@@ -458,6 +458,9 @@ pub fn drive(
     sleep: &mut dyn FnMut(u64),
     pause: &mut dyn FnMut(u64, &Held) -> Result<(), String>,
 ) -> Result<(), String> {
+    let stays = held.keys().to_vec();
+    let shortcut = shortcut_layout(layout, &stays);
+    let layout: &dyn Fn(char) -> Option<i16> = if in_shortcut(events, held) { &shortcut } else { layout };
     let (paced, gaps) = pace_typing(events);
     let events = &paced[..];
     let per_event: Vec<Vec<Record>> = events
@@ -513,6 +516,43 @@ pub fn drive(
         i = end;
     }
     Ok(())
+}
+
+/// Punctuation keys with one code on every keyboard: Windows calls 0xBB "for
+/// any country/region, the '+' key", and so on for the other three.
+fn same_on_every_layout(c: char) -> Option<i16> {
+    match c {
+        '=' | '+' => Some(0xBB),
+        ',' => Some(0xBC),
+        '-' => Some(0xBD),
+        '.' => Some(0xBE),
+        _ => None,
+    }
+}
+
+/// `layout` for a shortcut with Ctrl or Win, which means a key, not the
+/// character on it. Ctrl and "=" is zoom in on a German keyboard too, where
+/// typing "=" takes Shift and 0, and Ctrl and "-" is zoom out on a French one,
+/// where "-" is on the 6 key and Ctrl+6 goes to another tab. A sign that is
+/// already `held` went down by the plain layout, so it goes up by that one.
+fn shortcut_layout(layout: &dyn Fn(char) -> Option<i16>, held: &[String]) -> impl Fn(char) -> Option<i16> {
+    move |c| {
+        let plain = held.iter().any(|k| k.chars().eq([c]));
+        same_on_every_layout(c).filter(|_| !plain).or_else(|| layout(c))
+    }
+}
+
+/// One line presses a key and lets it go while Ctrl or Win, either side, is
+/// down. Not `hold` or `release`: a key that stays down goes up later by the
+/// plain layout (`release_records`), so it goes down by it too.
+fn in_shortcut(events: &[PlannedEvent], held: &Held) -> bool {
+    let pressed = events.iter().filter_map(|e| match e {
+        PlannedEvent::KeyDown { key } => virtual_key(key).ok(),
+        _ => None,
+    });
+    let mut down = held_vks(held).into_iter().map(Vk::Code).chain(pressed);
+    events.iter().any(|e| matches!(e, PlannedEvent::KeyUp { .. }))
+        && down.any(|vk| matches!(vk, Vk::Code(0xA2 | 0xA3 | 0x5B | 0x5C)))
 }
 
 /// The keyboard layout the keys still held went down with. They go up with
@@ -1499,6 +1539,94 @@ mod tests {
         let (r, typed) = run(false);
         assert!(r.unwrap_err().starts_with("off_target_window"));
         assert_eq!(typed, 2, "N and o; the check after o sees Start and stops the rest");
+    }
+
+    /// What VkKeyScanExW answers for these signs, from Windows' own layout
+    /// files: the low byte is the key, 0x01.. means with Shift.
+    fn keyboard(name: &'static str) -> impl Fn(char) -> Option<i16> {
+        move |c| {
+            Some(match (name, c) {
+                ("Czech", '+') => 0x0031,
+                ("German", '+') => 0x00BB,
+                (_, '+') => 0x01BB,
+                ("German", '=') => 0x0130,
+                (_, '=') => 0x00BB,
+                ("French", '-') => 0x0036,
+                (_, '-') => 0x00BD,
+                ("US", '/') => 0x00BF,
+                ("German", '/') => 0x0137,
+                _ => -1,
+            })
+        }
+    }
+
+    /// The key codes `line` sends in drive on that keyboard, down then up.
+    fn sent(line: &str, on: &'static str, held: &mut Held) -> Result<Vec<(u16, bool)>, String> {
+        use freefall_client_core::lines::parse;
+        use freefall_client_core::plan::{Mapping, plan};
+        let map = Mapping {
+            region: [0.0, 0.0, 100.0, 100.0],
+            frame: [100, 100],
+        };
+        let mut out = Vec::new();
+        drive(
+            &plan(&parse(line)?, &map)?,
+            SCREEN,
+            &keyboard(on),
+            held,
+            &mut |b| {
+                out.extend(b.iter().filter_map(|r| match r {
+                    Record::Key { vk, flags, .. } => Some((*vk, flags & KEYEVENTF_KEYUP == 0)),
+                    _ => None,
+                }));
+                b.len()
+            },
+            &mut |_| {},
+            &mut |_, _| Ok(()),
+        )?;
+        Ok(out)
+    }
+
+    #[test]
+    fn zoom_is_the_same_key_on_every_keyboard() {
+        for on in ["US", "German", "French", "Czech"] {
+            for (line, vk) in [
+                ("press control+=", 0xBB),
+                ("press control++", 0xBB),
+                ("press control+-", 0xBD),
+            ] {
+                let want = vec![(0xA2, true), (vk, true), (vk, false), (0xA2, false)];
+                assert_eq!(sent(line, on, &mut Held::default()), Ok(want), "{line} on {on}");
+            }
+        }
+        // With Ctrl held by an earlier line too, and the key itself is let go.
+        let mut held = Held::default();
+        sent("hold control", "French", &mut held).unwrap();
+        assert_eq!(
+            sent("press -", "French", &mut held),
+            Ok(vec![(0xBD, true), (0xBD, false)])
+        );
+        assert_eq!(held.names(), ["control"]);
+    }
+
+    #[test]
+    fn a_sign_outside_a_shortcut_is_still_the_one_on_the_keyboard() {
+        let none = || Held::default();
+        assert_eq!(
+            sent("press -", "French", &mut none()),
+            Ok(vec![(0x36, true), (0x36, false)])
+        );
+        assert!(sent("press =", "German", &mut none()).is_err(), "it needs Shift there");
+        assert!(sent("press alt+=", "German", &mut none()).is_err());
+        assert!(
+            sent("press ctrl+/", "German", &mut none()).is_err(),
+            "no one code for it"
+        );
+        // Held signs go down and up by the plain layout.
+        let mut held = none();
+        assert_eq!(sent("hold -", "French", &mut held), Ok(vec![(0x36, true)]));
+        sent("hold control", "French", &mut held).unwrap();
+        assert_eq!(sent("release -", "French", &mut held), Ok(vec![(0x36, false)]));
     }
 
     #[test]

@@ -322,7 +322,7 @@ pub async fn speech_remove(app: State<'_, Arc<App>>, model: String) -> Result<()
 // ---- History, app notes, update check, permissions, onboarding ----
 
 use freefall_app_core::brain_cli::{NotesAction, NotesAnswer};
-use freefall_app_core::chatgpt::{self, SignIn};
+use freefall_app_core::chatgpt::SignIn;
 use freefall_app_core::history::Entry;
 use freefall_app_core::onboarding::{Facts, Flow};
 use freefall_app_core::permissions::{self, Row};
@@ -373,15 +373,11 @@ pub fn permissions_check() -> Vec<Row> {
 }
 
 #[tauri::command]
-pub async fn chatgpt_check() -> Result<SignIn, String> {
-    tauri::async_runtime::spawn_blocking(|| {
-        let home = std::env::var("HOME")
-            .or_else(|_| std::env::var("USERPROFILE"))
-            .unwrap_or_default();
-        chatgpt::check(&home, std::env::var("PATH").ok().as_deref())
-    })
-    .await
-    .map_err(|e| e.to_string())
+pub async fn chatgpt_check(app: State<'_, Arc<App>>) -> Result<SignIn, String> {
+    let app = app.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || cli(&app)?.chatgpt_check())
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[derive(Serialize)]

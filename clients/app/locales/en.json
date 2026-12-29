@@ -89,7 +89,7 @@
   "chatgpt.chatgpt": "Codex CLI found, signed in with ChatGPT.",
   "chatgpt.api-key": "Codex is signed in with an API key, not a ChatGPT plan. Run codex login and pick ChatGPT.",
   "chatgpt.signed-out": "Codex CLI found but not signed in. Run codex login in a terminal.",
-  "chatgpt.unknown": "Codex CLI found; could not tell if it is signed in.",
+  "chatgpt.unknown": "Freefall could not tell whether Codex is signed in. Check again in a moment.",
   "chatgpt.explainer": "Plans with your ChatGPT plan through the Codex CLI you signed in with. No API key; Freefall only runs the CLI and never reads your Codex sign-in.",
   "chatgpt.checking": "Checking Codex…",
   "voice.talk_key": "Talk shortcut",

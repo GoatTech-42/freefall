@@ -89,7 +89,7 @@
   "chatgpt.chatgpt": "Codex CLI gevonden, aangemeld met ChatGPT.",
   "chatgpt.api-key": "Codex is aangemeld met een API-sleutel, niet met een ChatGPT-abonnement. Voer codex login uit en kies ChatGPT.",
   "chatgpt.signed-out": "Codex CLI gevonden maar niet aangemeld. Voer codex login uit in een terminal.",
-  "chatgpt.unknown": "Codex CLI gevonden; onbekend of je bent aangemeld.",
+  "chatgpt.unknown": "Freefall kon niet zien of Codex is aangemeld. Probeer het zo nog eens.",
   "chatgpt.explainer": "Plant met je ChatGPT-abonnement via de Codex CLI waarmee je bent aangemeld. Geen API-sleutel; Freefall draait alleen de CLI en leest je Codex-aanmelding nooit.",
   "chatgpt.checking": "Codex controleren…",
   "voice.talk_key": "Spreeksneltoets",

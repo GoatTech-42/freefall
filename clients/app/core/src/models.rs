@@ -104,10 +104,27 @@ pub fn spec(provider_id: &str, model: &str) -> Result<String, String> {
     let p = provider(provider_id).ok_or("unknown provider")?;
     let m = model.trim();
     let m = if m.is_empty() { p.default_model } else { m };
-    if m.len() > 100 || !m.chars().all(|c| c.is_ascii_alphanumeric() || "._:/@-".contains(c)) || m.starts_with('-') {
+    if !good_name(m) {
         return Err("bad model name".into());
     }
     Ok(format!("{}:{m}", p.vendor))
+}
+
+fn good_name(m: &str) -> bool {
+    !m.is_empty()
+        && m.len() <= 100
+        && m.chars().all(|c| c.is_ascii_alphanumeric() || "._:/@-".contains(c))
+        && !m.starts_with('-')
+}
+
+/// Most models a list in Settings shows.
+const MOST_MODELS: usize = 100;
+
+/// The names a list of models may offer: those [`spec`] takes.
+pub fn nameable(mut names: Vec<String>) -> Vec<String> {
+    names.retain(|m| good_name(m));
+    names.truncate(MOST_MODELS);
+    names
 }
 
 /// The mode a session really gets: the Demo model is a dry run or Guide only.

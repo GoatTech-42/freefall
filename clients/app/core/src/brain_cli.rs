@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+use crate::chatgpt::{self, SignIn};
 use crate::keys::Secret;
 use crate::models::SPEECH_MODELS;
 
@@ -105,11 +106,25 @@ impl BrainCli {
     }
 
     fn command(&self, args: &[&str]) -> Command {
+        let mut c = self.python(&["-m", "freefall.cli"]);
+        c.args(args);
+        c
+    }
+
+    /// The brain's Python. -I: isolated, as the brain itself; no keys are
+    /// handed to these commands.
+    fn python(&self, args: &[&str]) -> Command {
         let mut c = Command::new(&self.python);
-        // -I: isolated, as the brain itself; no keys are handed to these commands.
-        c.args(["-I", "-B", "-m", "freefall.cli"]).args(args);
+        c.args(["-I", "-B"]).args(args);
         for k in crate::keys::KEY_NAMES {
             c.env_remove(k);
+        }
+        // Never flash a console window, as for the brain itself.
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            c.creation_flags(CREATE_NO_WINDOW);
         }
         c
     }
@@ -122,8 +137,11 @@ impl BrainCli {
     /// [`BrainCli::run`] with one secret line on stdin: never an argument,
     /// which every process on this computer can list.
     fn run_with(&self, args: &[&str], secret: Option<&Secret>, timeout: Duration) -> Result<(i32, String), String> {
-        let mut child = self
-            .command(args)
+        self.finish(self.command(args), secret, timeout)
+    }
+
+    fn finish(&self, mut cmd: Command, secret: Option<&Secret>, timeout: Duration) -> Result<(i32, String), String> {
+        let mut child = cmd
             .stdin(if secret.is_some() {
                 Stdio::piped()
             } else {
@@ -250,6 +268,16 @@ impl BrainCli {
         }
         let (_, out) = self.run_with(&["key-check", "--provider", vendor], Some(key), Duration::from_secs(30))?;
         Ok(serde_json::from_str::<Answer>(out.trim()).map_or(KeyVerdict::Unreachable, |a| a.verdict))
+    }
+
+    /// Is the user's Codex CLI there and signed in with ChatGPT?
+    pub fn chatgpt_check(&self) -> Result<SignIn, String> {
+        let (_, out) = self.codex("status", Duration::from_secs(40))?;
+        Ok(chatgpt::sign_in(&out))
+    }
+
+    fn codex(&self, word: &str, timeout: Duration) -> Result<(i32, String), String> {
+        self.finish(self.python(&["-c", chatgpt::SCRIPT, word]), None, timeout)
     }
 
     /// `update check --json`: one JSON object, status "up-to-date", "available" or "error".
@@ -394,6 +422,24 @@ mod tests {
         );
         write("usage: freefall [-h]");
         assert_eq!(cli.key_check("openai", &key), Ok(KeyVerdict::Unreachable));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_brain_says_whether_the_chatgpt_plan_can_be_used() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = std::env::temp_dir().join(format!("ff-codex-ask-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        // It answers only the question asked with the brain's own rules.
+        let tool = d.join("python");
+        std::fs::write(
+            &tool,
+            "#!/bin/sh\n[ \"$1 $2 $3 $5\" = '-I -B -c status' ] && echo '\"chatgpt\"'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(BrainCli::new(&tool).chatgpt_check(), Ok(SignIn::Chatgpt));
         std::fs::remove_dir_all(&d).unwrap();
     }
 

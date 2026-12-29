@@ -43,7 +43,9 @@ programs, so the agent could see or type into the wrong one. Start a shell in
 a console window of its own (`conhost.exe powershell`) and name the shell.
 A Store app is found by its own executable (`Notepad`, `CalculatorApp`), not by
 ApplicationFrameHost, which draws every Store app's frame:
-`--private ApplicationFrameHost` is refused for that reason. When no window
+`--private ApplicationFrameHost` is refused for that reason. `--private
+explorer` shares folder windows only, never the desktop or the taskbar, and
+is refused while no folder is open. When no window
 matches, the error lists the visible windows it considered (title, executable
 file name, and why each did not count); titles can name your files, so edit
 them before sharing that list.

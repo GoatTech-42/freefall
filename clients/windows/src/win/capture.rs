@@ -505,7 +505,16 @@ impl Capture for WinCapture {
     }
 
     fn windows(&self) -> Vec<WindowInfo> {
-        probe::windows().into_iter().map(|(_, w)| w).collect()
+        let mut windows = probe::windows();
+        if let Some(target) = self.target {
+            // What the plan is made from is what a frame is made from: the
+            // desktop and the taskbars of File Explorer are not shared.
+            let shared = winlist::shared_windows(winlist::paint_order(&windows, target), |hwnd| {
+                probe::class_name(probe::hwnd(hwnd))
+            });
+            windows.retain(|(h, w)| w.owner != target || !w.on_screen || shared.iter().any(|(s, _)| s == h));
+        }
+        windows.into_iter().map(|(_, w)| w).collect()
     }
 
     fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Frame, String> {

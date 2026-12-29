@@ -92,15 +92,29 @@ pub const FOLDER_CLASSES: [&str; 2] = ["CabinetWClass", "ExploreWClass"];
 /// (hwnd, class) in the order given. File Explorer owns the desktop and the
 /// taskbars too; reading those returns the desktop icons instead of the open
 /// folder, so while the target has a folder window the shell's windows (and
-/// any window whose class could not be read) are left out. Without a folder
-/// window nothing changes, for File Explorer and every other app.
+/// any window whose class could not be read) are left out. The shell without
+/// a folder window (the user closed it) has nothing to share: the desktop was
+/// never chosen. Any other app keeps every window.
 pub fn ax_windows(windows: &[(isize, &str)]) -> Vec<isize> {
     let folder = windows.iter().any(|(_, class)| FOLDER_CLASSES.contains(class));
+    if !folder && windows.iter().any(|(_, class)| is_shell_window(class)) {
+        return Vec::new();
+    }
     windows
         .iter()
         .filter(|(_, class)| !folder || !(class.is_empty() || is_shell_window(class)))
         .map(|(h, _)| *h)
         .collect()
+}
+
+/// The process name of File Explorer, which is the Windows shell too.
+const EXPLORER: &str = "explorer";
+
+/// Private mode may bind this window's app through it. File Explorer counts
+/// only by a folder window: its other windows are the desktop, the taskbars
+/// and the shell's own panels, and "only explorer" is no yes to those.
+fn bindable(w: &RawWindow, image: &dyn Fn(u32) -> Option<String>) -> bool {
+    FOLDER_CLASSES.contains(&w.class.as_str()) || !image(owner(w).0).is_some_and(|p| exe_matches(&p, EXPLORER))
 }
 
 /// The target's windows a Private-mode frame is captured from, and whose top
@@ -519,7 +533,19 @@ pub fn find_target_in(
     if let Some(refused) = refusal(name) {
         return Err(refused);
     }
-    find_target(&window_infos(raws, start_time), name, image).map_err(|missing| {
+    let may_bind: Vec<RawWindow> = raws
+        .iter()
+        .filter(|w| w.visible && bindable(w, image))
+        .cloned()
+        .collect();
+    find_target(&window_infos(&may_bind, start_time), name, image).map_err(|missing| {
+        let missing = if exe_matches(name, EXPLORER) {
+            "File Explorer has no folder window on screen, and Private mode does not share the desktop or the \
+             taskbar. Open a folder, then try again"
+                .to_string()
+        } else {
+            missing
+        };
         let lines = considered(raws, start_time, image, title);
         if lines.is_empty() {
             return format!("{missing}. No visible window was found at all");
@@ -1507,7 +1533,7 @@ mod tests {
 
 #[cfg(test)]
 mod shell_tests {
-    use super::{ax_windows, is_shell_window, shared_windows};
+    use super::*;
 
     #[test]
     fn desktop_taskbar_and_desktop_window_classes_are_the_shell() {
@@ -1548,15 +1574,15 @@ mod shell_tests {
     }
 
     #[test]
-    fn without_a_folder_window_explorer_keeps_every_window() {
-        // Windows 11 explorer.exe also owns XAML helper windows; with no folder
-        // open, the desktop is still the thing to read, not a helper window.
+    fn without_a_folder_window_explorer_shares_nothing() {
+        // The user closed the folder: the desktop, the taskbar and the XAML
+        // helper windows explorer.exe also owns were never chosen.
         let no_folder = [
             (1, "Progman"),
             (2, "Shell_TrayWnd"),
             (3, "XamlExplorerHostIslandWindow"),
         ];
-        assert_eq!(ax_windows(&no_folder), vec![1, 2, 3]);
+        assert!(ax_windows(&no_folder).is_empty());
     }
 
     #[test]
@@ -1567,13 +1593,44 @@ mod shell_tests {
     }
 
     #[test]
-    fn other_apps_and_a_shell_only_target_are_unchanged() {
+    fn other_apps_are_unchanged() {
         let notepad = [(7, "Notepad"), (8, "#32770")];
         assert_eq!(ax_windows(&notepad), vec![7, 8]);
-        // Nothing but the desktop: still read it rather than nothing.
-        let desktop = [(1, "Progman"), (2, "Shell_TrayWnd")];
-        assert_eq!(ax_windows(&desktop), vec![1, 2]);
         assert!(ax_windows(&[]).is_empty());
+    }
+
+    #[test]
+    fn only_explorer_binds_a_folder_window_never_the_desktop_or_the_taskbar() {
+        let w = |hwnd, pid, class: &str| RawWindow {
+            hwnd,
+            pid,
+            visible: true,
+            bounds: [0, 0, 100, 100],
+            class: class.into(),
+            ..Default::default()
+        };
+        let image = |pid: u32| {
+            Some(match pid {
+                1 | 3 => r"C:\Windows\explorer.exe".to_string(),
+                _ => r"C:\Apps\notes.exe".to_string(),
+            })
+        };
+        let find = |raws: &[RawWindow], name: &str| {
+            find_target_in(raws, name, &|_| Some(5), &image, &|_| String::new()).map(|t| t.pid)
+        };
+        let shell = [w(1, 1, "Shell_TrayWnd"), w(2, 2, "Notes"), w(3, 1, "Progman")];
+        for name in ["explorer", "Explorer.exe", r"C:\Windows\explorer.exe"] {
+            let e = find(&shell, name).unwrap_err();
+            assert!(
+                e.contains("no folder window on screen") && e.contains("Open a folder"),
+                "{e}"
+            );
+        }
+        // Folder windows in a process of their own: that one, not the shell.
+        let folder = [shell.to_vec(), vec![w(4, 3, "CabinetWClass")]].concat();
+        assert_eq!(find(&folder, "explorer"), Ok(3));
+        // Other apps are found as before.
+        assert_eq!(find(&shell, "notes"), Ok(2));
     }
 
     #[test]
@@ -1589,9 +1646,9 @@ mod shell_tests {
         ];
         let class = |h: isize| ["", "Progman", "Shell_TrayWnd", "CabinetWClass"][h as usize].to_string();
         assert_eq!(shared_windows(order.clone(), class), vec![(3, rect(753.0, 420.0))]);
-        // No folder open: unchanged (the desktop is all there is to share).
+        // The folder was closed: nothing is left to share.
         let desktop = vec![order[0], order[2]];
-        assert_eq!(shared_windows(desktop.clone(), class), desktop);
+        assert!(shared_windows(desktop, class).is_empty());
         // Any other app keeps every window, in paint order.
         let notepad = vec![(7, rect(800.0, 600.0)), (8, rect(300.0, 200.0))];
         let classes = |h: isize| if h == 7 { "Notepad" } else { "#32770" }.to_string();

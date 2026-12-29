@@ -272,6 +272,9 @@ struct Walk<'a> {
     region: [f64; 4],
     frame: [u32; 2],
     nodes: usize,
+    max_nodes: usize,
+    /// Something was left out at one of the walk's bounds.
+    cut: bool,
     listed: Vec<Listed>,
 }
 
@@ -290,7 +293,8 @@ impl Walk<'_> {
     }
 
     fn node(&mut self, obj: &ObjRef, depth: usize) -> Option<Accessible> {
-        if depth > MAX_DEPTH || self.nodes >= MAX_NODES {
+        if depth > MAX_DEPTH || self.nodes >= self.max_nodes {
+            self.cut = true;
             return None;
         }
         self.nodes += 1;
@@ -369,6 +373,18 @@ pub fn read_tree(
     region: [f64; 4],
     frame: [u32; 2],
 ) -> Result<(Vec<AxNode>, Vec<Listed>), String> {
+    read_tree_within(src, target, probe, region, frame, MAX_NODES).map(|(roots, listed, _)| (roots, listed))
+}
+
+/// [`read_tree`] with at most `max_nodes` nodes, and whether it left any out.
+pub fn read_tree_within(
+    src: &mut dyn Source,
+    target: TargetBinding,
+    probe: &dyn ProcessProbe,
+    region: [f64; 4],
+    frame: [u32; 2],
+    max_nodes: usize,
+) -> Result<(Vec<AxNode>, Vec<Listed>, bool), String> {
     let apps = target_apps(src, target, probe)?;
     let buses = apps.iter().map(|a| (a.bus.clone(), true)).collect();
     let mut w = Walk {
@@ -379,6 +395,8 @@ pub fn read_tree(
         region,
         frame,
         nodes: 0,
+        max_nodes,
+        cut: false,
         listed: Vec::new(),
     };
     let mut roots = Vec::new();
@@ -387,7 +405,7 @@ pub fn read_tree(
             roots.push(to_ax(&a, target));
         }
     }
-    Ok((roots, w.listed))
+    Ok((roots, w.listed, w.cut))
 }
 
 /// The listed object an element of the table refers to (same role, title,
@@ -885,6 +903,19 @@ pub mod tests {
         };
         let (roots, listed) = read_tree(&mut bus, reused, &probe, [0.0, 0.0, 10.0, 10.0], [10, 10]).unwrap();
         assert!(roots.is_empty() && listed.is_empty() && bus.info_reads.is_empty());
+    }
+
+    #[test]
+    fn a_walk_that_leaves_something_out_says_so() {
+        let target = TargetBinding { pid: 10, start_time: 7 };
+        let probe = Alive(HashMap::from([(10, 7)]));
+        let read = |max| {
+            let (region, frame) = ([100.0, 100.0, 400.0, 300.0], [800, 600]);
+            read_tree_within(&mut FakeBus::fixture(), target, &probe, region, frame, max).unwrap()
+        };
+        assert!(!read(MAX_NODES).2, "all of it was read");
+        let (_, listed, cut) = read(3);
+        assert!(cut && listed.len() <= 3);
     }
 
     #[test]

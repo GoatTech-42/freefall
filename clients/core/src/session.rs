@@ -236,6 +236,13 @@ fn last_note(notes: &Value) -> Option<String> {
     readable.then(|| without_typed_text(last))
 }
 
+/// When a frame's pixels were last on screen, on the session clock: `age`
+/// before the grab at `grabbed` for a picture Windows drew then and handed
+/// over now. It may be from before an input that was already acknowledged.
+fn captured_at(grabbed: f64, age: Option<Duration>) -> f64 {
+    age.map_or(grabbed, |a| (grabbed - a.as_secs_f64()).max(0.0))
+}
+
 /// Only attribute refusals when the plan identifies exactly one input family.
 fn refusal_hint(events: &[plan::PlannedEvent]) -> Option<&'static str> {
     let (mut pointer, mut keys) = (false, false);
@@ -272,8 +279,8 @@ pub struct Client<T: Transport> {
     guard: FrameGuard,
     tables: VecDeque<(String, Vec<AxElement>)>,
     /// The last table sent, its gate-only rows (`privacy::gate_table`), and
-    /// the frame size: the same again goes out as `unchanged`.
-    last_table: Option<(Vec<AxElement>, Vec<AxElement>, [u32; 2])>,
+    /// the frame size and `truncated`: the same again goes out as `unchanged`.
+    last_table: Option<(Vec<AxElement>, Vec<AxElement>, [u32; 2], bool)>,
     /// The task running now, and whether anything was said since it started.
     active_task: Option<Value>,
     answered: bool,
@@ -345,6 +352,8 @@ pub struct Client<T: Transport> {
 /// `frames_held` while the Private-mode target has no window on screen. X11
 /// and Windows list a minimized window and one on another desktop alike.
 pub const WINDOW_AWAY: &str = "the window is minimized or on another desktop";
+/// `frames_held` while the shared display is unplugged or off.
+pub const DISPLAY_AWAY: &str = "the shared display is not connected";
 
 /// Messages `keep_alive` holds at most; past that it stops reading (TCP holds
 /// the brain back) until `pump` catches up.
@@ -611,8 +620,15 @@ impl<T: Transport> Client<T> {
         // with the OS right now, not with startup coordinates.
         self.b.capture.refresh();
         let display = self.cfg.scope.display();
-        let bounds = self.b.capture.display_bounds(display).ok_or("unknown display")?;
-        let windows = self.b.capture.windows();
+        let Some(bounds) = self.b.capture.display_bounds(display) else {
+            return self.no_display(display);
+        };
+        // Only Private mode looks at the windows; listing them costs a walk
+        // over every window on the desktop.
+        let windows = match self.cfg.scope {
+            CaptureScope::Private { .. } => self.b.capture.windows(),
+            CaptureScope::FullScreen { .. } => Vec::new(),
+        };
         let mut plan = match privacy::plan_capture(&self.cfg.scope, bounds, &windows) {
             Ok(p) => p,
             Err(why) => {
@@ -621,11 +637,7 @@ impl<T: Transport> Client<T> {
                 // settle waits 1.5 s after an action and the next turn
                 // starts right after, so a later report came too late for
                 // a window minimized just after a press (public #3401).
-                if self.frames_held.is_none() {
-                    self.frames_held = Some((WINDOW_AWAY.into(), self.now()));
-                    let held = self.b.input.held();
-                    self.send_state(held, Point { x: 0.0, y: 0.0 }, None)?;
-                }
+                self.hold_frames(WINDOW_AWAY)?;
                 return Ok(false);
             }
         };
@@ -639,8 +651,20 @@ impl<T: Transport> Client<T> {
         }
         // Commands run in this same loop, so every input acknowledged so far
         // was posted before this instant and none during the grab.
-        let captured = self.now();
-        let frame = self.b.capture.grab(display, &plan)?;
+        let grabbed = self.now();
+        let frame = match self.b.capture.grab(display, &plan) {
+            Ok(f) => f,
+            Err(e) => {
+                // The monitor can go between the layout read above and the
+                // grab. Any other failure is a real one.
+                self.b.capture.refresh();
+                if self.b.capture.display_bounds(display).is_some() {
+                    return Err(e);
+                }
+                return self.no_display(display);
+            }
+        };
+        let captured = captured_at(grabbed, frame.age);
         if !self.guard.allow(frame.owner, self.b.probe.as_ref()) {
             self.log
                 .push(format!("capture stopped: {}", self.guard.tripped().unwrap_or("guard")));
@@ -687,13 +711,39 @@ impl<T: Transport> Client<T> {
         Ok(true)
     }
 
+    /// No frame can be sent for now. The brain hears it once, and nothing stays
+    /// held down with no picture to watch it on.
+    fn hold_frames(&mut self, why: &str) -> Result<(), String> {
+        if self.frames_held.as_ref().is_some_and(|(w, _)| w == why) {
+            return Ok(());
+        }
+        self.release_input();
+        self.frames_held = Some((why.into(), self.now()));
+        let held = self.b.input.held();
+        self.send_state(held, Point { x: 0.0, y: 0.0 }, None)
+    }
+
+    /// The shared display is not there. Unplugged during a run (or a laptop
+    /// lid closed) is a pause: it can come back. One that never was there is
+    /// a wrong choice and ends the run, as before.
+    fn no_display(&mut self, display: u32) -> Result<bool, String> {
+        if self.seq == 0 {
+            return Err("unknown display".into());
+        }
+        self.log.push(format!("no frame: display {display} is not connected"));
+        self.hold_frames(DISPLAY_AWAY)?;
+        Ok(false)
+    }
+
     fn send_table(&mut self, target: TargetBinding, seq: u32, region: [f64; 4], size: [u32; 2]) -> Result<(), String> {
         let tree = self.b.ax.tree(target, region, size)?;
         self.secure = privacy::secure_rects(&tree, target);
         self.report_focus(&tree, target)?;
-        let (elements, truncated) = privacy::element_table(&tree, target, size);
+        let (elements, more) = privacy::element_table(&tree, target, size);
+        // Cut short either way: by the table's limit or by the read's own.
+        let truncated = more || self.b.ax.cut_short();
         let offscreen = privacy::gate_table(&tree, target, size, &elements);
-        if self.last_table.as_ref() == Some(&(elements.clone(), offscreen.clone(), size))
+        if self.last_table.as_ref() == Some(&(elements.clone(), offscreen.clone(), size, truncated))
             && let Some((table, _)) = self.tables.back()
         {
             let table = table.clone();
@@ -719,7 +769,7 @@ impl<T: Transport> Client<T> {
         while self.tables.len() > KEEP_TABLES {
             self.tables.pop_front();
         }
-        self.last_table = Some((elements.clone(), offscreen.clone(), size));
+        self.last_table = Some((elements.clone(), offscreen.clone(), size, truncated));
         self.send(
             ev::AX_ELEMENTS,
             &AxElements {

@@ -228,6 +228,80 @@ fn a_stop_returns_to_where_the_button_still_held_went_down() {
     assert_eq!(posted[posted.len() - 2..], [down.to_string(), "mouse_up right".into()]);
 }
 
+// --------------------------------------------------- displays and freshness
+
+#[test]
+fn an_unplugged_monitor_pauses_the_run_until_it_is_back() {
+    for during_grab in [false, true] {
+        let mut rig = Rig::new(Mode::Drive, false);
+        rig.capture();
+        let gone = if during_grab {
+            &rig.h.unplugs_during_grab
+        } else {
+            &rig.h.unplugged
+        };
+        *gone.borrow_mut() = true;
+        assert!(!rig.c.capture_once().unwrap(), "no error: the run goes on");
+        let sent = rig.sent();
+        assert_eq!(sent[0].1["frames_held"], json!("the shared display is not connected"));
+        assert!(!rig.c.capture_once().unwrap());
+        assert!(rig.sent().is_empty(), "said once");
+        *rig.h.unplugged.borrow_mut() = false;
+        let sent = rig.capture();
+        assert!(sent[0].1.get("frames_held").is_none(), "{sent:?}");
+        assert_eq!(rig.run_on(2, "t1", &["click 200 200"]), ["ok"]);
+    }
+    // A display that never was there is a wrong choice, said at once.
+    let mut rig = Rig::new(Mode::Drive, false);
+    *rig.h.unplugged.borrow_mut() = true;
+    assert_eq!(rig.c.capture_once(), Err("unknown display".into()));
+}
+
+#[test]
+fn a_frame_drawn_before_an_input_does_not_pass_for_one_after_it() {
+    let mut rig = Rig::new(Mode::Drive, false);
+    let captured = |sent: Sent| sent[0].1["captured"].as_f64().unwrap();
+    rig.capture();
+    std::thread::sleep(Duration::from_millis(80));
+    rig.run("click 200 200");
+    let at = rig.c.results[0].at;
+    *rig.h.age.borrow_mut() = Some(Duration::from_millis(60));
+    let old = captured(rig.capture());
+    assert!(old < at, "drawn before the click: {old} < {at}");
+    *rig.h.age.borrow_mut() = None;
+    assert!(captured(rig.capture()) > at);
+    // An age longer than the session never goes below its start.
+    *rig.h.age.borrow_mut() = Some(Duration::from_secs(3600));
+    assert_eq!(captured(rig.capture()), 0.0);
+}
+
+#[test]
+fn only_private_mode_lists_the_windows() {
+    for private in [false, true] {
+        let mut rig = Rig::new(Mode::Drive, private);
+        rig.capture();
+        rig.run("click 200 200");
+        assert_eq!(*rig.h.window_reads.borrow() > 0, private);
+    }
+}
+
+#[test]
+fn a_list_the_read_cut_short_says_so_and_so_does_a_complete_one_after_it() {
+    let mut rig = Rig::new(Mode::Background, true);
+    *rig.h.tree.borrow_mut() = vec![button("Go", [0, 0, 40, 20])];
+    let mut table = |cut| {
+        *rig.h.ax_cut_short.borrow_mut() = cut;
+        rig.capture().pop().unwrap().1
+    };
+    assert_eq!(table(true)["truncated"], json!(true));
+    let whole = table(false);
+    assert!(
+        whole.get("truncated").is_none() && whole["elements"].is_array(),
+        "{whole}"
+    );
+    assert_eq!(table(false)["unchanged"], json!(true));
+}
+
 // ------------------------------------------- an answer only in the last note
 
 /// The notes the UI is handed for these brain events.

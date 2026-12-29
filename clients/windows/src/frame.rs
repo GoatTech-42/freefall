@@ -3,6 +3,8 @@
 //! the target's own window captures on black, nothing else), downscaling,
 //! and the 24-bit BGR rows the JPEG encoder takes.
 
+use std::time::Duration;
+
 /// Packed 8-bit BGRA, `width * 4` bytes per row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Bgra {
@@ -481,9 +483,37 @@ pub fn capture_unavailable(
     }
 }
 
+/// How long before `now` a frame was drawn, both in the 100 ns ticks of
+/// Windows' performance clock. Never negative: Windows can stamp a frame with
+/// the refresh it is about to be shown at.
+pub fn age(drawn: i64, now: i64) -> Duration {
+    Duration::from_nanos((now.saturating_sub(drawn).max(0) as u64).saturating_mul(100))
+}
+
+/// The performance counter in 100 ns ticks, None for a counter that says
+/// nothing. Wide arithmetic: `count * 10^7` leaves 64 bits after days of
+/// uptime.
+pub fn ticks(count: i64, per_second: i64) -> Option<i64> {
+    (per_second > 0).then(|| (i128::from(count) * 10_000_000 / i128::from(per_second)) as i64)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_frame_is_as_old_as_the_clock_says_and_never_from_the_future() {
+        assert_eq!(age(1_000_000, 1_400_000), Duration::from_millis(40));
+        assert_eq!(age(1_000_000, 900_000), Duration::ZERO);
+        assert_eq!(age(i64::MIN, 0), Duration::from_nanos(u64::MAX));
+        // A 10 MHz counter is already in ticks; 24 MHz is not.
+        assert_eq!(ticks(123, 10_000_000), Some(123));
+        assert_eq!(
+            ticks(24_000_000 * 86_400 * 365, 24_000_000),
+            Some(10_000_000 * 86_400 * 365)
+        );
+        assert_eq!(ticks(5, 0), None);
+    }
 
     #[test]
     fn one_window_that_refuses_its_capture_is_black_and_the_others_still_make_the_frame() {

@@ -126,6 +126,8 @@ pub struct WinAx {
     /// Live elements of the last read, indexed by `UiaElement::handle`.
     store: Vec<IUIAutomationElement>,
     last: Vec<UiaElement>,
+    /// The last read ended at its bounds (`uia::Budget`).
+    cut_short: bool,
 }
 
 impl WinAx {
@@ -152,6 +154,7 @@ impl WinAx {
                 cache,
                 store: Vec::new(),
                 last: Vec::new(),
+                cut_short: false,
             })
         }
     }
@@ -267,11 +270,16 @@ impl Accessibility for WinAx {
                 self.last.push(e);
             }
         }
+        self.cut_short = budget.spent();
         for e in &mut self.last {
             uia::mark_focus_window(e, focus);
         }
         let start = probe::memo_start_time();
         Ok(self.last.iter().map(|e| uia::to_ax(e, &start)).collect())
+    }
+
+    fn cut_short(&self) -> bool {
+        self.cut_short
     }
 
     fn act(&mut self, target: TargetBinding, element: &AxElement, action: &AxAction) -> Result<&'static str, String> {

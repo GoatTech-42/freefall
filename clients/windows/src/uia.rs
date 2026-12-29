@@ -182,7 +182,8 @@ pub struct Budget {
 }
 
 impl Budget {
-    fn spent(&self) -> bool {
+    /// The read is over, whatever is left: after it, the list is not complete.
+    pub fn spent(&self) -> bool {
         self.kept >= MAX_NODES || self.seen >= MAX_SEEN
     }
 }

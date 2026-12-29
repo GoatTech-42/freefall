@@ -14,6 +14,7 @@ pub struct AtspiAx<S: Source> {
     /// Objects behind the last tree read (the session re-reads right before acting).
     listed: Vec<Listed>,
     last_target: Option<TargetBinding>,
+    cut_short: bool,
 }
 
 impl<S: Source> AtspiAx<S> {
@@ -23,16 +24,24 @@ impl<S: Source> AtspiAx<S> {
             probe,
             listed: Vec::new(),
             last_target: None,
+            cut_short: false,
         }
     }
 }
 
 impl<S: Source> Accessibility for AtspiAx<S> {
     fn tree(&mut self, target: TargetBinding, region: [f64; 4], frame: [u32; 2]) -> Result<Vec<AxNode>, String> {
-        let (roots, listed) = atspi::read_tree(&mut self.src, target, self.probe.as_ref(), region, frame)?;
+        let probe = self.probe.as_ref();
+        let (roots, listed, cut) =
+            atspi::read_tree_within(&mut self.src, target, probe, region, frame, atspi::MAX_NODES)?;
+        self.cut_short = cut;
         self.listed = listed;
         self.last_target = Some(target);
         Ok(roots)
+    }
+
+    fn cut_short(&self) -> bool {
+        self.cut_short
     }
 
     fn act(&mut self, target: TargetBinding, element: &AxElement, action: &AxAction) -> Result<&'static str, String> {

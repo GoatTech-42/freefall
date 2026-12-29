@@ -5,6 +5,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::time::Duration;
 
 use crate::backend::{Accessibility, AxAction, Backends, Capture, Frame, Input};
 use crate::plan::{Held, PlannedEvent};
@@ -40,6 +41,15 @@ pub struct FakeCapture {
     pub shows_input: Rc<RefCell<bool>>,
     /// The input fake's log, for `shows_input` (set by `backends`).
     pub posted: Option<PostedLog>,
+    /// The age the next frames report (`Frame::age`).
+    pub age: Rc<RefCell<Option<Duration>>>,
+    /// How many times the window list was read.
+    pub window_reads: Rc<RefCell<u32>>,
+    /// Where the display is now, when it moved.
+    pub moved_to: Rc<RefCell<Option<[f64; 2]>>>,
+    /// The display is gone, or goes while the next grab runs.
+    pub unplugged: Rc<RefCell<bool>>,
+    pub unplugs_during_grab: Rc<RefCell<bool>>,
 }
 
 impl FakeCapture {
@@ -62,6 +72,11 @@ impl FakeCapture {
             hidden: Rc::default(),
             shows_input: Rc::default(),
             posted: None,
+            age: Rc::default(),
+            window_reads: Rc::default(),
+            moved_to: Rc::default(),
+            unplugged: Rc::default(),
+            unplugs_during_grab: Rc::default(),
         }
     }
 }
@@ -77,14 +92,16 @@ impl Capture for FakeCapture {
         vec![self.display.clone()]
     }
     fn display_bounds(&self, display: u32) -> Option<[f64; 4]> {
-        (display == self.display.id).then_some([
-            self.display.origin[0],
-            self.display.origin[1],
+        let [x, y] = self.moved_to.borrow().unwrap_or(self.display.origin);
+        (display == self.display.id && !*self.unplugged.borrow()).then_some([
+            x,
+            y,
             self.display.width_pt,
             self.display.height_pt,
         ])
     }
     fn windows(&self) -> Vec<WindowInfo> {
+        *self.window_reads.borrow_mut() += 1;
         self.windows.borrow().clone()
     }
     fn password_manager_windows(&self) -> Vec<[f64; 4]> {
@@ -96,6 +113,10 @@ impl Capture for FakeCapture {
     }
     fn grab(&mut self, _display: u32, plan: &CapturePlan) -> Result<Frame, String> {
         *self.grabs.borrow_mut() += 1;
+        if self.unplugs_during_grab.take() {
+            *self.unplugged.borrow_mut() = true;
+            return Err("capture: unknown display".into());
+        }
         self.plans.borrow_mut().push(plan.clone());
         let opened: Vec<[f64; 4]> = self.opens_during_grab.borrow_mut().drain(..).collect();
         self.password_managers.borrow_mut().extend(opened);
@@ -118,6 +139,7 @@ impl Capture for FakeCapture {
             width: FIXTURE_SIZE[0],
             height: FIXTURE_SIZE[1],
             owner,
+            age: *self.age.borrow(),
         })
     }
 }
@@ -133,6 +155,8 @@ pub struct FakeAccessibility {
     /// Every `act` call fails with this error while it is set (a read-only
     /// field, no press action, a dead bus).
     pub act_fail: Rc<RefCell<Option<String>>>,
+    /// Reads leave something out (`Accessibility::cut_short`).
+    pub cut_short: Rc<RefCell<bool>>,
 }
 
 impl Accessibility for FakeAccessibility {
@@ -142,6 +166,9 @@ impl Accessibility for FakeAccessibility {
             return Err(e);
         }
         Ok(self.tree.borrow().clone())
+    }
+    fn cut_short(&self) -> bool {
+        *self.cut_short.borrow()
     }
     fn act(&mut self, _target: TargetBinding, element: &AxElement, action: &AxAction) -> Result<&'static str, String> {
         if let Some(e) = self.act_fail.borrow().clone() {
@@ -253,6 +280,12 @@ pub struct FakeHandles {
     pub opens_during_grab: Rc<RefCell<Vec<[f64; 4]>>>,
     pub hidden: Rc<RefCell<Vec<Vec<[f64; 4]>>>>,
     pub shows_input: Rc<RefCell<bool>>,
+    pub age: Rc<RefCell<Option<Duration>>>,
+    pub window_reads: Rc<RefCell<u32>>,
+    pub moved_to: Rc<RefCell<Option<[f64; 2]>>>,
+    pub unplugged: Rc<RefCell<bool>>,
+    pub unplugs_during_grab: Rc<RefCell<bool>>,
+    pub ax_cut_short: Rc<RefCell<bool>>,
 }
 
 /// Fake backends. `target` makes the fake capture report frames from that
@@ -291,6 +324,12 @@ pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
         opens_during_grab: capture.opens_during_grab.clone(),
         hidden: capture.hidden.clone(),
         shows_input: capture.shows_input.clone(),
+        age: capture.age.clone(),
+        window_reads: capture.window_reads.clone(),
+        moved_to: capture.moved_to.clone(),
+        unplugged: capture.unplugged.clone(),
+        unplugs_during_grab: capture.unplugs_during_grab.clone(),
+        ax_cut_short: ax.cut_short.clone(),
     };
     (
         Backends {

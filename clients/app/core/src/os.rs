@@ -8,7 +8,7 @@
 
 use freefall_client_core::backend::Backends;
 use freefall_client_core::fakes;
-use freefall_client_core::protocol::Mode;
+use freefall_client_core::protocol::{Mode, TargetBinding};
 use freefall_client_core::runner::{FAKE_TARGET, RunHooks};
 
 pub struct Prepared {
@@ -68,6 +68,22 @@ impl BackendFactory for FakeFactory {
     }
 }
 
+/// The list to pick from, by name, without this app itself: a task in its own
+/// window would press its own buttons.
+fn others(mut apps: Vec<AppEntry>, me: u32) -> Vec<AppEntry> {
+    apps.retain(|a| a.pid != me);
+    apps.sort_by_key(|a| a.name.to_lowercase());
+    apps
+}
+
+/// The app a task is limited to, unless its name found this app itself.
+fn not_ours(target: Option<TargetBinding>, me: u32) -> Result<Option<TargetBinding>, String> {
+    match target {
+        Some(t) if t.pid == me => Err("Freefall does not work in its own window. Choose another app.".into()),
+        t => Ok(t),
+    }
+}
+
 /// The real backends of this OS.
 pub struct OsFactory;
 
@@ -89,6 +105,7 @@ impl BackendFactory for OsFactory {
     #[cfg(target_os = "linux")]
     fn build(&self, mode: Mode, private: Option<&str>) -> Result<Prepared, String> {
         let real = freefall_linux::real_backends(mode, private)?;
+        not_ours(real.target, std::process::id())?;
         let monitor = freefall_linux::require_monitor(mode, real.monitor)
             .map_err(|why| freefall_linux::with_cause(why, real.monitor_error))?;
         Ok(Prepared {
@@ -123,8 +140,7 @@ impl BackendFactory for OsFactory {
                 });
             }
         }
-        out.sort_by_key(|a| a.name.to_lowercase());
-        Ok(out)
+        Ok(others(out, std::process::id()))
     }
 
     // Unverified: written against clients/windows/src/lib.rs `real`, type-checked
@@ -132,7 +148,10 @@ impl BackendFactory for OsFactory {
     #[cfg(windows)]
     fn build(&self, mode: Mode, private: Option<&str>) -> Result<Prepared, String> {
         freefall_windows::win::init()?;
-        let target = private.map(freefall_windows::win::find_target).transpose()?;
+        let target = not_ours(
+            private.map(freefall_windows::win::find_target).transpose()?,
+            std::process::id(),
+        )?;
         let backends = freefall_windows::win::backends(target, mode == Mode::Background)?;
         let monitor = freefall_windows::win::monitor::Monitor::start()?;
         Ok(Prepared {
@@ -167,8 +186,7 @@ impl BackendFactory for OsFactory {
                 out.push(AppEntry { name, pid });
             }
         }
-        out.sort_by_key(|a| a.name.to_lowercase());
-        Ok(out)
+        Ok(others(out, std::process::id()))
     }
 
     #[cfg(not(any(target_os = "linux", windows)))]
@@ -261,6 +279,17 @@ mod tests {
         assert_eq!(p.backends.capture.displays().len(), 1);
         assert_eq!(FakeFactory.label(), "fake");
         assert!(FakeFactory.client_name().starts_with("freefall-"));
+    }
+
+    #[test]
+    fn this_app_is_not_in_its_own_list_and_not_a_target() {
+        let app = |name: &str, pid| AppEntry { name: name.into(), pid };
+        let list = others(vec![app("notepad", 1), app("freefall-app", 7), app("Excel", 2)], 7);
+        assert_eq!(list, [app("Excel", 2), app("notepad", 1)]);
+        let at = |pid| Some(TargetBinding { pid, start_time: 1 });
+        assert!(not_ours(at(7), 7).is_err());
+        assert_eq!(not_ours(at(1), 7), Ok(at(1)));
+        assert_eq!(not_ours(None, 7), Ok(None));
     }
 
     #[test]

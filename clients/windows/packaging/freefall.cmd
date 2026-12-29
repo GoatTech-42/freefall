@@ -106,7 +106,7 @@ rem Delayed expansion keeps & | < > ^ in the task as text; quotes are dropped
 rem so the task stays one argument.
 setlocal EnableDelayedExpansion
 set "TASK=!TASK:"=!"
-"!CLIENT!" --text "!TASK!"
+"!CLIENT!" --seconds 180 --text "!TASK!"
 endlocal
 echo.
 goto ask

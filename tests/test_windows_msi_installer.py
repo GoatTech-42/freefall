@@ -231,7 +231,7 @@ def test_the_launcher_starts_the_brain_once_and_runs_tasks_in_dry_run():
     assert 'start "Freefall brain" /min "%HERE%bin\\freefall-brain.exe" --only-named-hosted' in body
     # A typed task stays text: delayed expansion, quotes dropped, one argument.
     assert "setlocal EnableDelayedExpansion" in body and 'set "TASK=!TASK:"=!"' in body
-    assert '"!CLIENT!" --text "!TASK!"' in body
+    assert '"!CLIENT!" --seconds 180 --text "!TASK!"' in body
     assert "--mode" not in body, "the Start menu entry runs in the client's default mode, dry-run"
 
 

@@ -41,16 +41,33 @@ THREADS = 4  # more is slower for Parakeet on the machines measured
 CHUNK = 1 << 20
 
 
-UNSUPPORTED = (
-    "On-device speech needs Python 3.12 or 3.13; Freefall runs on "
-    f"{sys.version_info[0]}.{sys.version_info[1]} here. Install Python 3.13, delete the .venv folder in the Freefall folder, then run: make app"
-)
+def install_texts(platform: str) -> tuple[str, str]:
+    """(UNSUPPORTED, NO_RUNTIME) with the steps for this system."""
+    old = f"On-device speech needs Python 3.12 or 3.13; Freefall runs on {sys.version_info[0]}.{sys.version_info[1]} here. "
+    none = "On-device speech is not part of this brain (the local-stt extra). "
+    if platform == "win32":
+        pip = 'run in the Freefall folder: python -m pip install -e ".[local-stt]"'
+        return (
+            f"{old}Install Freefall with its installer, or in a new Python 3.13 environment {pip}",
+            f"{none}The Freefall installer includes it, so install Freefall again; for a source install, {pip}",
+        )
+    return (
+        f"{old}Install Python 3.13, delete the .venv folder in the Freefall folder, then run: make app",
+        f"{none}Freefall.dmg includes it; for a source install with Python 3.12 or 3.13, run in the Freefall folder: "
+        "make app",
+    )
 
 
-NO_RUNTIME = (
-    "On-device speech is not part of this brain (the local-stt extra). Freefall.dmg includes it; "
-    "for a source install with Python 3.12 or 3.13, run in the Freefall folder: make app"
+UNSUPPORTED, NO_RUNTIME = install_texts(sys.platform)
+# onnxruntime needs these two next to the ones Python brings, and neither its
+# wheel nor the installer has them: a new Windows lacks them until some
+# program installs Microsoft's package.
+VC_RUNTIME = ("msvcp140.dll", "msvcp140_1.dll")
+NO_VC_RUNTIME = (
+    "On-device speech needs the Microsoft Visual C++ Redistributable (x64), which this PC does not have. "
+    "Install it from https://aka.ms/vs/17/release/vc_redist.x64.exe, then try again."
 )
+WHISPER_S = 30  # onnx-asr gives Whisper the first 30 s of a recording and drops the rest without an error
 
 
 class LocalSpeechError(RuntimeError):
@@ -241,6 +258,22 @@ def runtime_available() -> bool:
         return False
 
 
+def vc_runtime_missing(platform: str = sys.platform, load: Callable[[str], object] | None = None) -> bool:
+    """Windows: whether a file of VC_RUNTIME cannot be loaded."""
+    if platform != "win32":
+        return False
+    if load is None:
+        import ctypes
+
+        load = ctypes.WinDLL
+    try:
+        for name in VC_RUNTIME:
+            load(name)
+    except OSError:
+        return True
+    return False
+
+
 def problem(spec: str) -> str | None:
     """Why this model cannot run now and what to do about it, or None."""
     fix = f"Download it in Settings > Voice, or run: freefall speech-model install {spec}"
@@ -248,6 +281,8 @@ def problem(spec: str) -> str | None:
         return UNSUPPORTED
     if not runtime_available():
         return NO_RUNTIME
+    if vc_runtime_missing():
+        return NO_VC_RUNTIME
     if not installed(spec):
         return f"The speech model {spec} is not downloaded. {fix}"
     return None
@@ -479,6 +514,10 @@ def language(supported: tuple[str, ...]) -> str:
             wanted += list(NSLocale.preferredLanguages())
         except ImportError:
             pass
+    elif sys.platform == "win32":
+        from .._win32 import preferred_ui_languages
+
+        wanted += preferred_ui_languages()
     wanted.append(os.environ.get("LC_ALL") or os.environ.get("LC_MESSAGES") or os.environ.get("LANG", ""))
     for tag in wanted:
         locale_tag = tag.partition(".")[0].partition("@")[0]
@@ -486,6 +525,31 @@ def language(supported: tuple[str, ...]) -> str:
         if code in supported:
             return code
     return supported[0]
+
+
+def whisper_pieces(pcm: bytes, rate: int) -> list[bytes]:
+    """The recording in pieces Whisper hears to the end, each cut in a pause.
+
+    A cut goes in the quietest 0.1 s of a 5 s stretch that ends by the limit.
+    What is left is halved once it fits in two pieces: Whisper guesses badly
+    from a second or two of sound. A piece without any sound is left out,
+    because Whisper writes words for silence too."""
+    from .vad import rms_dbfs
+    from .utterance import heard_speech
+
+    pcm = pcm[: len(pcm) // 2 * 2]
+    limit = WHISPER_S * rate * 2
+    if len(pcm) <= limit:
+        return [pcm]
+    window, half_search = rate // 10 * 2, rate * 5 // 2 * 2
+    pieces = []
+    while len(pcm) > limit:
+        middle = min(len(pcm) // 4 * 2, limit - half_search)
+        starts = range(middle - half_search, middle + half_search - window + 1, window // 4 * 2)
+        cut = min(starts, key=lambda i: rms_dbfs(pcm[i : i + window])) + window // 4 * 2
+        pieces.append(pcm[:cut])
+        pcm = pcm[cut:]
+    return [piece for piece in (*pieces, pcm) if heard_speech(piece, rate)]
 
 
 class Model:
@@ -498,7 +562,7 @@ class Model:
         opts = ort.SessionOptions()
         opts.intra_op_num_threads = min(THREADS, os.cpu_count() or 1)
         opts.log_severity_level = 3
-        self.np, self.spec = np, spec
+        self.np, self.spec, self.kind = np, spec, m.kind
         self.options = {"language": language(m.languages)} if m.languages else {}
         # The codes a per-utterance language hint may name. Whisper exports
         # carry one <|xx|> token per language they know (Turbo adds <|yue|>);
@@ -512,6 +576,10 @@ class Model:
         )
 
     def transcribe(self, pcm: bytes, rate: int, language_hint: str = "") -> str:
+        pieces = whisper_pieces(pcm, rate) if self.kind == "whisper" else [pcm]
+        return " ".join(filter(None, (self._recognize(piece, rate, language_hint) for piece in pieces)))
+
+    def _recognize(self, pcm: bytes, rate: int, language_hint: str) -> str:
         np = self.np
         wave = np.frombuffer(pcm[: len(pcm) // 2 * 2], np.int16).astype(np.float32) / 32768
         if rate != RATE and len(wave):

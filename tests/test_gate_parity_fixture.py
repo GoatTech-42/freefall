@@ -203,6 +203,8 @@ def test_the_rust_gate_compiles_the_python_patterns():
     assert _rust_raw("DENY_TEXT") == g.DENY_TEXT.pattern
     assert _rust_raw("WINDOWS_DENY_TEXT") == g.WINDOWS_DENY_TEXT.pattern
     assert _rust_raw("WINDOWS_ASK_TEXT") == g.WINDOWS_ASK_TEXT.pattern
+    for name in ("SERVICE", "COPY", "ACCESS", "CONTENT"):
+        assert _rust_raw(f"WINDOWS_ASK_{name}") == getattr(g, f"WINDOWS_ASK_{name}").pattern, name
     assert _rust_raw("WINDOWS_DENY_TEXT_V1") == g.WINDOWS_DENY_TEXT_V1.pattern
     assert _rust_raw("WINDOWS_DENY_TEXT_ANYWHERE") == g.WINDOWS_DENY_TEXT_ANYWHERE.pattern
     assert _rust_raw("INVISIBLE_MARKS") == g._INVISIBLE_MARKS

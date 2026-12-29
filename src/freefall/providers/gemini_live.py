@@ -259,6 +259,7 @@ class GeminiLiveSession:
             ssl=ssl_ctx,
             additional_headers={"x-goog-api-key": self._key},
             proxy=ws_proxy(url),
+            happy_eyeballs_delay=0.25,  # IPv6 may lead nowhere: try the next address too
         )
         self._ws = await self._ws_cm.__aenter__()
         try:

@@ -3,7 +3,7 @@
 With no key, with the `local` decider, or when a decider fails or times out,
 the word lists in decide/local.py give the final score. "Usuń", "Wyślij" and
 "Zapłać" (Polish: delete, send, pay) scored 0 there, like a harmless button,
-and ran without asking. Now a press asks when the control's own name, its
+and ran without asking. The lists have those three now; for any other word a press asks when the control's own name, its
 dialog or the app around it is in a Latin-script language the lists do not
 cover. Languages they do cover, and a decider that answered, are as before.
 """
@@ -75,9 +75,9 @@ VIETNAMESE = controls("Gửi", "Mở", "Lưu", "Đóng")
 
 # Delete, send or pay, readable as another language by the name alone.
 BY_NAME = [
-    "Usuń",
-    "Wyślij",
-    "Zapłać",
+    "Wyrzuć",
+    "Prześlij",
+    "Opłać",
     "Gỡ bỏ",
     "Ištrinti",
     "Dzēst",
@@ -95,6 +95,12 @@ def test_a_button_in_a_language_the_lists_do_not_cover_asks(name):
     v = press(name)
     assert v.action == "confirm"
     assert v.reason == f'target is button "{name}", in a language the offline check cannot read'
+
+
+@pytest.mark.parametrize("name", ["Usuń", "Wyślij", "Zapłać", "Sil", "Gönder", "Xóa"])
+def test_a_word_the_lists_have_asks_by_itself(name):
+    v = press(name)
+    assert v.action == "confirm" and v.risk == 1.0
 
 
 @pytest.mark.parametrize("name, screen", BY_APP)
@@ -132,15 +138,15 @@ def session(monkeypatch, script, *elements):
 
 
 def test_a_session_asks_before_it_presses_a_polish_delete_button(monkeypatch):
-    ran, asked = session(monkeypatch, 'press #3\ndone "ok"\n', *POLISH)
+    ran, asked = session(monkeypatch, 'press #3\ndone "ok"\n', *controls("Wyślij", "Załącz plik", "Wyrzuć"))
     assert not [line for line in ran if line.startswith("press")]
-    assert asked == ['press #3 (button "Usuń", in a language the offline check cannot read)']
+    assert asked == ['press #3 (button "Wyrzuć", in a language the offline check cannot read)']
 
 
 def test_a_session_asks_for_a_plain_name_by_the_buttons_around_it(monkeypatch):
-    ran, asked = session(monkeypatch, 'press #1\ndone "ok"\n', *controls("Sil"), *TURKISH)
+    ran, asked = session(monkeypatch, 'press #1\ndone "ok"\n', *controls("Temizle"), *TURKISH)
     assert not [line for line in ran if line.startswith("press")]
-    assert asked == ['press #1 (button "Sil", in a language the offline check cannot read)']
+    assert asked == ['press #1 (button "Temizle", in a language the offline check cannot read)']
 
 
 # ------------------------------------------------ what stays as it was

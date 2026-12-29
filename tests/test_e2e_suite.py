@@ -1530,9 +1530,11 @@ def test_brain_trace_answers_only_the_cases_harness_yes_asks_yes(tmp_path, monke
 
     class S:
         resolve = session_mod.Session.resolve
+        users_time = session_mod.Session.users_time  # request pauses the task clock
 
         def __init__(self):
             self.pending, self.telemetry, self.sent = {}, tel, []
+            self.planning = self.task_deadline = None
             self.state = {"ax_focus": {"role": "AXTextField"}}
 
         async def emit(self, kind, **data):

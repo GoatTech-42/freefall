@@ -9,7 +9,12 @@
                             ("stop", "arrête", "توقف" ...): the session stops
                             the running task instead of starting a new one
 
-Stop words are whole utterances only, so "stop the timer" stays a task.
+  is_wait(text)             "wait", "hold on", "that's enough": a stop only
+                            while a task runs (server/session.py), since
+                            nothing else is waiting for them
+
+Stop words are whole utterances only, so "stop the timer" stays a task. Only
+"no", "wait" and polite words may come before one ("no, stop!").
 """
 
 from __future__ import annotations
@@ -134,6 +139,7 @@ _STOP_WORDS = {
     "stop",
     "stop it",
     "stop now",
+    "stop right now",
     "stop that",
     "stop stop",
     "cancel",
@@ -145,6 +151,9 @@ _STOP_WORDS = {
     "nevermind",
     "freeze",
     # French
+    "arrêter",
+    "arrête maintenant",
+    "ça suffit",
     "arrête",
     "arrete",
     "arrêtez",
@@ -163,11 +172,42 @@ _STOP_WORDS = {
     "cancela",
     "basta",
     "parar",
+    "para ya",
+    "detener",
+    "cancelar",
+    "ya basta",
+    "pare agora",
+    "chega",
     # German
+    "stoppen",
+    "anhalten",
+    "es reicht",
     "stopp",
     "abbrechen",
     "aufhören",
     "hör auf",
+    # Italian, Polish
+    "ferma",
+    "fermati",
+    "annulla",
+    "zatrzymaj",
+    "przestań",
+    "anuluj",
+    # Hebrew
+    "עצור",
+    "עצרי",
+    "תעצור",
+    "תעצרי",
+    "עצור עכשיו",
+    "הפסק",
+    "הפסיקי",
+    "תפסיק",
+    "תפסיקי",
+    "מספיק",
+    "ביטול",
+    "בטל",
+    "תבטל",
+    "סטופ",
     # Arabic (with and without the article and hamza forms)
     "توقف",
     "وقف",
@@ -183,6 +223,10 @@ _STOP_WORDS = {
     "रुको",
     "बंद करो",
     "रुक जाओ",
+    "रुकिए",
+    "रोको",
+    "बस करो",
+    "रद्द करो",
     "停",
     "停止",
     "停下",
@@ -192,17 +236,38 @@ _STOP_WORDS = {
     "やめて",
     "ストップ",
     "止まれ",
+    "止まって",
+    "やめてください",
+    "止めてください",
+    "停止してください",
+    "キャンセル",
+    "中止",
     "멈춰",
     "그만",
     "정지",
+    "그만해",
+    "그만하세요",
+    "멈춰줘",
+    "멈추세요",
+    "취소",
+    "중지",
     "стоп",
     "остановись",
     "хватит",
     "отмена",
+    "остановитесь",
+    "стой",
+    "прекрати",
+    "перестань",
+    "отмени",
 }
 _STOP_WORDS = {_norm(w) for w in _STOP_WORDS}
 _POLITE = r"hey|ok|okay|please|freefall|s'il te plait|por favor|bitte|من فضلك"
-_LEAD = re.compile(rf"^(?:(?:{_POLITE})\s+)+")
+# "No, stop!", "wait, stop": what people say first when it does the wrong thing.
+# Not before the Spanish "pare", "parar", "cancelar" or "detener": "no pare"
+# means do not stop. No Arabic word for the same reason.
+_BEFORE = r"(?:no|nope)(?!\s+(?:par(?:e|ar)|cancelar|detener)\b)|wait|hold on|oh|just|non|attends|attendez|nein|warte|espera|нет|подожди"
+_LEAD = re.compile(rf"^(?:(?:{_POLITE}|{_BEFORE})\s+)+")
 _TRAIL = re.compile(rf"(?:\s+(?:{_POLITE}))+$")
 
 # The ASCII-only brackets the stop check removed before the fullwidth ones were
@@ -226,6 +291,24 @@ def _is_stop_words(cleaned: str) -> bool:
     # "stop, stop" / "arrête arrête"
     parts = s.split()
     return len(parts) in (2, 3) and len(set(parts)) == 1 and parts[0] in _STOP_WORDS
+
+
+_A_MOMENT = r"(?: (?:a|one) (?:second|sec|moment|minute))?"
+_WAIT = (
+    rf"(?:wait|hold on|hang on){_A_MOMENT}|pause|(?:that's |that is )?enough"
+    r"|stop (?:it|that|this|everything|the task|what(?:ever)? (?:you're|you are) doing|doing (?:that|this|it)"
+    r"|typing|clicking|scrolling|writing|moving|there|right there|immediately)"
+)
+_WAITS = re.compile(rf"\b(?:{_WAIT}|no no)\b")
+_ONLY_WAITS = re.compile(rf"(?:(?:{_WAIT}|no|oh|ok|okay|hey|please|just|now|freefall)(?: |$))+")
+
+
+def is_wait(text: str) -> bool:
+    """ "Wait", "hold on", "that's enough", "stop typing", as the whole
+    utterance: a stop when a task is running. Not a stop word of its own,
+    since with no task running it asks for nothing."""
+    s = _norm(clean_transcript(text))
+    return bool(_WAITS.search(s) and _ONLY_WAITS.fullmatch(s))
 
 
 def is_stop(text: str) -> bool:

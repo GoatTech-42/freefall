@@ -79,6 +79,7 @@ import unicodedata
 from dataclasses import dataclass, replace
 from typing import Awaitable, Callable, Iterable, Sequence
 
+from ..act import keys as _keys
 from ..commands import (
     ELEMENT_VERBS,
     NAME_KEYS,
@@ -102,9 +103,12 @@ from ..decide.local import (
     LocalDecider,
     empties_bin,
     empty_label,
+    ends_task,
+    loses_work,
     names_bin,
     normalize,
     readings,
+    replaces_file,
     risky,
     strip_marks,
     unread_words,
@@ -364,7 +368,7 @@ _WIN_COMMANDS = (
     r"invoke-expression|iex|format|sc|reg|vssadmin|wmic)(?:\.exe|\.com)?\b"
 )
 # PowerShell reads a switch after -, / or a dash look-alike (en dash, em
-# dash, horizontal bar). Some of its switches take a value
+# dash, horizontal bar), and drops a second dash (`pwsh --enc x`). Some of its switches take a value
 # (`-ExecutionPolicy Bypass`, `-w hidden`, `-Verb RunAs`); only those take
 # one here, so in `-File build.ps1 -e prod` the -e belongs to the script.
 _PS_DASH = "[-/–—―]"
@@ -378,8 +382,8 @@ _PS_VALUED = (
 _ARGS_SEP = r"""[\s'",@(]"""
 _WIN_SHELL = (
     r"(?:(?:\b(?:cmd|powershell|pwsh)(?:\.exe)?|%comspec%|\$env:comspec\b|\$\{env:comspec\})\"?"
-    rf"(?:(?:{_ARGS_SEP}*+(?:-{_PS_VALUED}|[/-](?!{_WIN_COMMANDS})[\w:]++))++\s*+"
-    rf"|(?:{_ARGS_SEP}*+[/-][\w:]++)++\s++|\s++))"
+    rf"(?:(?:{_ARGS_SEP}*+(?:--?{_PS_VALUED}|(?:--?|/)(?!{_WIN_COMMANDS})[\w:]++))++\s*+"
+    rf"|(?:{_ARGS_SEP}*+(?:--?|/)[\w:]++)++\s++|\s++))"
 )
 # Start-Process (also saps, and cmd's start) as the command starts the
 # program named after its own switches: -FilePath, -Verb RunAs, -WindowStyle
@@ -393,6 +397,22 @@ _WIN_START_WORD = (
     r"""|[-/][\w:]++|"[^"\r\n]*+"))*+\s++['"]?"""
 )
 _WIN_START = rf"(?:{_WIN_START_WORD})?"
+# Windows' own launchers run the command after them, as start does: conhost
+# (`conhost --headless shutdown /s`), Windows Terminal (`wt -w 0 nt shutdown
+# /s`) and the compatibility assistant (`pcalua -a shutdown.exe`).
+_WIN_LAUNCH = (
+    r"""(?:(?:(?:[a-z]:)?[^\s;&|(){}<>'":]*[\\/])?"""
+    r"""(?:conhost(?:\.exe)?(?:\s++--?[\w-]++)*+"""
+    r"""|wt(?:\.exe)?(?:\s++(?:nt|new-tab|sp|split-pane|"""
+    r"""-(?:[wpds]|-(?:window|profile|startingdirectory|size|title|tabcolor|colorscheme))\s++"""
+    r"""(?:"[^"\r\n]*+"|'[^'\r\n]*+'|[^\s;&|()<>"'/-][^\s;&|()<>"']*+)|--?[\w-]++)(?=\s))*+"""
+    r"""|pcalua(?:\.exe)?\s++-a)\s++['"]?)?"""
+)
+# PowerShell runs what follows an assignment: `$x = Remove-Item C:\\x`. One
+# match takes a whole chain (`$a = $b = ...`), and a later link of it starts
+# none, so a long chain is read once.
+_PS_SET = r"\$(?:\w[\w:]*+|\{[^{}\r\n]*+\})\s*+[+]?=(?!=)"
+_PS_ASSIGN = rf"(?<![\w=])(?<!=\s){_PS_SET}(?:\s*+{_PS_SET})*+"
 # Start-Process or start also counts after cmd's @ (echo off for the line),
 # an assignment ($p = Start-Process ...) and the cmd keywords do, call, else
 # and if ... (for /l %i in (1,1,1) do start shutdown /s, if exist x start
@@ -418,11 +438,11 @@ _CMD_FLOW = (
 # quoted (-"enc") or with its value after a colon (-enc:x), after other
 # switches and what Start-Process passes on. A quoted path to it may hold
 # spaces ("C:\Program Files\PowerShell\7\pwsh.exe" -enc x).
-_PS_ENCODED = rf"""{_PS_DASH}['"]?e(?:c|n(?:c(?:o(?:d(?:ed?\w*+)?)?)?)?)?['"]?(?=[\s'",:])"""
+_PS_ENCODED = rf"""{_PS_DASH}{{1,2}}['"]?e(?:c|n(?:c(?:o(?:d(?:ed?\w*+)?)?)?)?)?['"]?(?=[\s'",:])"""
 _PS_RUNS_ENCODED = (
     r"""(?:[a-z]:(?:[^"\r\n\\/:]*+[\\/])*+)?"""
     rf"""(?:powershell|pwsh)(?:\.exe)?['"]?{_ARGS_SEP}++"""
-    rf"(?:(?!{_PS_ENCODED}){_PS_DASH}(?:{_PS_VALUED}|[\w:]++){_ARGS_SEP}++)*+{_PS_ENCODED}"
+    rf"(?:(?!{_PS_ENCODED}){_PS_DASH}{{1,2}}(?:{_PS_VALUED}|[\w:]++){_ARGS_SEP}++)*+{_PS_ENCODED}"
 )
 # Turning Microsoft Defender off or excluding paths from it: Set-MpPreference
 # with a -Disable... switch (or its d... alias: -drtm) set to anything but
@@ -443,11 +463,42 @@ _INVISIBLE_MARKS = (
     r"\u2060-\u206f\u3164\ufe00-\ufe0f\ufeff\uffa0\u0300-\u036f\u1ab0-\u1aff\u1dc0-\u1dff\u20d0-\u20ff\ufe20-\ufe2f"
 )
 _MARKS = re.compile(f"[{_INVISIBLE_MARKS}]")
-WINDOWS_DENY_TEXT = re.compile(
-    rf"""(?:(?:^|[;&|({{'\r\n"]|{_WIN_SHELL}|{_CMD_FLOW})(?:\s|[{_INVISIBLE_MARKS}])*+{_WIN_START}"""
+# Where Windows starts a command, up to the folder before its name.
+_WIN_AT = (
+    rf"""(?:(?:^|[;&|({{'\r\n"]|{_WIN_SHELL}|{_CMD_FLOW}|{_PS_ASSIGN})"""
+    rf"""(?:\s|[{_INVISIBLE_MARKS}])*+{_WIN_START}{_WIN_LAUNCH}"""
     rf"""|{_START_AFTER}{_WIN_START_WORD})"""
     r"""
-        @?(?:(?:[a-z]:|\$env:\w++|\$\{env:\w++\})?[^\s;&|(){}<>'":]*[\\/])?
+        @?(?:(?:[a-z]:|\$env:\w++|\$\{env:\w++\})?[^\s;&|(){}<>'":]*[\\/])?"""
+)
+
+
+def _win_args(word: str) -> str:
+    """What stands between a command and the switch a rule looks for: the rest
+    of the line, up to the next place where the same command starts (that one
+    starts its own match, so a repeated command never reads the line again)."""
+    folder = r"""(?:(?:[a-z]:)?[^\s;&|(){}<>'":]*[\\/])?"""
+    return rf"""(?:(?!['"({{]{folder}{word}(?:\.exe)?\s)[^;&|\r\n])*?"""
+
+
+_URL = r"(?:https?|ftp)://"
+# What `& (Get-Command x)` may not look up, and a name with a wildcard in it,
+# which hides what runs.
+_PS_LOOKUP = (
+    r"[&.]\s*+\(\s*+(?:get-command|gcm)\s++(?:-name\s++)?['\"]?(?:(?:remove-item(?:property)?|ri|rm|rmdir|rd|del|"
+    r"erase|format-volume|clear-disk|initialize-disk|remove-partition|remove-volume|stop-process|kill|spps|"
+    r"stop-computer|restart-computer|invoke-expression|iex|taskkill|shutdown|diskpart|bcdedit|vssadmin)\b|[\w-]*+[*?])"
+)
+# A program at a quoted path that holds spaces ("C:\Program Files\Git\usr\
+# bin\rm.exe" -rf x). Only with a drive or a variable in front and .exe
+# behind, so a quoted sentence is not one.
+_WIN_QUOTED_PATH = (
+    r"""["'](?:[a-z]:|%[\w()]++%|\$env:\w++|\$\{env:[\w()]++\})[\\/](?:[^"'\r\n\\/:;&|<>]*+[\\/])*+"""
+    r"(?:rm|rmdir|shutdown|taskkill|diskpart|bcdedit|format)\.exe[\"']"
+)
+WINDOWS_DENY_TEXT = re.compile(
+    _WIN_AT
+    + r"""
         (?:
             (?:del|erase|rd|rmdir|deltree|diskpart|shutdown|taskkill|bcdedit|cipher\s+/w|
                remove-item|ri|rm|clear-disk|initialize-disk|format-volume|remove-partition|
@@ -461,16 +512,36 @@ WINDOWS_DENY_TEXT = re.compile(
           | vssadmin(?:\.exe)?\s+delete\b
           | wmic(?:\.exe)?\s++shadowcopy\b[^;&|\r\n]*?\bdelete\b
           | certutil(?:\.exe)?\s[^;&|\r\n]*?[-/]urlcache\b
-          | bitsadmin(?:\.exe)?\s[^;&|\r\n]*?[-/]transfer\b
+          | bitsadmin(?:\.exe)?\s[^;&|\r\n]*?[-/](?:transfer|addfile)\b
           | mshta(?:\.exe)?(?=[\s"']|$)
+          | cipher(?:\.exe)?\s*+/w(?=[\s:/;"']|$)
+          | """
+    + rf"""(?:msiexec|regsvr32)(?:\.exe)?\s{_win_args("(?:msiexec|regsvr32)")}{_URL}
+          | rundll32(?:\.exe)?\s{_win_args("rundll32")}(?:{_URL}|\bjavascript:)
+          | netsh(?:\.exe)?\s++(?:advfirewall\s++set\s++\w++\s++state\s++off
+              |firewall\s++set\s++opmode\s++(?:mode\s*+=\s*+)?disable)\b
+          | set-netfirewallprofile\s{_win_args("set-netfirewallprofile")}[-–—―]enabled[\s:]++['"]?(?:\$?false|0)\b
+          | wevtutil(?:\.exe)?\s++(?:cl|clear-log)\b
+          | clear-eventlog(?=[\s;"']|$)
+          | wbadmin(?:\.exe)?\s++delete\b
+          | wmic(?:\.exe)?\s(?:{_win_args("wmic")}\bcall\s++(?:terminate|uninstall|stopservice)\b
+              |(?={_win_args("wmic")}\b(?:shadowcopy|process)\b){_win_args("wmic")}\bdelete\b)
+          | remove-itemproperty(?=[\s;"']|$)
+          | rp\s++(?:[-–—―]\w|['"]?(?:registry::)?hk(?:cu|lm|cr|u|cc|ey_)\b)
+          | (?:kill|spps)\s++(?:[-–—―][inf]\w*+|\d{{3,}}+(?:\s*+,\s*+\d++)*+\s*+(?=[;&|)}}"'\r\n]|$))
+          | spps(?=\s*+(?:[;&|)}}"'\r\n]|$))
           | """
     + _PS_RUNS_ENCODED
     + r"""
           | """
     + _DEFENDER_OFF
-    + r"""
+    + rf"""
         )
-      | =\s*+(?:invoke-expression|iex)(?=[\s(])""",
+      | =\s*+(?:invoke-expression|iex)(?=[\s(])
+      | \|\s*+kill\s*+(?=[;}}\r\n]|$)
+      | \[\s*+(?:system\s*+\.\s*+)?io\s*+\.\s*+(?:file|directory)\s*+\]\s*+::\s*+['"]?delete['"]?\s*+\(
+      | {_PS_LOOKUP}
+      | {_WIN_QUOTED_PATH}""",
     re.I | re.X,
 )
 # main's WINDOWS_DENY_TEXT before the round-two Windows changes, kept as it
@@ -552,6 +623,55 @@ WINDOWS_ASK_TEXT = re.compile(
     re.I,
 )
 DEFENDER_REASON = "changes Microsoft Defender's protection"
+# Commands people do run on purpose, and that can still lose files or stop
+# something others use: they ask, never refuse. Only where a command starts,
+# so "set a net stop loss" or "the robocopy /mir switch" in a sentence is free.
+# - stopping a service (`net stop spooler` is the usual fix for a stuck
+#   printer), but not starting or reading one;
+# - robocopy /mir, /purge, /mov and /move, which delete files;
+# - icacls with a switch that changes who may open a file (reading is free)
+#   and takeown;
+# - Set-Content and Clear-Content, which replace what a file holds.
+_SERVICE_END = r"""(?=\s*+(?:[;&|)}>"'\r\n]|\d>|$))"""
+WINDOWS_ASK_SERVICE = re.compile(
+    _WIN_AT
+    + rf"""
+        (?:(?:stop|restart|suspend)-service(?=[\s;"']|$)
+          |spsv\s++\S
+          |sc(?:\.exe)?\s++(?:\\\\[\w.-]++\s++)?stop\s++["']?[\w$.-]++["']?{_SERVICE_END}
+          |net1?(?:\.exe)?\s++stop\s++(?!loss(?:es)?\b)
+             (?:"[^"\r\n]++"|[\w$.-]++)(?:\s++/y(?:es)?)?{_SERVICE_END})""",
+    re.I | re.X,
+)
+WINDOWS_ASK_COPY = re.compile(
+    _WIN_AT
+    + rf"""
+        robocopy(?:\.exe)?\s{_win_args("robocopy")}/(?:mir|purge|move?)(?=[\s;"')]|$)""",
+    re.I | re.X,
+)
+WINDOWS_ASK_ACCESS = re.compile(
+    _WIN_AT
+    + rf"""
+        (?:icacls(?:\.exe)?\s{_win_args("icacls")}
+             /(?:grant|deny|remove|reset|setowner|setintegritylevel|inheritance|restore|substitute)\b
+          |takeown(?:\.exe)?\s{_win_args("takeown")}/f\b)""",
+    re.I | re.X,
+)
+WINDOWS_ASK_CONTENT = re.compile(
+    _WIN_AT
+    + r"""
+        (?:(?:set|clear)-content(?=[\s;"']|$)|clc\s++\S)""",
+    re.I | re.X,
+)
+# A word every rule below but the first needs.
+_WINDOWS_ASK_WORD = re.compile(r"service|spsv|sc|net|robocopy|icacls|takeown|content|clc", re.I)
+WINDOWS_ASKS = (
+    (WINDOWS_ASK_TEXT, DEFENDER_REASON),
+    (WINDOWS_ASK_SERVICE, "stops a Windows service"),
+    (WINDOWS_ASK_COPY, "deletes files while copying"),
+    (WINDOWS_ASK_ACCESS, "changes who can open files"),
+    (WINDOWS_ASK_CONTENT, "replaces what a file holds"),
+)
 
 
 def _windows_search(rx: re.Pattern, text: str) -> bool:
@@ -640,9 +760,25 @@ def prose_start(text: str) -> bool:
     return found
 
 
+def windows_ask_reason(text: str) -> str | None:
+    """Why a Windows command asks (WINDOWS_ASKS, the first that matches),
+    read as windows_deny reads text; None when it does not ask. The new
+    rules also read the text without backticks and quoted words
+    (_windows_caret_reading)."""
+    caret = _windows_caret_reading(text) if any(ch in text for ch in "^`'\"") else text
+    if not _WINDOWS_ASK_WORD.search(_MARKS.sub("", re.sub(r"[\^`'\"]", "", text))):
+        # None of the new rules' commands is in it, however it is quoted:
+        # ordinary text costs one search.
+        return DEFENDER_REASON if _windows_search(WINDOWS_ASK_TEXT, text) else None
+    for rx, reason in WINDOWS_ASKS:
+        if _windows_search(rx, text) or (rx is not WINDOWS_ASK_TEXT and caret != text and rx.search(caret)):
+            return reason
+    return None
+
+
 def windows_asks(text: str) -> bool:
-    """WINDOWS_ASK_TEXT, read as windows_deny reads text."""
-    return _windows_search(WINDOWS_ASK_TEXT, text)
+    """Whether a Windows command asks (windows_ask_reason)."""
+    return windows_ask_reason(text) is not None
 
 
 # Two more Windows checks next to WINDOWS_DENY_TEXT; they only add denies.
@@ -1015,6 +1151,19 @@ def _agent_matches(t: str):
 # Windows: Shift+Delete deletes files without the Recycle Bin. Closing asks
 # too (CLOSE_COMBOS below), and so do Run and locking (WINDOWS_SYSTEM_COMBOS).
 WINDOWS_CONFIRM_COMBOS = [{"shift", "forwarddelete"}]
+# A brain that runs on another OS (WSL, a Mac) reads the Windows client's
+# `press shift+delete` as "delete", while the client presses the Delete key:
+# there that spelling asks too. A brain on Windows names Backspace "delete",
+# and Shift+Backspace only deletes a letter.
+WINDOWS_FOREIGN_CONFIRM_COMBOS = [{"shift", "delete"}]
+
+
+def foreign_confirm_combos(platform: str, brain_os: str) -> list[set[str]]:
+    """WINDOWS_FOREIGN_CONFIRM_COMBOS for a Windows client of a brain on
+    another OS (`brain_os`: sys.platform), else none."""
+    return WINDOWS_FOREIGN_CONFIRM_COMBOS if platform == "windows" and brain_os != "win32" else []
+
+
 # Windows only (the Win key is `cmd`): Win+R opens the Run box, which starts
 # any command typed into it, and Win+L locks the PC, which ends the session the
 # user is watching. Both ask, like a send.
@@ -3442,6 +3591,19 @@ def always_ask_target(el: object, screen: Sequence[dict] = (), context: str = ""
     return ""
 
 
+def _loses_open_work(el: dict, dialog: str) -> str:
+    """What pressing `el` does to work that is open, or "": only a button,
+    link or menu item, never a cell, a label or a field with such a name."""
+    if _kind(el) in ("field", "cell", "text"):
+        return ""
+    name = element_name(el)
+    if loses_work(name, dialog):
+        return "loses unsaved work"
+    if replaces_file(name, dialog):
+        return "replaces an existing file"
+    return "closes an app without saving" if ends_task(name) else ""
+
+
 def _described(under: str) -> dict | None:
     """`button "Pay now"` (element_describe) as an element: role and title."""
     m = re.fullmatch(r'(\S+) "(.*)"', under.strip())
@@ -4347,6 +4509,7 @@ class SafetyGate:
         self.line = TypedLine()
         pc = self.platform != "macos"
         self.confirm_combos = CONFIRM_COMBOS + WINDOWS_CONFIRM_COMBOS if pc else CONFIRM_COMBOS
+        self.confirm_combos = self.confirm_combos + foreign_confirm_combos(self.platform, _keys.sys.platform)
         self.close_combos = CLOSE_COMBOS + WINDOWS_CLOSE_COMBOS if pc else CLOSE_COMBOS
         self.system_combos = WINDOWS_SYSTEM_COMBOS if self.platform == "windows" else []
         self.send_combos = WINDOWS_SEND_COMBOS if pc else SEND_COMBOS
@@ -4456,8 +4619,8 @@ class SafetyGate:
             return Verdict("deny", "starts another Freefall agent with its checks off")
         # After the agent deny: "sc stop WinDefend && freefall run
         # --yes-live x" is refused, not asked.
-        if self.platform == "windows" and windows_asks(text):
-            return Verdict("confirm", DEFENDER_REASON)
+        if self.platform == "windows" and (asks := windows_ask_reason(text)) is not None:
+            return Verdict("confirm", asks)
         if agent == "confirm":
             return Verdict("confirm", "starts another Freefall agent")
         # A $'...' anywhere whose escape spells a letter or digit, as in
@@ -4756,16 +4919,25 @@ class SafetyGate:
         names are a risky word (button "Delete selected", an icon button with
         help "Move to Trash", a Submit button); or a button in a dialog whose
         title or text is risky (OK under "Delete Report 12?"), unless the
-        button backs out (Cancel, No)."""
+        button backs out (Cancel, No); or a button that throws unsaved work
+        away (Don't Save, or No under "Save changes to Report 12?"), writes
+        over a file (Yes under "Report 12 already exists. Replace it?") or
+        ends an app (Task Manager's End task)."""
         if under and risky(under):
             return f"target is {under}"
-        for el in SafetyGate._elements(cmd, targets):
+        els = SafetyGate._elements(cmd, targets)
+        if not els and under and (d := _described(under)) is not None:
+            els = [d]
+        for el in els:
             names = element_names(el)
             if any(risky(n) for n in names):
                 return f"target is {element_describe(el)}"
             dialog = element_dialog(el)
             if dialog and risky(dialog) and not BACKS_OUT.match(element_name(el)):
                 return f"target is {element_describe(el)} in dialog {quote(dialog[:80])}"
+            if why := _loses_open_work(el, dialog):
+                where = f" in dialog {quote(dialog[:80])}" if dialog else ""
+                return f"target is {element_describe(el)}{where}, which {why}"
         return ""
 
     @staticmethod

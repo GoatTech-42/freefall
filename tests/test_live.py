@@ -35,6 +35,14 @@ FIXTURE = [
 ]
 
 
+async def start_from_client(s, data):
+    """`live.start` as the client sends it, until the model connected or failed."""
+    await s.receive(json.dumps({"type": "live.start", "data": data}))
+    if s.live_connecting is not None:
+        await asyncio.wait([s.live_connecting])
+        await asyncio.sleep(0)  # its done callback
+
+
 def tone(seconds, amp=0.3, rate=24000):
     a = array.array(
         "h", (int(amp * 32767 * math.sin(2 * math.pi * 220 * i / rate)) for i in range(int(seconds * rate)))
@@ -1013,7 +1021,7 @@ def test_live_protocol_events_route_audio_and_stop():
     async def run():
         s, _ = local_session()
         s.ws, s.local = WS(), False
-        await s.receive(json.dumps({"type": "live.start", "data": {}}))
+        await start_from_client(s, {})
         s.media(bytes([2]) + b"\0" * 12 + tone(0.04))
         await asyncio.sleep(0.05)
         heard = s.live.metrics.audio_s
@@ -1046,7 +1054,7 @@ def test_live_voice_reaches_the_client_only_when_it_asked_for_it(data, voiced):
     async def run():
         s, _ = local_session()
         s.ws, s.local = WS(), False
-        await s.receive(json.dumps({"type": "live.start", "data": data}))
+        await start_from_client(s, data)
         try:
             await s.live.backend.q.put(LiveEvent("audio_out", audio=b"\x01\x02" * 8))
             await s.live.backend.q.put(LiveEvent("transcript_out", text="Done."))
@@ -1846,14 +1854,14 @@ def test_live_missing_key_keeps_session_available_for_retry(monkeypatch, capsys)
         s.emit = AsyncMock()
         try:
             spec = "gemini-live:gemini-4-live"
-            await s.receive(json.dumps({"type": "live.start", "data": {"provider": spec}}))
+            await start_from_client(s, {"provider": spec})
             assert s.live is None
             event = s.emit.await_args
             assert event.args == ("live.state",) and event.kwargs["on"] is False
             assert event.kwargs["provider"] == spec
             assert "GEMINI_API_KEY" in event.kwargs["error"]
             assert event.kwargs["error"].startswith("Live needs a Gemini API key: add one in Settings > Models")
-            await s.receive(json.dumps({"type": "live.start", "data": {}}))
+            await start_from_client(s, {})
             assert s.live is not None
         finally:
             await s.close()
@@ -1876,7 +1884,7 @@ def test_live_connection_failure_closes_backend_and_redacts_error(monkeypatch, c
         s, _ = local_session()
         s.emit = AsyncMock()
         try:
-            await s.receive(json.dumps({"type": "live.start", "data": {}}))
+            await start_from_client(s, {})
             close.assert_awaited_once()
             assert s.live is None
             error = s.emit.await_args.kwargs["error"]
@@ -1904,7 +1912,7 @@ def test_live_start_error_hides_proxy_passwords_with_slash_or_at(monkeypatch, ca
         s, _ = local_session()
         s.emit = AsyncMock()
         try:
-            await s.receive(json.dumps({"type": "live.start", "data": {}}))
+            await start_from_client(s, {})
             assert s.live is None
             return s.emit.await_args.kwargs["error"]
         finally:

@@ -1042,6 +1042,26 @@ def moves_focus(cmd: Command) -> bool:
     return v == "press" and not set(a["keys"]) <= MODIFIER_KEYS
 
 
+# Keys that keep the caret in a field: alone or with Shift, and those that do
+# so with Cmd, Ctrl or Option too (select all, copy, a word back).
+_CARET_KEYS = frozenset({"left", "right", "delete", "forwarddelete", "home", "end"})
+_FIELD_KEYS = _CARET_KEYS | {"up", "down", "space"}
+_FIELD_CHORD_KEYS = _CARET_KEYS | set("acvxzy")
+
+
+def stays_in_field(cmd: Command, down: set[str]) -> bool:
+    """A key line that leaves the keyboard focus in the text field it is in
+    (`down`: SafetyGate.keys_down). Anything not known to stay may leave it."""
+    if cmd.verb == "release":
+        return cmd.args.get("key") not in ("mouse", "all")
+    if not down:
+        return False
+    keys = down - MODIFIER_KEYS
+    if down & CHORD_MODIFIERS:
+        return keys <= _FIELD_CHORD_KEYS
+    return all(k in _FIELD_KEYS or len(k) == 1 for k in keys)
+
+
 # Pointer lines the client refuses as a stale target before posting anything:
 # the frame they were written on is too old where the screen changed (the
 # frame-history check), so no event went out and focus stayed where it was.
@@ -8174,8 +8194,13 @@ class Brain:
                 # break pressed Return in the field, which may have sent it
                 # and moved focus with it.
                 self._verified_focus = None
-            if res.error is None and not (cmd.verb in ("type", "el_type") and leaves_field_at(cmd.args["text"]) < 0):
-                # Focus may have left the password field (or Return sent it).
+            if (
+                res.error is None
+                and not (cmd.verb in ("type", "el_type") and leaves_field_at(cmd.args["text"]) < 0)
+                and not stays_in_field(cmd, self.gate.keys_down(cmd))
+            ):
+                # Focus may have left the password field (or Return sent it);
+                # Backspace, an arrow or select all leaves it there.
                 self._secure_focus = False
         self._track_planned(cmd, res, left_click, clicked)
         launch = self._start_launch
@@ -9197,7 +9222,8 @@ class Brain:
                 failed = disp_task.done() and not disp_task.cancelled() and disp_task.exception() is exc
                 self._model_failed = not failed
                 detail = error_text(exc, limit=500)
-                self.print(f"provider error: {detail[:300]}")
+                # Not the model's fault when Windows blocked the input.
+                self.print(f"{'action failed' if failed else 'provider error'}: {detail[:300]}")
                 self._log("provider_error", error=detail)
             children = [disp_task, *assessments, *watchers]
             for child in children:

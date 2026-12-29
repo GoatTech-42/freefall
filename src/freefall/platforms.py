@@ -27,3 +27,9 @@ def resolve_platform(platform: str | None) -> str:
     if platform not in PLATFORMS:
         raise ValueError(f"unknown platform {platform!r}")
     return platform
+
+
+def this_computer(platform: str | None) -> str:
+    """How a text the user reads names their machine: "this Mac", "this PC"
+    on Windows, "this computer" elsewhere."""
+    return {"macos": "this Mac", "windows": "this PC"}.get(resolve_platform(platform), "this computer")

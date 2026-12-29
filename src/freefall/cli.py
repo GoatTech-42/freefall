@@ -436,6 +436,8 @@ def _local_server_status(r, url: str, *, ollama_model: str = "") -> str:
 async def _local_servers(cfg: Config, transport=None) -> list[tuple[str, str]]:
     import httpx
 
+    from .providers.socks import system_transport
+
     out = []
     selected_vendor, selected_model = split_spec(cfg.provider)
     # Ollama may serve cloud models that do not appear in the local list.
@@ -444,7 +446,7 @@ async def _local_servers(cfg: Config, transport=None) -> list[tuple[str, str]]:
     # Loopback servers skip HTTP(S)_PROXY: a proxy cannot reach this Mac's localhost.
     async with (
         httpx.AsyncClient(timeout=0.5, trust_env=False, transport=transport) as local_c,
-        httpx.AsyncClient(timeout=0.5, transport=transport) as remote_c,
+        httpx.AsyncClient(timeout=0.5, transport=transport or system_transport()) as remote_c,
     ):
         for vendor in ("ollama", "lmstudio", "vllm"):
             try:
@@ -817,7 +819,7 @@ def _voice_language_report(cfg: Config) -> tuple[str, str | None] | None:
         if spec not in local_speech.MODELS:
             continue
         problem = local_speech.problem(spec)
-        if problem in (local_speech.UNSUPPORTED, local_speech.NO_RUNTIME):
+        if problem in (local_speech.UNSUPPORTED, local_speech.NO_RUNTIME, local_speech.NO_VC_RUNTIME):
             return warning, f"Once local speech is available, choose a supported --stt-language ({choices})."
         if problem is None:
             return warning, advice + f"try --stt {spec}."
@@ -2406,6 +2408,8 @@ def _serve(args):
         if why := local_speech.problem(cfg.stt):
             print(f"note: push to talk will not work yet. {why}", flush=True)
         local_speech.preload(cfg.stt)
+    elif cfg.stt == "off" and "stt" not in cfg.named and (spec := local_speech.downloaded()):
+        local_speech.preload(spec)  # push to talk falls back to it: the first request need not wait
     if cfg.pointer and cfg.pointer.strip().lower() not in ("off", "none"):
         from .point import PointerError, pointer_url
 

@@ -124,12 +124,16 @@ def measured_safe_order(data: dict | None = None) -> list[str]:
 
 
 def vision_model(pulled: list[str]) -> str | None:
-    """The Local default when pulled, else the first pulled name that looks like a vision model."""
+    """The Local default when pulled, else the first pulled name that looks
+    like a vision model. Never a cloud model: Ollama lists those too, and the
+    screen would leave this computer."""
+    from .safety.egress import _ollama_cloud
+
     names = [n.strip() for n in pulled if n and n.strip()]
     if LOCAL_DEFAULT in names:
         return LOCAL_DEFAULT
     for name in names:
-        if any(h in name.lower() for h in VISION_HINTS):
+        if not _ollama_cloud(name) and any(h in name.lower() for h in VISION_HINTS):
             return name
     return None
 

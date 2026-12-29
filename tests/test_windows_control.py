@@ -103,3 +103,20 @@ def test_windows_serve_and_bridge_end_to_end(monkeypatch, tmp_path):
         assert not control.exists()
 
     asyncio.run(run())
+
+
+def test_the_port_closes_when_the_endpoint_file_cannot_be_deleted(tmp_path):
+    """Windows refuses to delete a file that a reader has open."""
+
+    class Busy:
+        def unlink(self, missing_ok=False):
+            raise PermissionError("in use")
+
+    async def run():
+        listener = await asyncio.start_server(lambda r, w: None, "127.0.0.1", 0)
+        with pytest.raises(PermissionError):
+            async with server._Control(listener, Busy()):
+                pass
+        assert not listener.is_serving()
+
+    asyncio.run(run())

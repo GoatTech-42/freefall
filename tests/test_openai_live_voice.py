@@ -13,6 +13,8 @@ from freefall.config import Config
 from freefall.live.openai import OpenAIRealtimeBackend
 from freefall.server.session import Session
 
+from test_live import start_from_client
+
 
 @pytest.mark.parametrize(("data", "mode"), [({}, "text"), ({"speak": True}, "audio"), ({"speak": "yes"}, "text")])
 def test_openai_live_reply_mode(monkeypatch, data, mode):
@@ -29,7 +31,7 @@ def test_openai_live_reply_mode(monkeypatch, data, mode):
         )
         session = Session(cfg, ws=AsyncMock())
         try:
-            await session.receive(json.dumps({"type": "live.start", "data": data}))
+            await start_from_client(session, data)
             update = json.loads(socket.send.await_args_list[0].args[0])
             assert update["type"] == "session.update"
             assert update["session"]["output_modalities"] == [mode]

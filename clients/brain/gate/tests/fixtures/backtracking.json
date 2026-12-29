@@ -243,7 +243,20 @@
   "eval $(x ",
   "$($($(sh ",
   "python3 <(",
-  "node -e $("
+  "node -e $(",
+  "robocopy \"a\" ",
+  "robocopy \"a & ",
+  "cmd /c robocopy ",
+  "$a=wmic ",
+  "$a[0] = ",
+  "gps {x} ",
+  "gps x | kill ",
+  "? { x } | ",
+  "conhost --width 80 ",
+  "msiexec /i -a ",
+  "spsv a, ",
+  "call net stop ",
+  "kill 123, "
  ],
  "sizes": [
   10,

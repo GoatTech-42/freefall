@@ -407,11 +407,12 @@ pub fn windows_deny_v1(text: &str) -> bool {
 
 /// Python `WINDOWS_ASKS` after the Defender rule: commands people run on
 /// purpose that can still lose files or stop a service, each with its reason.
-fn windows_ask_more() -> [(&'static Fancy, &'static str); 4] {
+fn windows_ask_more() -> [(&'static Fancy, &'static str); 5] {
     static SERVICE: OnceLock<Fancy> = OnceLock::new();
     static COPY: OnceLock<Fancy> = OnceLock::new();
     static ACCESS: OnceLock<Fancy> = OnceLock::new();
     static CONTENT: OnceLock<Fancy> = OnceLock::new();
+    static KILL: OnceLock<Fancy> = OnceLock::new();
     [
         (
             windows_extra_re(pypatterns::WINDOWS_ASK_SERVICE, &SERVICE),
@@ -428,6 +429,10 @@ fn windows_ask_more() -> [(&'static Fancy, &'static str); 4] {
         (
             windows_extra_re(pypatterns::WINDOWS_ASK_CONTENT, &CONTENT),
             "replaces what a file holds",
+        ),
+        (
+            windows_extra_re(pypatterns::WINDOWS_ASK_KILL, &KILL),
+            "ends a running app",
         ),
     ]
 }

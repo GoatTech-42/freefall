@@ -872,7 +872,8 @@ fn escape_twice_mid_batch_stops_before_the_next_command_in_any_mode() {
     let (mut c, mut brain, h) = session(Mode::Background, true);
     c.capture_once().unwrap();
     while !brain.idle() {}
-    c.set_user_monitor(monitor(vec![vec![], vec![esc(1.0), esc(1.2)]]));
+    let posted = h.posted.clone();
+    c.set_user_monitor(esc_after(move || posted.borrow().len() == 3)); // once c1 clicked
     let bg = |id: &str, n: u32| json!({"cmd_id": id, "line": format!("click {n} {n}"), "frame_seq": 1, "mode": "background"});
     brain.say(
         "computer.commands",
@@ -2064,6 +2065,84 @@ fn a_stop_during_a_screen_read_sends_nothing_of_it() {
     assert!(c.stopped());
     assert_eq!(brain.expect("computer.input.nack")["scope"], json!("escape"));
     assert!(brain.idle(), "no answer after the stop");
+}
+
+/// Runs `cmds` while the user does `events` once the controls were read (a read
+/// can take seconds in a busy app): the notice, each result and what was done.
+fn during_the_read(
+    (mut c, mut brain, h): (Client<MemTransport>, Brain, FakeHandles),
+    cmds: Value,
+    events: Vec<UserEvent>,
+) -> (Value, Vec<Value>, FakeHandles) {
+    c.cfg.drive_consent = c.cfg.mode == Mode::Drive;
+    let (reads, before) = (h.ax_reads.clone(), h.ax_reads.borrow().len());
+    c.set_user_monitor(after(move || reads.borrow().len() > before, events));
+    brain.say("computer.commands", json!({ "cmds": cmds }));
+    c.pump(T).unwrap();
+    let nack = brain.expect("computer.input.nack");
+    let results = brain.expect("computer.command.results")["results"].clone();
+    if c.stopped() && nack["scope"] == json!("user-input") {
+        // In Drive the first Esc is a takeover already; the second then stops.
+        let stop = brain.expect("computer.input.nack");
+        assert_eq!((&stop["scope"], &stop["cmd_ids"]), (&json!("escape"), &json!([])));
+    }
+    assert!(brain.idle(), "each line is answered once");
+    (nack, results.as_array().unwrap().clone(), h)
+}
+
+#[test]
+fn a_stop_or_takeover_while_a_line_reads_the_controls_ends_that_line_too() {
+    let press = |mode: &str| json!({"cmd_id": "c1", "line": "press #3", "frame_seq": 1, "mode": mode, "element": {"table": "t1", "n": 3}});
+    let typed = |mode: &str| json!({"cmd_id": "c1", "line": "type \"ada\"", "frame_seq": 1, "mode": mode});
+    let stop = || vec![esc(1.0), esc(1.2)];
+    for (mode, events, scope, first) in [
+        (Mode::Background, stop(), "escape", press("background")),
+        (Mode::Background, stop(), "escape", typed("background")),
+        (Mode::Drive, stop(), "user-input", typed("drive")),
+        (Mode::Drive, vec![CLICK], "user-input", press("drive")),
+        (Mode::Drive, vec![CLICK], "user-input", typed("drive")),
+    ] {
+        let what = format!("{scope} during {first}");
+        let next = json!({"cmd_id": "c2", "line": "press f5", "frame_seq": 1, "mode": mode.as_str()});
+        let (nack, results, h) = during_the_read(login_session(mode), json!([first, next]), events);
+        assert_eq!(
+            (&nack["scope"], &nack["cmd_ids"]),
+            (&json!(scope), &json!(["c1", "c2"])),
+            "{what}"
+        );
+        assert_eq!(results.len(), 2, "{what}: {results:?}");
+        for (r, id) in results.iter().zip(["c1", "c2"]) {
+            assert_eq!(r["cmd_id"], json!(id), "{what}");
+            assert_eq!(r["error"], json!("bad_command: interrupted by the user"), "{what}");
+        }
+        assert!(h.posted.borrow().is_empty() && h.acted.borrow().is_empty(), "{what}");
+    }
+}
+
+#[test]
+fn a_stop_while_a_password_field_takes_the_focus_types_nothing() {
+    let (mut c, mut brain, h) = login_session(Mode::Drive);
+    c.cfg.drive_consent = true;
+    let acted = h.acted.clone();
+    c.set_user_monitor(esc_after(move || !acted.borrow().is_empty()));
+    let line = json!({"cmd_id": "c1", "line": "type #2 \"x\"", "frame_seq": 1, "mode": "drive", "element": {"table": "t1", "n": 2}, "confirmed": true});
+    brain.say("computer.commands", json!({"cmds": [line]}));
+    c.pump(T).unwrap();
+    brain.expect("computer.input.nack");
+    let r = brain.expect("computer.command.results")["results"].clone();
+    assert_eq!(r.as_array().map(Vec::len), Some(1));
+    assert_eq!(r[0]["error"], json!("bad_command: interrupted by the user"));
+    assert!(c.stopped() && h.posted.borrow().is_empty());
+}
+
+#[test]
+fn a_click_while_a_background_line_reads_the_controls_stops_nothing() {
+    // The user keeps working in another app there.
+    let (mut c, mut brain, h) = login_session(Mode::Background);
+    let (reads, before) = (h.ax_reads.clone(), h.ax_reads.borrow().len());
+    c.set_user_monitor(after(move || reads.borrow().len() > before, vec![CLICK]));
+    let r = command(&mut brain, &mut c, json!([bg("c1", "type \"ada\"")]));
+    assert_eq!(r[0]["ok"], json!(true), "{r:?}");
 }
 
 #[test]

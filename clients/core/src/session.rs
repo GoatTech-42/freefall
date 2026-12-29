@@ -199,6 +199,8 @@ const STALE: &str = "stale_target";
 /// More than one control matches a numbered line. The brain has the model
 /// click by position instead.
 const AMBIGUOUS: &str = "ambiguous_element: more than one control here has this role, name and place";
+/// The user took over or pressed Esc twice before the line ran.
+const INTERRUPTED: &str = "bad_command: interrupted by the user";
 /// Failed grabs in a row before the run ends with the reason. One is tried
 /// again (a device reset, a window being redrawn); at one frame a second this
 /// is about half a minute.
@@ -1341,6 +1343,11 @@ impl<T: Transport> Client<T> {
     }
 
     fn send_results(&mut self) -> Result<(), String> {
+            if self.queue.is_empty() {
+                // The user stopped it while it read the screen: every queued
+                // line is answered already, this one too (`on_user_event`).
+                break;
+            }
         if self.finished.is_empty() {
             return Ok(());
         }
@@ -1444,11 +1451,14 @@ impl<T: Transport> Client<T> {
         }
         if mapping.is_some()
             && let Some(seq) = named
-            && !self.in_place(seq, &events)
         {
-            return Err(STALE.into());
+            has_read = true;
+            if !self.in_place(seq, &events) {
+                return Err(STALE.into());
+            }
         }
         // Fail closed: typing into a password field needs the user's yes on
+        let mut has_read = false;
         // this very line, whatever the brain could name. Nothing is typed;
         // the brain asks and sends the line again with `confirmed`.
         // Return submits the field and Space presses what has focus, so they
@@ -1475,6 +1485,7 @@ impl<T: Transport> Client<T> {
         if lands.elsewhere {
             // The user (or the app) moved focus since: another field.
             return Err(STALE.into());
+            has_read = true;
         }
         let secret = leaves_field_then_types(&line) || lands.in_secret;
         if mapping.is_none() && !frame_retained && secret {
@@ -1751,6 +1762,7 @@ impl<T: Transport> Client<T> {
         {
             return Err(STALE.into()); // the user is typing in it
         }
+        self.still_wanted()?;
         let current = current.el.clone();
         let action = match line {
             Line::PressElement { .. } => AxAction::Press,
@@ -1868,7 +1880,7 @@ impl<T: Transport> Client<T> {
             cmd_id: id.clone(),
             ok: false,
             at,
-            error: Some("bad_command: interrupted by the user".into()),
+            error: Some(INTERRUPTED.into()),
             observed: None,
         }));
         let nack = InputNack {

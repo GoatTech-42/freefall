@@ -3,7 +3,7 @@
 build-msi.ps1 runs this with the build venv's Python, after it installs the
 pip pinned in build-pip-lock.txt, so each launcher is the one pip writes for
 every console script: distlib's t64.exe with a small zip after it. freefall
-runs `freefall.cli:main`; freefall-brain runs the script freefall-brain.py
+runs `freefall.cli:entry`; freefall-brain runs the script freefall-brain.py
 next to this file (`freefall.cli serve`). No program of our own ships;
 scripts/ci/check_msi.py checks the t64.exe part against its SHA-256.
 
@@ -24,7 +24,7 @@ import os
 import sys
 
 DEFAULT_PYTHON = "..\\brain\\python\\python.exe"
-DEFAULT_ENTRY = "freefall = freefall.cli:main"
+DEFAULT_ENTRY = "freefall = freefall.cli:entry"
 DEFAULT_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "freefall-brain.py")
 
 

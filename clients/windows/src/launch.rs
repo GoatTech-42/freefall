@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use freefall_client_core::protocol::Mode;
 
+use crate::names::{self, Asked};
 use crate::winlist::{FOLDER_CLASSES, RawWindow, exe_matches};
 
 /// How long a started app may take to show its window. A Store app's first
@@ -38,16 +39,21 @@ pub struct Launch {
     pub also: &'static [&'static str],
 }
 
-/// `--private` takes a process name (`notepad`, `CalculatorApp`): the apps
-/// Background may open, by that name, started from `windows_dir`.
+/// `--private` takes a process name (`notepad`, `CalculatorApp`) or an everyday
+/// one (`Calculator`): the apps Background may open, by that name, started
+/// from `windows_dir`.
 pub fn launch_for(name: &str, windows_dir: &Path) -> Option<Launch> {
-    let stem = name
-        .trim()
-        .rsplit(['\\', '/'])
-        .next()
-        .unwrap_or_default()
+    // A path or a process number names one copy: none is opened in its place.
+    let Asked::Name(name) = names::asked(name) else {
+        return None;
+    };
+    // An everyday name (Calculator) opens what its program name does.
+    let name = names::programs_called(name)
+        .first()
+        .copied()
+        .unwrap_or(name)
         .to_lowercase();
-    let stem = stem.strip_suffix(".exe").unwrap_or(&stem);
+    let stem = name.strip_suffix(".exe").unwrap_or(&name);
     let system = windows_dir.join("System32");
     let launch = |program: PathBuf, args: &[&str], shown, folder| Launch {
         program,
@@ -239,11 +245,18 @@ mod tests {
         for other in ["cmd", "powershell", "calc", "x", "", "notepad\\", "explorer.exe.lnk"] {
             assert_eq!(launch_for(other, &win()), None, "{other}");
         }
-        // A path keeps only its file name: the program still comes from the Windows folder.
-        assert_eq!(
-            launch_for(r"D:\tools\notepad.exe", &win()).unwrap().program,
-            win().join("System32").join("notepad.exe")
-        );
+        // The names people use open the same.
+        for (everyday, process) in [
+            ("Calculator", "CalculatorApp"),
+            (" Settings ", "SystemSettings"),
+            ("File Explorer", "explorer"),
+        ] {
+            assert_eq!(launch_for(everyday, &win()), launch_for(process, &win()), "{everyday}");
+        }
+        // A path or a process number is one copy: no other is opened for it.
+        for copy in [r"D:\tools\notepad.exe", "pid:42"] {
+            assert_eq!(launch_for(copy, &win()), None, "{copy}");
+        }
     }
 
     #[test]

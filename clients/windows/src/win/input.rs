@@ -39,6 +39,7 @@ use windows::core::BOOL;
 
 use super::{at_point, monitor, probe};
 use crate::background::{self, Answer, Msg, TaskWindow};
+use crate::elevated;
 use crate::keys::{self, EXTRA_INFO, Record};
 use crate::surface::{self, Gesture};
 use crate::winlist;
@@ -202,8 +203,22 @@ fn edit_style(h: HWND) -> u32 {
 }
 
 /// `ES_PASSWORD` on an edit of any class (`Edit`, WinForms, VCL, RichEdit).
-fn is_password_style(h: HWND) -> bool {
-    is_text_control(h) && (edit_style(h) & winlist::ES_PASSWORD) != 0
+pub(super) fn is_password_style(h: HWND) -> bool {
+    // The style first: it is the quicker question, asked of every child window.
+    edit_style(h) & winlist::ES_PASSWORD != 0 && is_text_control(h)
+}
+
+/// A boolean `true` for UI Automation. It owns nothing, so it needs no clear.
+pub(super) fn variant_true() -> VARIANT {
+    VARIANT {
+        Anonymous: VARIANT_0 {
+            Anonymous: ManuallyDrop::new(VARIANT_0_0 {
+                vt: VT_BOOL,
+                Anonymous: VARIANT_0_0_0 { boolVal: VARIANT_TRUE },
+                ..Default::default()
+            }),
+        },
+    }
 }
 
 /// Whether UI Automation reports a password field at `h` or anywhere inside
@@ -213,17 +228,8 @@ fn uia_holds_password(uia: Option<&IUIAutomation>, h: HWND) -> bool {
     let Some(uia) = uia else {
         return true;
     };
-    let truth = VARIANT {
-        Anonymous: VARIANT_0 {
-            Anonymous: ManuallyDrop::new(VARIANT_0_0 {
-                vt: VT_BOOL,
-                Anonymous: VARIANT_0_0_0 { boolVal: VARIANT_TRUE },
-                ..Default::default()
-            }),
-        },
-    };
-    // SAFETY: read-only UIA queries on a window of the target; a VT_BOOL
-    // VARIANT owns nothing, so it needs no clear.
+    let truth = variant_true();
+    // SAFETY: read-only UIA queries on a window of the target.
     unsafe {
         let Ok(el) = uia.ElementFromHandle(h) else {
             return true;
@@ -1025,6 +1031,19 @@ impl WinInput {
                 &on_target,
                 takes_input(front, target),
             )?;
+        } else {
+            let mut cursor = POINT::default();
+            // SAFETY: a plain read into our own struct.
+            let _ = unsafe { GetCursorPos(&mut cursor) };
+            elevated::check_points(events, (cursor.x as f64, cursor.y as f64), &|x, y| {
+                let at = POINT {
+                    x: x.floor() as i32,
+                    y: y.floor() as i32,
+                };
+                // SAFETY: a plain query; null over no window.
+                let pid = probe::pid_of(unsafe { WindowFromPoint(at) });
+                pid != 0 && probe::outranked(pid)
+            })?;
         }
         let (screen, front_layout) = screen_and_layout();
         let layout = self.held_layout.for_batch(front_layout);
@@ -1089,6 +1108,14 @@ impl Input for WinInput {
         target: Option<TargetBinding>,
     ) -> Result<&'static str, String> {
         self.typed_check = None;
+        // Before anything goes out. Letting go (`release_all`) is not here.
+        if let Some(why) = super::desk::away() {
+            return Err(crate::desk::refusal(why));
+        }
+        elevated::check(
+            target.is_some_and(|t| probe::outranked(t.pid)),
+            probe::front_outranked(),
+        )?;
         match mode {
             Mode::Background => {
                 self.start_key_at = None;

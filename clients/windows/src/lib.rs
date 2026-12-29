@@ -24,11 +24,16 @@
 
 pub mod background;
 pub mod brain;
+pub mod desk;
+pub mod displays;
+pub mod elevated;
 pub mod frame;
 pub mod front;
 pub mod hooks;
 pub mod keys;
 pub mod launch;
+pub mod names;
+pub mod secrets;
 pub mod surface;
 pub mod tray;
 pub mod uia;
@@ -53,7 +58,7 @@ pub const CLIENT_NAME: &str = concat!(
 pub fn disclosure(a: &Args) -> String {
     let what = match &a.private {
         Some(name) => format!("only the windows of {name} (Private mode)"),
-        None => "your full screen (display 1)".into(),
+        None => format!("your full screen (display {})", a.display.unwrap_or(1)),
     };
     let what = if a.live {
         format!("{what} and your microphone (Live)")
@@ -65,8 +70,8 @@ pub fn disclosure(a: &Args) -> String {
     format!(
         "Freefall is sharing {what} with the brain at {} until this run ends. \
          Windows draws a yellow border around what is shared. Press Esc twice to stop everything. \
-         Esc twice may not reach Freefall while a window running as administrator has focus; \
-         click another window first, or close this terminal to stop.",
+         While a window running as administrator has focus, Esc twice cannot reach Freefall, so it \
+         neither clicks nor types until you click another window; close this terminal to stop it.",
         a.brain
     )
 }
@@ -74,6 +79,10 @@ pub fn disclosure(a: &Args) -> String {
 /// The binary: `--fake` runs the fake backends on any OS; otherwise the real
 /// Windows backends (Windows only).
 pub fn main() -> i32 {
+    // Asked alone: which numbers `--display` takes. Nothing is captured.
+    if std::env::args().skip(1).eq(["--list-displays"]) {
+        return runner::exit_code(list_displays().map(|lines| println!("{lines}")));
+    }
     let a = match runner::cli_args(CLIENT_NAME) {
         Ok(a) => a,
         Err(code) => return code,
@@ -88,6 +97,18 @@ pub fn main() -> i32 {
         run_real(&a, print)
     };
     runner::exit_code(result)
+}
+
+#[cfg(windows)]
+fn list_displays() -> Result<String, String> {
+    win::init()?;
+    let lines: Vec<String> = win::displays::list()?.iter().map(displays::Display::line).collect();
+    Ok(lines.join("\n"))
+}
+
+#[cfg(not(windows))]
+fn list_displays() -> Result<String, String> {
+    Err("--list-displays runs on Windows only".into())
 }
 
 /// A real run, with the bundled brain started first when none listens
@@ -151,21 +172,30 @@ fn private_target(a: &Args, output: &mut impl FnMut(String)) -> Result<Option<Ta
     // Background and Drive open the app they are asked to share when it is
     // not running yet (launch.rs); Dry run and Guide only look for it.
     let windows_dir = launch::windows_dir(std::env::var_os("SystemRoot"));
-    match a.private.as_deref() {
-        Some(name) => launch::find_or_open(
-            name,
-            a.mode,
-            &windows_dir,
-            &mut |n: &str| win::find_target(n),
-            &mut win::find_folder_target,
-            &mut |l: &launch::Launch| launch::start(l, &windows_dir, win::spawn_alone),
-            launch::OPEN_WAIT,
-            launch::OPEN_POLL,
-            output,
-        )
-        .map(Some),
-        None => Ok(None),
+    let Some(name) = a.private.as_deref() else {
+        return Ok(None);
+    };
+    let target = launch::find_or_open(
+        name,
+        a.mode,
+        &windows_dir,
+        &mut |n: &str| win::find_target(n),
+        &mut win::find_folder_target,
+        &mut |l: &launch::Launch| launch::start(l, &windows_dir, win::spawn_alone),
+        launch::OPEN_WAIT,
+        launch::OPEN_POLL,
+        output,
+    )?;
+    if win::probe::outranked(target.pid) {
+        output(elevated::before_the_run(&shared_name(name, target), a.mode)?);
     }
+    Ok(Some(target))
+}
+
+/// What the brain and the user hear the app called.
+#[cfg(windows)]
+fn shared_name(name: &str, target: TargetBinding) -> String {
+    names::shared_as(name, win::probe::image_path(target.pid).as_deref())
 }
 
 #[cfg(not(windows))]
@@ -180,6 +210,15 @@ fn real(
     owner_token: Option<String>,
     output: impl FnMut(String),
 ) -> Result<(), String> {
+    // From here on the app goes by its program's name: a path or a process
+    // number stays on this PC.
+    let a = &Args {
+        private: match (target, a.private.as_deref()) {
+            (Some(t), Some(name)) => Some(shared_name(name, t)),
+            _ => None,
+        },
+        ..a.clone()
+    };
     let backends = win::backends(target, a.mode == freefall_client_core::protocol::Mode::Background)?;
     let monitor = win::monitor::Monitor::start()?;
     let hooks = RunHooks {
@@ -236,6 +275,8 @@ mod tests {
             disclosure(&full).contains("running as administrator has focus"),
             "the hooks' known gap is said"
         );
+        let second = runner::parse_args(&["--display".to_string(), "2".to_string()]).unwrap();
+        assert!(disclosure(&second).contains("your full screen (display 2)"));
         let private = runner::parse_args(&["--private".to_string(), "notepad".to_string()]).unwrap();
         assert!(disclosure(&private).contains("only the windows of notepad"));
         let talk = runner::parse_args(&["--voice".to_string()]).unwrap();

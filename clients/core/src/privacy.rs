@@ -100,6 +100,12 @@ pub const PASSWORD_MANAGER_APPS: &[&str] = &[
     "dashlane",
     "lastpass",
     "protonpass",
+    // Keeper's own app: "keeper" alone is also other programs' name.
+    "keeperpasswordmanager",
+    "enpass",
+    "nordpass",
+    // Password Safe.
+    "pwsafe",
     // Windows: the credential prompt (Windows Security).
     "credentialuibroker",
     // Linux: GNOME Passwords and Keys, its prompt, KDE Wallet Manager.
@@ -286,7 +292,7 @@ pub enum Refusal {
 
 pub const CROP_PADDING_PT: f64 = 8.0;
 
-fn intersect(a: [f64; 4], b: [f64; 4]) -> Option<[f64; 4]> {
+pub fn intersect(a: [f64; 4], b: [f64; 4]) -> Option<[f64; 4]> {
     let x1 = a[0].max(b[0]);
     let y1 = a[1].max(b[1]);
     let x2 = (a[0] + a[2]).min(b[0] + b[2]);
@@ -1431,6 +1437,10 @@ mod tests {
             "Dashlane.exe",
             "LastPass.exe",
             r"C:\Program Files\Proton\Pass\Proton Pass.exe",
+            r"C:\Users\me\AppData\Local\keeperpasswordmanager\keeperpasswordmanager.exe",
+            r"C:\Program Files (x86)\Enpass\Enpass.exe",
+            r"C:\Users\me\AppData\Local\Programs\nordpass\NordPass.exe",
+            r"C:\Program Files\Password Safe\pwsafe.exe",
             r"C:\Windows\System32\CredentialUIBroker.exe",
             "/usr/bin/keepassxc",
             "/opt/1Password/1password",
@@ -1445,6 +1455,8 @@ mod tests {
         for (exe, title) in [
             (r"C:\Windows\System32\notepad.exe", "passwords.txt - Notepad"),
             ("/usr/bin/FixtureApp", "FixtureApp"),
+            // A game or a bookkeeping app may be called Keeper: it is not a vault.
+            (r"C:\Program Files\Keeper\Keeper.exe", "Keeper"),
             (r"C:\Program Files\Mozilla Firefox\firefox.exe", "Bitwarden blog"),
             // The title rule is for the system's own windows, with the exact title.
             (r"C:\Program Files\Mozilla Firefox\firefox.exe", "Credential Manager"),

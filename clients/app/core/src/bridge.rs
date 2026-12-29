@@ -24,7 +24,7 @@ use freefall_client_core::session::UserMonitor;
 use freefall_client_core::ui::{AudioMsg, CompanionState, ConfirmAnswer, UiEvent};
 use serde::Serialize;
 
-use crate::os::{AppEntry, BackendFactory};
+use crate::os::{AppEntry, BackendFactory, DisplayEntry};
 use crate::overlay::OverlayModel;
 use crate::owner::OwnerToken;
 
@@ -51,7 +51,7 @@ impl AppError {
     fn new(code: &'static str) -> Self {
         AppError { code, detail: None }
     }
-    fn with(code: &'static str, detail: impl Into<String>) -> Self {
+    pub(crate) fn with(code: &'static str, detail: impl Into<String>) -> Self {
         AppError {
             code,
             detail: Some(detail.into()),
@@ -162,6 +162,8 @@ struct Shared {
     owner: Option<OwnerToken>,
     /// Where the brain really is when the launcher moved it off a busy port.
     brain_url: Option<String>,
+    /// The display full screen tasks share, by its key. None: display 1.
+    display: Option<String>,
 }
 
 #[derive(Clone)]
@@ -189,6 +191,7 @@ impl Bridge {
                 drive_consent: false,
                 owner: None,
                 brain_url: None,
+                display: None,
             })),
         }
     }
@@ -239,6 +242,29 @@ impl Bridge {
     pub fn list_apps(&self) -> Result<Vec<AppEntry>, AppError> {
         let apps = self.factory.list_apps().map_err(|e| AppError::with("backend", e))?;
         Ok(shown(apps))
+    }
+
+    /// Displays for the full screen picker.
+    pub fn list_displays(&self) -> Result<Vec<DisplayEntry>, AppError> {
+        self.factory.list_displays().map_err(|e| AppError::with("backend", e))
+    }
+
+    /// The display the next full screen tasks share: a `DisplayEntry::key`,
+    /// or None for the main one. A Private mode task follows its app instead.
+    pub fn set_display(&self, key: Option<&str>) {
+        self.shared.lock().unwrap().display = key.map(str::to_string);
+    }
+
+    /// The number the chosen display has now. One that is gone fails the
+    /// task: it never falls back to a screen the user did not choose.
+    fn display_now(&self) -> Result<Option<u32>, String> {
+        let Some(key) = self.shared.lock().unwrap().display.clone() else {
+            return Ok(None);
+        };
+        let there = self.factory.list_displays()?;
+        there.iter().find(|d| d.key == key).map(|d| Some(d.id)).ok_or_else(|| {
+            "the display you chose is not connected, so nothing was shared. Connect it or choose another one".into()
+        })
     }
 
     /// The user's answer from the confirm pill. Only an open confirmation
@@ -522,6 +548,7 @@ impl Bridge {
         private: Option<&str>,
         stop: &Arc<AtomicBool>,
     ) -> Result<(), String> {
+        let display = if private.is_none() { self.display_now()? } else { None };
         let mut prepared = self.factory.build(mode, private)?;
         if private.is_some() {
             self.may_share(prepared.hooks.target.pid)?;
@@ -569,7 +596,7 @@ impl Bridge {
                 .unwrap_or_else(|| self.cfg.brain_url.clone()),
             text: text.map(str::to_string),
             mode,
-            private: private.map(str::to_string),
+            private: private.map(|name| prepared.app.take().unwrap_or_else(|| name.to_string())),
             fake: false,
             seconds: self.cfg.seconds,
             yes: false,
@@ -581,6 +608,7 @@ impl Bridge {
             confirm_ask: false,
             // Password manager windows stay black in every frame.
             show_password_managers: false,
+            display,
         };
         let name = self.factory.client_name();
         let this = self.clone();
@@ -776,7 +804,11 @@ mod tests {
     #[test]
     fn an_app_the_model_never_sees_is_neither_listed_nor_shared() {
         // Another name than the other tests use: the list is one per process.
-        let app = |name: &str, pid| AppEntry { name: name.into(), pid };
+        let app = |name: &str, pid| AppEntry {
+            ask: name.into(),
+            name: name.into(),
+            pid,
+        };
         let apps = vec![app("FixtureApp", 1), app("Some-Diary", 2)];
         let (b, _) = bridge("ws://127.0.0.1:1/v1/session");
         assert_eq!(b.may_share(99), Ok(()), "without a list nothing is asked");
@@ -787,6 +819,28 @@ mod tests {
         b.hide_apps(&[]);
         assert_eq!(yes, Ok(()));
         assert!(unknown.unwrap_err().contains("never sees this app"));
+    }
+
+    #[test]
+    fn a_chosen_display_that_is_gone_fails_the_task_instead_of_sharing_another() {
+        let (b, _) = bridge("ws://127.0.0.1:1/v1/session");
+        assert_eq!(b.display_now(), Ok(None));
+        let there = b.list_displays().unwrap();
+        assert_eq!(
+            (there.len(), there[0].name.as_str(), there[0].primary),
+            (1, "Display 1", true)
+        );
+        b.set_display(Some(&there[0].key));
+        assert_eq!(b.display_now(), Ok(Some(1)));
+        b.set_display(Some("unplugged"));
+        let t = wait_not_running(&b, b.ask("look", "dry-run", None).unwrap());
+        assert_eq!(t.state, TaskState::Failed);
+        assert!(t.error.unwrap().contains("not connected"));
+        // An app has its own display.
+        let t = wait_not_running(&b, b.ask("look", "dry-run", Some("FixtureApp")).unwrap());
+        assert!(!t.error.unwrap().contains("the display you chose"));
+        b.set_display(None);
+        assert_eq!(b.display_now(), Ok(None));
     }
 
     #[test]

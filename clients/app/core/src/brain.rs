@@ -765,7 +765,7 @@ mod tests {
             }
         }
         let output = Arc::new(Mutex::new(Vec::new()));
-        read_lines(Broken(b"note: ready\nerror: no mem"), output.clone())
+        read_lines(Broken(b"note: ready\nerror: no mem"), output.clone(), &Log::default())
             .join()
             .unwrap();
         assert_eq!(*output.lock().unwrap(), ["note: ready", "error: no mem"]);

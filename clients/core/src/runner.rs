@@ -4,7 +4,7 @@
 //! freefall-windows [--fake] [--brain ws://127.0.0.1:8765/v1/session] [--text "..."]
 //!                  [--mode dry-run|background|guide|drive --drive-consent] [--private NAME] [--seconds N]
 //!                  [--voice | --voice-file WAV] [--live [--live-provider SPEC] [--speak]]
-//!                  [--confirm ask|deny] [--yes] [--show-password-managers]
+//!                  [--display N] [--confirm ask|deny] [--yes] [--show-password-managers]
 //! ```
 //!
 //! A task is typed (`--text`), spoken (`--voice`: the microphone until Enter
@@ -73,11 +73,13 @@ pub struct Args {
     /// Send password manager windows as they are (`--show-password-managers`);
     /// by default every frame blacks them out.
     pub show_password_managers: bool,
+    /// Full screen: the display to share, by its number. None: display 1.
+    pub display: Option<u32>,
 }
 
 /// The flags of these clients that take a value, and those that take none:
 /// one of them where a value belongs means the value was forgotten.
-const VALUE_FLAGS: [&str; 9] = [
+const VALUE_FLAGS: [&str; 10] = [
     "--brain",
     "--text",
     "--mode",
@@ -87,6 +89,7 @@ const VALUE_FLAGS: [&str; 9] = [
     "--live-provider",
     "--confirm",
     "--max-width",
+    "--display",
 ];
 const PLAIN_FLAGS: [&str; 10] = [
     "--fake",
@@ -125,6 +128,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
         drive_consent: false,
         confirm_ask: false,
         show_password_managers: false,
+        display: None,
     };
     let mut it = args.iter();
     while let Some(flag) = it.next() {
@@ -171,6 +175,18 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
                 }
             }
             "--show-password-managers" => a.show_password_managers = true,
+            "--display" if a.display.is_some() => {
+                return Err("--display was given more than once: a run shares one display".into());
+            }
+            "--display" => {
+                a.display = Some(
+                    value()?
+                        .parse()
+                        .ok()
+                        .filter(|n| *n > 0)
+                        .ok_or("--display needs the number of a display, for example --display 2")?,
+                );
+            }
             "--help" | "-h" => return Err(USAGE.into()),
             VERSION_FLAG => return Err(VERSION_FLAG.into()),
             // The brain's flags. The value may be a mistyped key: not repeated.
@@ -209,7 +225,27 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
     if a.text.as_ref().is_some_and(|text| text.trim().is_empty()) {
         return Err("--text needs a non-empty request".into());
     }
+    if a.display.is_some() && a.private.is_some() {
+        return Err("--display goes with the full screen: --private follows the app to its display".into());
+    }
     Ok(a)
+}
+
+/// `--display N` names no display there is: say which there are.
+fn no_such_display(wanted: u32, displays: &[DisplayInfo]) -> String {
+    let there: Vec<String> = displays
+        .iter()
+        .map(|d| {
+            format!(
+                "{} ({} x {} at {}, {})",
+                d.id, d.width_pt, d.height_pt, d.origin[0], d.origin[1]
+            )
+        })
+        .collect();
+    format!(
+        "display {wanted} is not connected, so nothing was shared. Choose one of: {}",
+        there.join("; ")
+    )
 }
 
 /// Platforms whose `--private` session starts on the display showing the
@@ -241,7 +277,7 @@ const REPEATED_TEXT: &str = "--text was given more than once: this client takes 
 const MODEL_FLAG: &str = "the brain picks the model, not this client: start the brain with --provider PROVIDER:MODEL \
      (freefall-brain --provider openrouter:google/gemini-3.1-flash-lite), then point this client at it with --brain URL";
 
-pub const USAGE: &str = "usage: [--fake] [--brain URL] [--text TEXT | --voice | --voice-file WAV | --live [--live-provider SPEC] [--speak]] [--mode dry-run|background|guide|drive --drive-consent] [--private NAME] [--seconds N] [--confirm ask|deny] [--yes] [--show-password-managers]
+pub const USAGE: &str = "usage: [--fake] [--brain URL] [--text TEXT | --voice | --voice-file WAV | --live [--live-provider SPEC] [--speak]] [--mode dry-run|background|guide|drive --drive-consent] [--private NAME | --display N] [--seconds N] [--confirm ask|deny] [--yes] [--show-password-managers]
 Without --text, check the brain connection and exit. The default mode is dry-run.
 --fake uses a simulated desktop. It does not select an offline model.
 --version prints the version of this client.";
@@ -531,6 +567,14 @@ pub fn run_with_ui(
             binding: hooks.target,
             name: name.clone(),
         };
+    } else if let Some(display) = a.display {
+        // Never another screen than the one asked for. A run that only checks
+        // the connection captures nothing and may have the fake backends.
+        let captures = a.text.is_some() || a.voice.is_some() || a.live || ui.audio.is_some();
+        if captures && backends.capture.display_bounds(display).is_none() {
+            return Err(no_such_display(display, &backends.capture.displays()));
+        }
+        cfg.scope = CaptureScope::FullScreen { display };
     }
     let t = WsTransport::connect(&a.brain, Duration::from_secs(5))?;
     let windows_probe = a.fake && a.text.is_none() && cfg.platform.as_deref() == Some("windows");
@@ -1565,6 +1609,53 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("freefall-runner-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         dir.join(consent::FILE)
+    }
+
+    #[test]
+    fn a_display_is_chosen_by_its_number() {
+        assert_eq!(parse_args(&s(&[])).unwrap().display, None);
+        assert_eq!(parse_args(&s(&["--display", "2"])).unwrap().display, Some(2));
+        for bad in [
+            &["--display", "0"][..],
+            &["--display", "two"],
+            &["--display", "-1"],
+            &["--display"],
+        ] {
+            assert!(parse_args(&s(bad)).is_err(), "{bad:?}");
+        }
+        assert!(
+            parse_args(&s(&["--display", "1", "--display", "2"]))
+                .unwrap_err()
+                .contains("more than once")
+        );
+        assert!(parse_args(&s(&["--display", "2", "--private", "notepad"])).is_err());
+    }
+
+    #[test]
+    fn a_display_that_is_not_there_ends_the_run_before_anything_is_shared() {
+        // The fake desktop has display 1 only; nothing listens at the brain's
+        // address, so an error about that would mean the check came too late.
+        let a = parse_args(&s(&["--brain", "ws://127.0.0.1:1", "--text", "hi", "--display", "3"])).unwrap();
+        let e = run_with_output("test", &a, fakes::backends(None).0, RunHooks::fake(), |_| {}).unwrap_err();
+        assert!(
+            e.starts_with("display 3 is not connected") && e.contains("Choose one of: 1 ("),
+            "{e}"
+        );
+        // The one that is there is shared, by its number.
+        let (url, brain) = stub_brain(anthropic_brain());
+        let a = parse_args(&s(&[
+            "--brain",
+            &url,
+            "--text",
+            "hi",
+            "--display",
+            "1",
+            "--seconds",
+            "1",
+        ]))
+        .unwrap();
+        let _ = run_with_output("test", &a, fakes::backends(None).0, RunHooks::fake(), |_| {});
+        assert_eq!(brain.join().unwrap().frames, 1);
     }
 
     #[test]

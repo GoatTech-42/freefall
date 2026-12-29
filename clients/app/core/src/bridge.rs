@@ -483,7 +483,7 @@ impl Bridge {
                 .unwrap_or_else(|| self.cfg.brain_url.clone()),
             text: text.map(str::to_string),
             mode,
-            private: private.map(str::to_string),
+            private: private.map(|name| prepared.app.take().unwrap_or_else(|| name.to_string())),
             fake: false,
             seconds: self.cfg.seconds,
             yes: false,

@@ -35,7 +35,10 @@ freefall-windows --fake ...      # fake backends, any OS: nothing captured or to
 
 Dry-run is the default. Full screen is the default capture scope; `--private
 APP` (the executable name, e.g. `notepad`) binds the session to the topmost
-running instance of that app (pid plus process creation time). Background
+running instance of that app (pid plus process creation time). It also takes
+the usual name of a common app whose executable has another one (`Word`,
+`Calculator`), the full path of one copy, and `pid:N` for one of two copies
+that run; the brain is told the executable's name, never the folder. Background
 mode needs `--private APP`: it only acts on the bound app, and a full-screen
 session binds none. The client prints what it shares before the first
 frame, and Windows draws its yellow capture border around it while the run

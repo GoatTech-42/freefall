@@ -14,11 +14,16 @@ use freefall_client_core::runner::{FAKE_TARGET, RunHooks};
 pub struct Prepared {
     pub backends: Backends,
     pub hooks: RunHooks,
+    /// What the brain calls the shared app, when that is not the text it was
+    /// chosen by (a path, a process number, an everyday name).
+    pub app: Option<String>,
 }
 
 /// One running app the user can pick for Private mode.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct AppEntry {
+    /// What picks this app and no other: hand it to `Bridge::ask`.
+    pub ask: String,
     pub name: String,
     pub pid: u32,
 }
@@ -76,11 +81,13 @@ impl BackendFactory for FakeFactory {
         *h.shows_input.borrow_mut() = true;
         Ok(Prepared {
             backends,
+            app: None,
             hooks: RunHooks::fake(),
         })
     }
     fn list_apps(&self) -> Result<Vec<AppEntry>, String> {
         Ok(vec![AppEntry {
+            ask: "FixtureApp".into(),
             name: "FixtureApp".into(),
             pid: FAKE_TARGET.pid,
         }])
@@ -89,6 +96,38 @@ impl BackendFactory for FakeFactory {
         let (backends, _) = fakes::backends(None);
         Ok(numbered(&backends.capture.displays()))
     }
+}
+
+/// The picker's list from each window's program name and process, topmost
+/// first. Freefall itself (`own`) is not an app to share. Two copies of one
+/// program are told apart by their process where `by_pid` can pick one
+/// (Windows); a name alone would always give the topmost.
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
+fn app_entries(windows: impl IntoIterator<Item = (String, u32)>, own: u32, by_pid: bool) -> Vec<AppEntry> {
+    let mut out: Vec<AppEntry> = Vec::new();
+    for (name, pid) in windows {
+        if pid != own && !name.is_empty() && !out.iter().any(|a| a.pid == pid) {
+            out.push(AppEntry {
+                ask: name.clone(),
+                name,
+                pid,
+            });
+        }
+    }
+    out.sort_by_key(|a| a.name.to_lowercase());
+    if by_pid {
+        let same = |a: &AppEntry, b: &AppEntry| a.name.to_lowercase() == b.name.to_lowercase();
+        let twice: Vec<bool> = out
+            .iter()
+            .map(|a| out.iter().filter(|b| same(a, b)).count() > 1)
+            .collect();
+        for (a, twice) in out.iter_mut().zip(twice) {
+            if twice {
+                a.ask = format!("pid:{}", a.pid);
+            }
+        }
+    }
+    out
 }
 
 /// Displays without a name of their own: by number, and told apart by where
@@ -134,6 +173,7 @@ impl BackendFactory for OsFactory {
             .map_err(|why| freefall_linux::with_cause(why, real.monitor_error))?;
         Ok(Prepared {
             backends: real.backends,
+            app: None,
             hooks: RunHooks {
                 target: real.target.unwrap_or(FAKE_TARGET),
                 user_events: freefall_linux::user_monitor(monitor),
@@ -153,19 +193,11 @@ impl BackendFactory for OsFactory {
         let x = freefall_linux::x11::X11::connect().map_err(|e| {
             format!("the app list needs X11 (or XWayland); on Wayland the portal asks which window: {e}")
         })?;
-        let mut out: Vec<AppEntry> = Vec::new();
-        for c in x.candidates(&ProcProbe) {
-            if let Some(name) = c.names.first().filter(|n| !n.is_empty())
-                && !out.iter().any(|a| a.pid == c.binding.pid)
-            {
-                out.push(AppEntry {
-                    name: name.clone(),
-                    pid: c.binding.pid,
-                });
-            }
-        }
-        out.sort_by_key(|a| a.name.to_lowercase());
-        Ok(out)
+        let names = x
+            .candidates(&ProcProbe)
+            .into_iter()
+            .filter_map(|c| Some((c.names.first()?.clone(), c.binding.pid)));
+        Ok(app_entries(names, std::process::id(), false))
     }
 
     #[cfg(target_os = "linux")]
@@ -202,7 +234,11 @@ impl BackendFactory for OsFactory {
     fn build(&self, mode: Mode, private: Option<&str>) -> Result<Prepared, String> {
         freefall_windows::win::init()?;
         let target = private.map(freefall_windows::win::find_target).transpose()?;
-        if let (Some(t), Some(name)) = (target, private)
+        let app = target.zip(private).map(|(t, name)| {
+            let image = freefall_windows::win::probe::image_path(t.pid);
+            freefall_windows::names::shared_as(name, image.as_deref())
+        });
+        if let (Some(t), Some(name)) = (target, app.as_deref())
             && freefall_windows::win::probe::outranked(t.pid)
         {
             // A task that could do nothing there fails at once, saying why.
@@ -212,6 +248,7 @@ impl BackendFactory for OsFactory {
         let monitor = freefall_windows::win::monitor::Monitor::start()?;
         Ok(Prepared {
             backends,
+            app,
             hooks: RunHooks {
                 target: target.unwrap_or(FAKE_TARGET),
                 user_events: Box::new(move || monitor.drain()),
@@ -228,22 +265,11 @@ impl BackendFactory for OsFactory {
     #[cfg(windows)]
     fn list_apps(&self) -> Result<Vec<AppEntry>, String> {
         use freefall_windows::win::probe;
-        let mut out: Vec<AppEntry> = Vec::new();
-        for (_, w) in probe::windows() {
-            let pid = w.owner.pid;
-            let name = probe::image_path(pid).and_then(|p| {
-                std::path::Path::new(&p)
-                    .file_stem()
-                    .map(|s| s.to_string_lossy().into_owned())
-            });
-            if let Some(name) = name
-                && !out.iter().any(|a| a.pid == pid)
-            {
-                out.push(AppEntry { name, pid });
-            }
-        }
-        out.sort_by_key(|a| a.name.to_lowercase());
-        Ok(out)
+        let names = probe::windows().into_iter().filter_map(|(_, w)| {
+            let path = probe::image_path(w.owner.pid)?;
+            Some((freefall_windows::names::program(&path).to_string(), w.owner.pid))
+        });
+        Ok(app_entries(names, std::process::id(), true))
     }
 
     #[cfg(not(any(target_os = "linux", windows)))]
@@ -291,6 +317,27 @@ mod tests {
         assert_eq!(p.backends.capture.displays().len(), 1);
         assert_eq!(FakeFactory.label(), "fake");
         assert!(FakeFactory.client_name().starts_with("freefall-"));
+    }
+
+    #[test]
+    fn the_picker_leaves_freefall_out_and_tells_two_copies_apart() {
+        let windows = [
+            ("Notepad", 5),
+            ("freefall", 9),
+            ("Editor", 7),
+            ("notepad", 6),
+            ("Notepad", 5),
+            ("", 8),
+        ];
+        let list = |by_pid| -> Vec<(String, u32)> {
+            app_entries(windows.map(|(n, p)| (n.to_string(), p)), 9, by_pid)
+                .into_iter()
+                .map(|a| (a.ask, a.pid))
+                .collect()
+        };
+        let want = |v: [(&str, u32); 3]| v.map(|(n, p)| (n.to_string(), p)).to_vec();
+        assert_eq!(list(true), want([("Editor", 7), ("pid:5", 5), ("pid:6", 6)]));
+        assert_eq!(list(false), want([("Editor", 7), ("Notepad", 5), ("notepad", 6)]));
     }
 
     #[cfg(target_os = "linux")]

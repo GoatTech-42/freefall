@@ -6,6 +6,7 @@
 //! time (GetProcessTimes); a process counts as alive only while a zero-timeout
 //! wait on its handle times out (win/probe.rs), never from its exit time.
 
+use crate::names::{self, Asked};
 use freefall_client_core::privacy::{TargetBinding, WindowInfo, is_password_manager, visible_vaults_for};
 
 /// A FILETIME (100 ns ticks since 1601) as one number: the process creation
@@ -416,8 +417,8 @@ fn exe_stem(path: &str, any_case: bool) -> &str {
 }
 
 /// `--private NAME`: the executable's file stem, case-insensitive
-/// (`notepad`, `Notepad.exe`, `NOTEPAD.Exe` and a full path all match
-/// notepad.exe). Every pair the 0.2.0 rule matched still matches, so a
+/// (`notepad`, `Notepad.exe` and `NOTEPAD.Exe` all match notepad.exe; which
+/// copy a full path names is `names::is_copy`). Every pair the 0.2.0 rule matched still matches, so a
 /// mixed-case suffix only adds apps, never loses one.
 pub fn exe_matches(image_path: &str, name: &str) -> bool {
     [false, true].into_iter().any(|any_case| {
@@ -427,8 +428,12 @@ pub fn exe_matches(image_path: &str, name: &str) -> bool {
 }
 
 /// Pick the app instance for `--private NAME`: the process of the topmost
-/// visible window whose executable matches. `image` answers the image path
-/// of a pid (QueryFullProcessImageNameW).
+/// visible window whose executable matches, else of one of the programs
+/// people call by that name (`names::programs_called`; when the name is one
+/// of theirs too, as for Outlook, the topmost of them). A path picks that copy
+/// only, and `pid:N` that process only. A window's title never counts: any
+/// program can write any name there. `image` answers the image path of a pid
+/// (QueryFullProcessImageNameW).
 pub fn find_target(
     windows: &[(isize, WindowInfo)],
     name: &str,
@@ -437,33 +442,72 @@ pub fn find_target(
     if let Some(refused) = refusal(name) {
         return Err(refused);
     }
-    windows
-        .iter()
-        .filter(|(_, w)| w.on_screen)
-        .find(|(_, w)| image(w.owner.pid).is_some_and(|p| exe_matches(&p, name)))
-        .map(|(_, w)| w.owner)
-        .ok_or_else(|| {
-            let missing = format!("no visible window of an app named {name:?}; start it first");
-            // Windows Terminal draws cmd, PowerShell and every other console
-            // program it hosts, so those have no window of their own and
-            // `--private cmd` finds nothing (public #919). Binding Windows
-            // Terminal instead would share every Terminal window and every
-            // tab, other programs' included, so Private mode never does that
-            // and the hint does not suggest it.
-            let terminal = windows
-                .iter()
-                .any(|(_, w)| w.on_screen && image(w.owner.pid).is_some_and(|p| exe_matches(&p, TERMINAL)));
-            if terminal && !exe_matches(name, TERMINAL) {
-                let stem = name.rsplit(['\\', '/']).next().unwrap_or(name);
-                format!(
-                    "{missing}. If it runs in Windows Terminal, Private mode cannot share it: Windows \
+    let topmost = |is_it: &dyn Fn(&str) -> bool| {
+        windows
+            .iter()
+            .filter(|(_, w)| w.on_screen)
+            .find(|(_, w)| image(w.owner.pid).is_some_and(|p| is_it(&p)))
+            .map(|(_, w)| w.owner)
+    };
+    let (found, name) = match names::asked(name) {
+        Asked::Pid(pid) => {
+            let of = |(_, w): &&(isize, WindowInfo)| w.on_screen && w.owner.pid == pid;
+            let Some(owner) = windows.iter().find(of).map(|(_, w)| w.owner) else {
+                return Err(format!(
+                    "no visible window of the app with the process number {pid}; choose the app again"
+                ));
+            };
+            (Some(owner), name)
+        }
+        Asked::Path(path) => {
+            let found = topmost(&|p| names::is_copy(p, path));
+            if found.is_none() && topmost(&|p| exe_matches(p, path)).is_some() {
+                let stem = names::program(path);
+                return Err(format!(
+                    "no visible window of the copy of {stem} in that folder, but another copy is open. Type only \
+                     {stem} to share that one"
+                ));
+            }
+            (found, path)
+        }
+        Asked::Name(name) => {
+            let called = |p: &str| names::is_called(p, name);
+            // Several programs have this name: the topmost of them.
+            let exact = if called(name) {
+                None
+            } else {
+                topmost(&|p| exe_matches(p, name))
+            };
+            (exact.or_else(|| topmost(&called)), name)
+        }
+    };
+    // Checked by its program too: a number or a name in quotes says nothing above.
+    if let Some(owner) = found {
+        let path = image(owner.pid).ok_or("the app's program cannot be read")?;
+        return refusal(&path).map_or(Ok(owner), Err);
+    }
+    Err({
+        let missing = format!("no visible window of an app named {name:?}; start it first");
+        // Windows Terminal draws cmd, PowerShell and every other console
+        // program it hosts, so those have no window of their own and
+        // `--private cmd` finds nothing (public #919). Binding Windows
+        // Terminal instead would share every Terminal window and every
+        // tab, other programs' included, so Private mode never does that
+        // and the hint does not suggest it.
+        let terminal = windows
+            .iter()
+            .any(|(_, w)| w.on_screen && image(w.owner.pid).is_some_and(|p| exe_matches(&p, TERMINAL)));
+        if terminal && !exe_matches(name, TERMINAL) {
+            let stem = name.rsplit(['\\', '/']).next().unwrap_or(name);
+            format!(
+                "{missing}. If it runs in Windows Terminal, Private mode cannot share it: Windows \
                      Terminal shows it inside a window whose tabs can hold other programs. Start it in \
                      a console window of its own (conhost.exe {stem}) and try again"
-                )
-            } else {
-                missing
-            }
-        })
+            )
+        } else {
+            missing
+        }
+    })
 }
 
 /// The executable that hosts console programs on Windows 11 (public #919).
@@ -523,7 +567,9 @@ pub fn find_target_in(
         .cloned()
         .collect();
     find_target(&window_infos(&may_bind, start_time), name, image).map_err(|missing| {
-        let missing = if exe_matches(name, EXPLORER) {
+        // An app inside Windows Terminal has no window here to restore or name.
+        let hint = missing.ends_with("start it first");
+        let missing = if exe_matches(name, EXPLORER) || names::is_called(EXPLORER, name) {
             "File Explorer has no folder window on screen, and Private mode does not share the desktop or the \
              taskbar. Open a folder, then try again"
                 .to_string()
@@ -535,8 +581,13 @@ pub fn find_target_in(
             return format!("{missing}. No visible window was found at all");
         }
         format!(
-            "{missing}. Windows considered (titles can name your files; edit them before sharing \
+            "{missing}.{} Windows considered (titles can name your files; edit them before sharing \
              this):\n{}",
+            if hint {
+                " If it is minimized, restore it. If its program has another name in this list, type that one."
+            } else {
+                ""
+            },
             lines.join("\n")
         )
     })
@@ -1152,6 +1203,47 @@ mod tests {
         assert!(!exe_matches("editor.exe.exe", "editor"));
         // 0.2.0 matched an executable named `.ExE` by that name; it still does.
         assert!(exe_matches(".ExE", ".ExE"));
+    }
+
+    #[test]
+    fn a_path_a_process_number_and_an_everyday_name_find_their_app() {
+        let paths = [
+            r"C:\Tools\New\Editor.exe",
+            r"C:\Tools\Old\Editor.exe",
+            r"C:\Office16\WINWORD.EXE",
+            r"C:\Games\excel.exe",
+            r"C:\Office16\OUTLOOK.EXE",
+            r"C:\WindowsApps\olk.exe",
+            r"C:\WindowsApps\WindowsTerminal.exe",
+        ];
+        let raws: Vec<RawWindow> = (1..=paths.len())
+            .map(|n| raw(n as isize, n as u32, [0, 0, 400, 300]))
+            .collect();
+        let image = |pid: u32| paths.get(pid as usize - 1).map(|p| p.to_string());
+        let find = |name: &str| find_target_in(&raws, name, &|_| Some(1), &image, &|_| String::new()).map(|t| t.pid);
+        assert_eq!(find("editor"), Ok(1), "the topmost of the two");
+        assert_eq!(find(r"C:\Tools\Old\Editor.exe"), Ok(2));
+        assert_eq!(find(" c:/tools/old/editor "), Ok(2));
+        assert_eq!(find("pid:2"), Ok(2));
+        let e = find(r"D:\Editor.exe").unwrap_err();
+        assert!(e.contains("another copy is open. Type only Editor"), "{e}");
+        assert!(find("pid:99").unwrap_err().contains("choose the app again"));
+        // The refusals hold for a process number too.
+        for name in ["pid:7", r#""WindowsTerminal""#] {
+            assert!(
+                find(name).unwrap_err().contains("cannot share Windows Terminal"),
+                "{name}"
+            );
+        }
+        for name in ["Word", "Microsoft Word", " word ", "winword"] {
+            assert_eq!(find(name), Ok(3), "{name}");
+        }
+        assert_eq!(find("Excel"), Ok(4));
+        // Both Outlooks show that name: the topmost; the file name still picks.
+        assert_eq!(find("Outlook"), Ok(5));
+        assert_eq!(find("olk"), Ok(6));
+        let e = find("Acme").unwrap_err();
+        assert!(e.contains("another name in this list, type that one"), "{e}");
     }
 
     #[test]

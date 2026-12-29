@@ -31,6 +31,7 @@ pub mod frame;
 pub mod hooks;
 pub mod keys;
 pub mod launch;
+pub mod names;
 pub mod secrets;
 pub mod surface;
 pub mod tray;
@@ -177,6 +178,15 @@ fn real(a: &Args, owner_token: Option<String>, mut output: impl FnMut(String)) -
             &mut output,
         )?),
         None => None,
+    };
+    // From here on the app goes by its program's name: a path or a process
+    // number stays on this PC.
+    let a = &Args {
+        private: match (target, a.private.as_deref()) {
+            (Some(t), Some(name)) => Some(names::shared_as(name, win::probe::image_path(t.pid).as_deref())),
+            _ => None,
+        },
+        ..a.clone()
     };
     if let (Some(t), Some(name)) = (target, a.private.as_deref())
         && win::probe::outranked(t.pid)

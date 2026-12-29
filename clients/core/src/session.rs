@@ -107,7 +107,24 @@ pub type UserMonitor = Box<dyn FnMut() -> Vec<UserEvent>>;
 /// process name a session binds (`--private`): the planner writes
 /// `open "Calculator"` for the `CalculatorApp` it sees. Only decides whether
 /// an `open` names the app already shared; it never widens what is shared.
-const APP_NAMES: [(&str, &[&str]); 7] = [
+const APP_NAMES: [(&str, &[&str]); 24] = [
+    ("win32calc", &["calculator", "calc", "calculatorapp"]),
+    ("winword", &["word", "microsoft word"]),
+    ("excel", &["microsoft excel"]),
+    ("powerpnt", &["powerpoint", "microsoft powerpoint"]),
+    ("onenote", &["microsoft onenote"]),
+    ("outlook", &["microsoft outlook"]),
+    ("olk", &["outlook", "microsoft outlook"]),
+    ("ms-teams", &["teams", "microsoft teams"]),
+    ("msedge", &["edge", "microsoft edge"]),
+    ("mspaint", &["paint", "microsoft paint"]),
+    ("taskmgr", &["task manager"]),
+    ("snippingtool", &["snipping tool"]),
+    ("code", &["vs code", "visual studio code"]),
+    ("chrome", &["google chrome"]),
+    ("firefox", &["mozilla firefox"]),
+    ("whatsapp.root", &["whatsapp"]),
+    ("vlc", &["vlc media player"]),
     ("calculatorapp", &["calculator", "calc", "calculatrice"]),
     (
         "systemsettings",
@@ -1598,6 +1615,9 @@ mod tests {
         // On a Windows test machine: --private CalculatorApp, and the planner wrote open "Calculator".
         assert!(names_app("Calculator", "CalculatorApp"));
         assert!(names_app("calculatrice", "CalculatorApp"));
+        assert!(names_app("Word", "WINWORD") && names_app("Microsoft Excel", "excel"));
+        assert!(names_app("Calculator", "win32calc"));
+        assert!(!names_app("Word", "wordpad"));
         assert!(names_app("the Settings", "SystemSettings"));
         assert!(names_app("File Explorer", "explorer"));
         assert!(names_app("Bloc-notes", "notepad"));

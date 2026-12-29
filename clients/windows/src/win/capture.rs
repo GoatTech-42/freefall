@@ -22,7 +22,7 @@ use windows::Graphics::Capture::{
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Graphics::SizeInt32;
-use windows::Win32::Foundation::{HMODULE, LPARAM, RECT};
+use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
@@ -30,17 +30,17 @@ use windows::Win32::Graphics::Direct3D11::{
     ID3D11Multithread, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
-use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO};
+use windows::Win32::Graphics::Gdi::HMONITOR;
 use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::System::WinRT::Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess};
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
-use windows::Win32::UI::WindowsAndMessaging::MONITORINFOF_PRIMARY;
-use windows::core::{BOOL, IInspectable, Interface};
+use windows::core::{IInspectable, Interface};
 
 use super::jpeg::Jpeg;
 use super::probe;
 use super::secrets::Secrets;
+use crate::displays::{self, Displays};
 use crate::frame::{self, Bgra};
 use crate::winlist;
 
@@ -49,6 +49,7 @@ const FIRST_FRAME_WAIT: Duration = Duration::from_secs(2);
 /// One frame waiting to be read, one being read, and one free for the next
 /// to arrive in: with fewer, a frame that arrives during a read is dropped.
 const BUFFERS: i32 = 3;
+const DISPLAY_CHANGED: &str = "capture: the display changed while its picture was taken";
 const NO_FRAME: &str = "capture: Windows.Graphics.Capture sent no frame";
 
 fn err(what: &'static str) -> impl Fn(windows::core::Error) -> String {
@@ -294,46 +295,10 @@ impl Drop for Stream {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Monitor {
-    handle: HMONITOR,
-    /// `[left, top, right, bottom]`, physical pixels.
-    rect: [i32; 4],
-}
-
-unsafe extern "system" fn collect_monitor(m: HMONITOR, _: HDC, _: *mut RECT, lparam: LPARAM) -> BOOL {
-    // SAFETY: lparam is the &mut Vec<(HMONITOR, bool, RECT)> passed below.
-    let out = unsafe { &mut *(lparam.0 as *mut Vec<(HMONITOR, bool, RECT)>) };
-    let mut info = MONITORINFO {
-        cbSize: size_of::<MONITORINFO>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: valid monitor handle from the enumeration and a sized struct.
-    if unsafe { GetMonitorInfoW(m, &mut info) }.as_bool() {
-        out.push((m, info.dwFlags & MONITORINFOF_PRIMARY != 0, info.rcMonitor));
-    }
-    BOOL(1)
-}
-
-/// Monitors, the primary first: display 1 is the primary monitor.
-fn monitors() -> Vec<Monitor> {
-    let mut found: Vec<(HMONITOR, bool, RECT)> = Vec::new();
-    // SAFETY: the callback only pushes into `found`, which outlives the call.
-    let _ = unsafe { EnumDisplayMonitors(None, None, Some(collect_monitor), LPARAM(&mut found as *mut _ as isize)) };
-    found.sort_by_key(|(_, primary, r)| (!primary, r.left, r.top));
-    found
-        .into_iter()
-        .map(|(handle, _, r)| Monitor {
-            handle,
-            rect: [r.left, r.top, r.right, r.bottom],
-        })
-        .collect()
-}
-
 pub struct WinCapture {
     d3d: D3d,
     jpeg: Jpeg,
-    monitors: Vec<Monitor>,
+    displays: Displays,
     /// Open streams: monitors keyed by -(display id), windows by HWND.
     streams: HashMap<isize, Stream>,
     /// Private mode: the bound app instance. None: full screen only.
@@ -356,14 +321,15 @@ impl WinCapture {
         if let Some(why) = frame::capture_unavailable(session, consent, supported, target.is_some()) {
             return Err(why);
         }
-        let monitors = monitors();
-        if monitors.is_empty() {
+        let mut displays = Displays::default();
+        displays.update(super::displays::found(), &super::displays::screen);
+        if displays.connected().next().is_none() {
             return Err("capture: no monitor".into());
         }
         Ok(WinCapture {
             d3d: D3d::new()?,
             jpeg: Jpeg::new()?,
-            monitors,
+            displays,
             streams: HashMap::new(),
             target,
             secrets: Secrets::new(),
@@ -380,37 +346,32 @@ impl WinCapture {
     /// with live window/input coordinates. Cheap (EnumDisplayMonitors
     /// only); a failed enumeration keeps the last known layout.
     fn refresh_layout(&mut self) {
-        let fresh = monitors();
-        if fresh.is_empty() {
-            return;
+        for id in self.displays.update(super::displays::found(), &super::displays::screen) {
+            self.streams.remove(&-(id as isize));
         }
-        let old_pairs: Vec<(isize, [i32; 4])> = self.monitors.iter().map(|m| (m.handle.0 as isize, m.rect)).collect();
-        let new_pairs: Vec<(isize, [i32; 4])> = fresh.iter().map(|m| (m.handle.0 as isize, m.rect)).collect();
-        for key in winlist::stale_monitor_keys(&old_pairs, &new_pairs) {
-            self.streams.remove(&key);
-        }
-        self.monitors = fresh;
     }
 
+    /// The newest picture of a monitor and where it is, as the last
+    /// `refresh_layout` saw it: the plan was made from the same layout.
     fn monitor_stream(&mut self, display: u32) -> Result<(&Bgra, [i32; 4]), String> {
-        self.refresh_layout();
-        let m = *self
-            .monitors
-            .get(display.wrapping_sub(1) as usize)
+        let (handle, rect) = self
+            .displays
+            .get(display)
+            .map(|m| (m.handle, m.rect))
             .ok_or("capture: unknown display")?;
         let private = self.target.is_some();
         let key = -(display as isize);
         if !self.streams.contains_key(&key) {
             // SAFETY: a monitor handle from EnumDisplayMonitors.
             let interop = Self::interop().map_err(|e| annotate_runtime_error(e, private))?;
-            let item: GraphicsCaptureItem = unsafe { interop.CreateForMonitor(m.handle) }
+            let item: GraphicsCaptureItem = unsafe { interop.CreateForMonitor(HMONITOR(handle as *mut _)) }
                 .map_err(err("monitor item"))
                 .map_err(|e| annotate_runtime_error(e, private))?;
             let stream = Stream::open(&self.d3d, item).map_err(|e| annotate_runtime_error(e, private))?;
             self.streams.insert(key, stream);
         }
         let img = self.latest(key).map_err(|e| annotate_runtime_error(e, private))?;
-        Ok((img, m.rect))
+        Ok((img, rect))
     }
 
     /// The newest frame of the open stream `key`. A stream whose read failed
@@ -479,11 +440,10 @@ impl Capture for WinCapture {
 
     fn displays(&self) -> Vec<DisplayInfo> {
         // Per-monitor DPI aware: points are physical pixels on Windows.
-        self.monitors
-            .iter()
-            .enumerate()
-            .map(|(i, m)| DisplayInfo {
-                id: i as u32 + 1,
+        self.displays
+            .connected()
+            .map(|(id, m)| DisplayInfo {
+                id,
                 width_pt: (m.rect[2] - m.rect[0]) as f64,
                 height_pt: (m.rect[3] - m.rect[1]) as f64,
                 scale: 1.0,
@@ -495,13 +455,7 @@ impl Capture for WinCapture {
     fn display_bounds(&self, display: u32) -> Option<[f64; 4]> {
         // Layout is refreshed by the session (refresh()) before this read
         // each capture cycle; never the startup layout (#748).
-        let m = self.monitors.get(display.checked_sub(1)? as usize)?;
-        Some([
-            m.rect[0] as f64,
-            m.rect[1] as f64,
-            (m.rect[2] - m.rect[0]) as f64,
-            (m.rect[3] - m.rect[1]) as f64,
-        ])
+        self.displays.get(display).map(|m| displays::bounds(m.rect))
     }
 
     fn windows(&self) -> Vec<WindowInfo> {
@@ -521,8 +475,16 @@ impl Capture for WinCapture {
         let Some(keep) = &plan.keep else {
             // Full screen: the monitor, cropped to the plan's region.
             let mut secret = self.secrets.read(None);
+            let before = self.displays.get(display).cloned();
             let (img, rect) = self.monitor_stream(display)?;
             let mut img = frame::crop(img, [rect[0] as f64, rect[1] as f64], plan.region)?;
+            // The screens can change while a picture is on its way (one is
+            // unplugged, turned or scaled). The plan was for the old layout:
+            // this picture is not sent, and the next one is planned anew.
+            self.refresh_layout();
+            if before.as_ref() != self.displays.get(display) {
+                return Err(DISPLAY_CHANGED.into());
+            }
             secret.extend(self.secrets.read(None));
             secret.extend(plan.hidden_after_grab(|| probe::password_manager_windows_for(plan.target_pid)));
             black_out(&mut img.data, img.width, img.height, 4, plan.region, &secret);

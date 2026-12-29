@@ -9,7 +9,7 @@ import time
 import unicodedata
 import uuid
 from collections import deque
-from contextlib import AsyncExitStack, contextmanager, suppress
+from contextlib import AsyncExitStack, contextmanager, nullcontext, suppress
 from dataclasses import asdict, replace
 from io import BytesIO
 from pathlib import Path
@@ -19,10 +19,10 @@ from ..app_notes import AppNotes
 from ..audio import local_speech
 from ..audio.local_speech import LocalSpeechError, is_local, voice_stays_local
 from ..audio.utterance import clean_transcript, heard_speech, is_stop, is_wait
-from ..brain.prompt import BACKGROUND_HINT
+from ..brain.prompt import background_hint
 from ..commands import PIXELS
 from ..config import read_back_flags, split_spec
-from ..platforms import PLATFORMS, resolve_platform  # `platform` in session.create (platforms.py)
+from ..platforms import PLATFORMS, resolve_platform, this_computer  # `platform` in session.create (platforms.py)
 from ..capture.ring import FrameRing
 from ..clock import SessionClock
 from ..commands import MAX_TYPE_CHARS, quote
@@ -107,6 +107,20 @@ def __getattr__(name):
         load_task_modules()
         return globals()[name]
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def crash_site(exc: BaseException) -> str:
+    """Where an unexpected error left Freefall's own code, for brain.log:
+    "freefall.server.dispatch:594 in SessionBrain.report". A module name,
+    never a path, so a log pasted into an issue names no folder of the user.
+    Empty when no frame is Freefall's."""
+    site, tb = "", exc.__traceback__
+    while tb is not None:
+        module = tb.tb_frame.f_globals.get("__name__")
+        if isinstance(module, str) and module.split(".", 1)[0] == "freefall":
+            site = f"{module}:{tb.tb_lineno} in {tb.tb_frame.f_code.co_qualname}"
+        tb = tb.tb_next
+    return site
 
 
 HEADER = struct.Struct(">BdI")
@@ -432,6 +446,8 @@ def failure_note(result, message: str) -> str:
 
 # How long stop waits for cancelled Live tools to send their "stopped" reply.
 LIVE_TOOL_STOP_WAIT_S = 2.0
+# Microphone chunks kept while Live connects: as many as LiveAgent.audio_q holds.
+MAX_LIVE_WAITING_CHUNKS = 500
 # Brain shutdown: how long Session.close waits for the run to end before the
 # task store and logs close anyway. The run already had Hub.stop_sessions'
 # 2 s; one whose app stopped reading catches each cancel in a best-effort
@@ -454,6 +470,8 @@ def cut_off_open(text: str) -> bool:
 
 
 class Session:
+    live_connecting: asyncio.Task | None = None  # a client's live.start whose model still connects
+
     def __init__(self, cfg, ws=None, task_ids=None, defer_task_path=False):
         # defer_task_path: the brain's WebSocket sessions (Hub), whose create
         # loads the task path once it answered. Any other session loads it now.
@@ -545,6 +563,12 @@ class Session:
         # A Live start is connecting (live_start): a second start is refused
         # meanwhile, and a live_stop cancels it (_live_start_cancelled).
         self._live_starting = False
+        # The connection a client's live.start waits for, and what the user
+        # already said to it: clients send the microphone as soon as Live is
+        # turned on. live_stop cancels it.
+        self.live_connecting = None
+        self.live_connecting_to = ""  # its model, for live.state
+        self.live_waiting_audio: list[bytes] = []
         self._live_start_cancelled = False
         # Set from session.create: the app the client aims input at, if any.
         self.target_app = None
@@ -692,12 +716,33 @@ class Session:
         future = self.pending[key] = asyncio.get_running_loop().create_future()
         try:
             await self.emit(kind, **data)
-            async with asyncio.timeout(timeout):
-                return await future
+            # A person answers a confirmation: that wait is not the task's.
+            with self.users_time() if kind == "confirm.request" else nullcontext():
+                async with asyncio.timeout(timeout):
+                    return await future
         except TimeoutError:
             return None
         finally:
             self.pending.pop(key, None)
+
+    @contextmanager
+    def users_time(self, cfg=None):
+        """While the user is asked something the task's time limit stops (the
+        session's deadline and the turn clock of the running brain, `cfg`),
+        and it goes on with what was left after the answer."""
+        cfg = cfg or getattr(self.planning, "cfg", None)
+        loop, deadline, left = asyncio.get_running_loop(), self.task_deadline, None
+        if deadline is not None and not deadline.expired() and deadline.when() is not None:
+            left = max(0.0, deadline.when() - loop.time())
+            deadline.reschedule(None)
+        asked_at = loop.time()
+        try:
+            yield
+        finally:
+            if left is not None and not deadline.expired():
+                deadline.reschedule(loop.time() + left)
+            if cfg is not None:
+                cfg.max_seconds += loop.time() - asked_at  # this task's brain only
 
     async def answers_drive(self, text, by) -> bool:
         """The user said or typed yes or no while a Drive ask is open: the
@@ -786,12 +831,10 @@ class Session:
         # consent question and first frame (public #2555). The Mac app has its
         # own key screen. Report the variable name, never its value.
         startup = {}
-        if platform in ("windows", "linux"):
-            load_task_modules()  # MissingKey
-            try:
-                self.require_key(self.cfg.provider)
-            except MissingKey as exc:
-                startup["missing_key_env"] = exc.env
+        # Only the name: the task path (MissingKey) loads after this answer, as
+        # loading it first can use up the time a slow PC's client waits for it.
+        if platform in ("windows", "linux") and (missing := self._missing_key(self.cfg.provider)):
+            startup["missing_key_env"] = missing[1]
         await self.emit(
             "session.created",
             **startup,
@@ -897,6 +940,13 @@ class Session:
             if len(payload) % 2:
                 raise ValueError("invalid PCM16")
             self.live.feed_audio(payload)
+            return
+        if kind == 2 and self.live_connecting is not None:
+            # Kept for Live, never transcribed as push to talk.
+            if len(payload) % 2:
+                raise ValueError("invalid PCM16")
+            if len(self.live_waiting_audio) < MAX_LIVE_WAITING_CHUNKS:
+                self.live_waiting_audio.append(bytes(payload))
             return
         if kind == 2:
             if len(payload) % 2:
@@ -1102,7 +1152,7 @@ class Session:
                     "No speech key. See Settings.",
                 ),
                 f"No key for {exc.vendor_label} speech to text. Add it in Settings > Models, or pick "
-                "a speech model on this Mac in Settings > Voice. You can still type.",
+                f"a speech model on {this_computer(self.platform)} in Settings > Voice. You can still type.",
                 fallback=True,
             )
         except SpeechOff:
@@ -1329,7 +1379,7 @@ class Session:
                 # The client already has a live.state with the reason; keep the
                 # session open so it can retry. Direct callers (bench) still get it.
                 with suppress(LiveStartError):
-                    await self.live_start(d.get("provider"), speak=d.get("speak") is True)
+                    await self.live_start(d.get("provider"), speak=d.get("speak") is True, wait=False)
             case "live.stop":
                 await self.live_stop()
             case "ax.result":
@@ -1544,8 +1594,11 @@ class Session:
                 read_back_stop_on_change=planned and read_back[1],
             ),
         )
-        if planning and not self.local and self.mode == "background" and resolve_platform(self.platform) == "macos":
-            b.hints.append(BACKGROUND_HINT)
+        if planning and not self.local and self.mode == "background":
+            # None for a client that shares the whole screen on Windows' terms
+            # too: there the hint names no app.
+            if hint := background_hint(resolve_platform(self.platform), self.target_app):
+                b.hints.append(hint)
         if planning and self.draw_notes:
             b.hints.extend(self.draw_notes)
             self.draw_notes = []
@@ -1614,6 +1667,12 @@ class Session:
 
     def require_key(self, spec):
         """Raise MissingKey when `spec` needs an API key that is not set."""
+        if missing := self._missing_key(spec):
+            raise MissingKey(*missing, self.platform)
+
+    def _missing_key(self, spec) -> tuple[str, str] | None:
+        """The vendor and the environment variable of the first key `spec`
+        needs and does not have."""
         from ..cli import _key_vendors
 
         # One vendor for most specs; split: needs each half's key.
@@ -1628,7 +1687,8 @@ class Session:
                 )
             if self.cfg.api_key(vendor) is None:
                 envs = self.cfg.key_envs.get(vendor) or [vendor.upper() + "_API_KEY"]
-                raise MissingKey(vendor, envs[0], self.platform)
+                return vendor, envs[0]
+        return None
 
     def planning_brain(self, provider=None, decider=None, *, replay=False):
         """The brain for a planned task, or for a saved routine (`replay`:
@@ -2031,7 +2091,7 @@ class Session:
             await self.publish_tasks()
             await self.label("Thinking")
             async with asyncio.timeout(self.cfg.max_seconds) as deadline:
-                self.task_deadline = deadline  # a Drive ask's wait is added to it
+                self.task_deadline = deadline  # the time the user takes to answer is added to it (users_time)
                 await self.fresh(allow_held=True)
                 self.planning = b
                 try:
@@ -2115,13 +2175,15 @@ class Session:
         await self.label("Listening")
 
     async def task_crashed(self, t, exc: Exception) -> None:
-        """An unexpected exception ended the task: name it instead of a bare "Task failed"."""
+        """An unexpected exception ended the task: name it instead of a bare
+        "Task failed". brain.log also says where it was raised (crash_site)."""
         message = f"Task failed: {error_text(exc)}"[:300]
         if timed_out(type(exc).__name__):  # httpx ReadTimeout, ConnectTimeout... (public #1225)
             message = with_hint(message, slow_local_hint(self.cfg, getattr(self, "platform", None)))
         self.stopped.add(t.id)
         self.tasks.note(message, t.id)
-        log(f"task {t.id} failed: {message}")
+        site = crash_site(exc)
+        log(f"task {t.id} failed: {message}" + (f" (at {site})" if site else ""))
         await self.emit("error", code="task", message=message)
 
     # ------------------------------------------------------- instant commands
@@ -2497,7 +2559,8 @@ class Session:
         not_front = None  # why an opened app is not shown in front
         try:
             self._log_task_start(t.id, instant=intent.kind)
-            async with asyncio.timeout(self.cfg.max_seconds):
+            async with asyncio.timeout(self.cfg.max_seconds) as deadline:
+                self.task_deadline = deadline
                 await self.fresh(allow_held=True)
                 b = self.brain(decider=decider, model=NoModel())
                 # Frames held by the app: the newest is from before the hold.
@@ -2662,6 +2725,7 @@ class Session:
             status = "error"
             await self.task_crashed(t, exc)
         finally:
+            self.task_deadline = None
             if self.telemetry:
                 self._log_instant(intent.kind, status, b.timings if b else ())
         if handoff is not None:
@@ -2697,18 +2761,41 @@ class Session:
             return False
         return self.owner or getattr(self.cfg, "drive_allowed", False) is True
 
-    async def live_start(self, provider=None, speak=False):
+    async def live_start(self, provider=None, speak=False, *, wait=True):
+        """`wait=False` (a client's live.start): refuse at once, but connect in
+        a task. A model can take many seconds to answer and the client's
+        messages are read one at a time, so Esc twice, Live off and command
+        results would wait behind the connection."""
         if self.live is not None or self._live_starting or self.guard_tripped():
             return  # on, or connecting: that start reports its own live.state
         self.live_starts += 1  # before any await or refusal: this attempt reports for itself
         self._live_starting, self._live_start_cancelled = True, False
+        connecting = False
         try:
-            await self._live_connect(provider, speak)
+            candidates = await self._live_candidates(provider)
+            if wait:
+                await self._live_connect(candidates, speak)
+                return
+            self.live_connecting_to, self.live_waiting_audio = redact(candidates[0]), []
+            self.live_connecting = asyncio.create_task(self._live_connect(candidates, speak))
+            self.live_connecting.add_done_callback(self._live_connected)
+            connecting = True
         finally:
-            self._live_starting = self._live_start_cancelled = False
+            if not connecting:
+                self._live_starting = self._live_start_cancelled = False
 
-    async def _live_connect(self, provider, speak):
-        from ..live import LiveAgent, ProviderGrounder, Resolver, fallbacks, make_backend
+    def _live_connected(self, task: asyncio.Task) -> None:
+        """The connection ended: Live is on, or it was stopped or failed. A
+        failure is already in live.state, so its exception is only collected."""
+        if self.live_connecting is task:  # else live_stop took over, or a newer start did
+            self._live_starting = self._live_start_cancelled = False
+            self.live_connecting, self.live_waiting_audio = None, []
+        if not task.cancelled():
+            task.exception()
+
+    async def _live_candidates(self, provider) -> list[str]:
+        """The Live models to try, in order; raises when Live may not start."""
+        from ..live import fallbacks
 
         cfg = self.cfg
         if provider is not None and not isinstance(provider, str):
@@ -2728,14 +2815,15 @@ class Session:
             # Mac" (stt = whisper-local) rules that out, so refuse in code.
             # A speech model the brain runs itself does too, with that switch
             # off: name the model then (#1237).
-            why = f"{cfg.stt} is in use on this Mac" if is_local(cfg.stt) else "Voice stays on this Mac is on"
+            here = this_computer(self.platform)
+            why = f"{cfg.stt} is in use on {here}" if is_local(cfg.stt) else f"Voice stays on {here} is on"
             await self.emit(
                 "live.state",
                 on=False,
                 provider=spec,
                 error=f"{why}: Live mode would stream your voice to its model",
             )
-            raise ValueError("live mode is off while voice stays on this Mac")
+            raise ValueError(f"live mode is off while voice stays on {here}")
         # The chosen model first, then the same company's fallbacks (a model
         # out of quota or not served yet). A client other than the app gets a
         # fallback only when the brain's config allows it too.
@@ -2747,6 +2835,15 @@ class Session:
                 except ValueError:
                     continue
             candidates.append(alt)
+        return candidates
+
+    async def _live_connect(self, candidates, speak):
+        from ..live import LiveAgent, ProviderGrounder, Resolver, make_backend
+
+        cfg, spec = self.cfg, candidates[0]
+        # live_stop takes this away and the next start replaces it. A model
+        # slow to give up can end after that: then nothing here is its business.
+        mine = self.live_connecting
         first_reason = ""
         for n, candidate in enumerate(candidates):
             backend = None
@@ -2764,7 +2861,16 @@ class Session:
                 resolver = Resolver(ax, grounder, self.ring.newest, chooser=decider, elements=elements, ring=self.ring)
                 agent = LiveAgent(self, backend, resolver, decider, speak=speak)
                 await agent.start()
+                if self.live_connecting is not mine:
+                    with suppress(Exception):
+                        await agent.close()
+                    return
                 break
+            except asyncio.CancelledError:  # turned off while it connected (live_stop)
+                if backend is not None:
+                    with suppress(Exception):
+                        await backend.close()
+                raise
             except Exception as exc:
                 # Say why (no key, a dead proxy) instead of a bare "cannot start".
                 # redact() scrubs URL credentials and the proxy passwords in use.
@@ -2775,6 +2881,8 @@ class Session:
                 if backend is not None:
                     with suppress(Exception):  # keep the original startup error
                         await backend.close()
+                if self.live_connecting is not mine:
+                    return
                 if n + 1 < len(candidates):
                     continue
                 name = redact(spec)
@@ -2793,9 +2901,12 @@ class Session:
         self.live = agent
         self.drop_audio()
         self.audio_overflow = False
+        said, self.live_waiting_audio = self.live_waiting_audio, []
+        for pcm in said:
+            agent.feed_audio(pcm)
         await self.emit("live.state", on=True, provider=backend.name, fps=backend.max_fps, audio_rate=24000)
         # Listening tells clients to drop pending commands and release held input.
-        if not self.turn_busy():
+        if self.live is agent and not self.turn_busy():
             await self.label("Listening")
 
     async def live_stop(self, notify=True, *, disconnected=False, reason: str | None = None):
@@ -2803,6 +2914,21 @@ class Session:
         if agent is None:
             if self._live_starting:
                 self._live_start_cancelled = True  # live_start closes it once connected
+            task = self.live_connecting
+            if task is None or task is asyncio.current_task():
+                return
+            # A client's start still connects: end that now. It lets go of its
+            # connection first; a stalled one is not waited for.
+            self.live_connecting, self.live_waiting_audio = None, []
+            starts = self.live_starts
+            task.cancel()
+            try:
+                await asyncio.wait([task], timeout=LIVE_TOOL_STOP_WAIT_S)
+            finally:
+                self._live_starting = self._live_start_cancelled = False
+            if notify and self.live_starts == starts:
+                detail = {"error": reason} if reason else {}
+                await self.emit("live.state", on=False, provider=self.live_connecting_to, **detail)
             return
         starts = self.live_starts
         try:
@@ -2910,8 +3036,9 @@ class Session:
         finally:
             self.acting, self.acting_owner = False, None
 
-    async def live_act(self, lines):
+    async def live_act(self, lines, named=()):
         """Live tool `act`: the same path as MCP act (safety gate, modes).
+        `named`: the controls Live found where these lines point.
 
         Takes the one acting turn before the first await. Otherwise a typed
         task, an instant command, or `task` delegate can start while this
@@ -2930,7 +3057,7 @@ class Session:
                 return [self.held_message()]
             await self.fresh()
             try:
-                return await self.brain().raw(lines)
+                return await self.brain().raw(lines, named=named)
             finally:
                 await self.label("Listening")
 

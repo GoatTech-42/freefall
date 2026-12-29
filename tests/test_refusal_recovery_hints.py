@@ -179,7 +179,13 @@ def test_drive_recovers_only_from_open_not_found():
         assert recoverable(code, "drive") is None, code
     # Nothing was typed (public #1368): the planner gets the field hint again.
     # Nothing was clicked (text inside a control): it presses the control.
-    assert DRIVE_RETRYABLE == {"input_not_focused", "read_only_field", "inside_control", "not_selected"}
+    assert DRIVE_RETRYABLE == {
+        "input_not_focused",
+        "read_only_field",
+        "inside_control",
+        "not_selected",
+        "elevated_target",
+    }
     assert recoverable("input_not_focused: x", "drive") == RECOVERY_HINTS["input_not_focused"]
     assert recoverable('inside_control: link "Buy now"', "drive") == RECOVERY_HINTS["inside_control"]
     for error in ("open_failed", "stale_target", "deny", "", None):

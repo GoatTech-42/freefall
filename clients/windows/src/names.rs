@@ -85,11 +85,37 @@ pub fn is_copy(image: &str, path: &str) -> bool {
     if path.ends_with('\\') {
         return false; // a folder, not a program
     }
+    if is_windows_notepad(&path) && (is_store_notepad(&image) || is_windows_notepad(&image)) {
+        return true;
+    }
     image == path
         || image.ends_with(&format!(
             "\\{}",
             path.trim_start_matches(".\\").trim_start_matches('\\')
         ))
+}
+
+/// `path` is one of Windows' own Notepads, which are one app in several
+/// folders. On Windows 11 each of them starts the Store Notepad and ends, so
+/// that one is what the user has open.
+pub fn is_windows_notepad(path: &str) -> bool {
+    let path = path.replace('/', "\\").to_lowercase();
+    let on_drive = path.split_once(':').filter(|(drive, _)| drive.len() == 1);
+    on_drive.is_some_and(|(_, rest)| {
+        [
+            r"\windows\notepad",
+            r"\windows\system32\notepad",
+            r"\windows\syswow64\notepad",
+        ]
+        .contains(&rest.strip_suffix(".exe").unwrap_or(rest))
+    })
+}
+
+/// The Store Notepad, by the folder only Windows can put programs in.
+fn is_store_notepad(image: &str) -> bool {
+    image.split_once(':').is_some_and(|(_, rest)| {
+        rest.starts_with(r"\program files\windowsapps\microsoft.windowsnotepad_") && rest.ends_with(r"\notepad")
+    })
 }
 
 /// The file name of a program without its folder and `.exe`.
@@ -156,6 +182,33 @@ mod tests {
             r"C:\Tools\New\Editor.exe.bak",
         ] {
             assert!(!is_copy(image, path), "{path}");
+        }
+    }
+
+    #[test]
+    fn the_notepad_of_windows_is_the_store_one_on_windows_11() {
+        let store = r"C:\Program Files\WindowsApps\Microsoft.WindowsNotepad_11.2410.21.0_x64__8wekyb3d8bbwe\Notepad\Notepad.exe";
+        for path in [
+            r"C:\Windows\System32\notepad.exe",
+            "c:/windows/notepad",
+            r"C:\Windows\SysWOW64\Notepad.exe",
+        ] {
+            assert!(is_copy(store, path), "{path}");
+            assert!(is_copy(r"C:\Windows\System32\notepad.exe", path), "{path}");
+        }
+        for path in [
+            r"D:\tools\notepad.exe",
+            r"C:\tools\windows\notepad.exe",
+            r"C:\Windows\write.exe",
+        ] {
+            assert!(!is_copy(store, path), "{path}");
+        }
+        // Only that one: another program of this name is not it.
+        for image in [
+            r"D:\tools\Notepad.exe",
+            r"C:\Tools\Microsoft.WindowsNotepad_1\Notepad.exe",
+        ] {
+            assert!(!is_copy(image, r"C:\Windows\System32\notepad.exe"), "{image}");
         }
     }
 

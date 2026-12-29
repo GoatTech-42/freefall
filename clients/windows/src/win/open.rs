@@ -8,6 +8,12 @@ use windows::core::{PCWSTR, w};
 
 use crate::winlist;
 
+/// An `open` line: what every other line is checked for first.
+pub fn open_line(name: &str) -> Result<String, String> {
+    crate::desk::may_open(super::desk::away(), super::probe::front_outranked())?;
+    open(name)
+}
+
 /// Open `name`; Ok says how, for the command result.
 pub fn open(name: &str) -> Result<String, String> {
     let target = winlist::open_target(name)?;

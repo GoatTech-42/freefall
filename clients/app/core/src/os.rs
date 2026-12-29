@@ -263,7 +263,7 @@ impl BackendFactory for OsFactory {
                 mic: Some(Box::new(freefall_windows::win::audio::open_mic)),
                 speaker: None,
                 control: None,
-                opener: Some(Box::new(freefall_windows::win::open::open)),
+                opener: Some(Box::new(freefall_windows::win::open::open_line)),
             },
         })
     }

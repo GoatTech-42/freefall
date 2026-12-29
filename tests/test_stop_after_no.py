@@ -10,9 +10,10 @@ from freefall.config import Config
 from freefall.server.session import Session
 
 STOPS = "No, stop.|No, no, stop!|Wait, stop!|Wait, no, cancel that.|Hold on, stop.|Just stop.|Stop right now!|"
-STOPS += "Non, arrête !|Attends, arrête.|Nein, stopp!|No, para.|Нет, стоп!|Подожди, стой!|annulla|przestań|עצור|취소|キャンセル"
+STOPS += "No stop|No cancel|Non arrête|Espera, para|Non, basta!|Non, arrête !|Attends, arrête.|Nein, stopp!|No, para.|Нет, стоп!|Подожди, стой!|annulla|przestań|עצור|취소|キャンセル"
 GOES_ON = "No.|Oh no.|No, stop the timer|Wait, open the stopwatch|Just stop the music|No, type stop|Don't stop.|"
-GOES_ON += "No pare.|No parar.|No cancelar.|Não pare.|لا توقف|Stop right now and then"
+GOES_ON += "No pare.|No parar.|No cancelar.|Não pare.|لا توقف|Stop right now and then|"
+GOES_ON += "Non basta|Non fermati|Non annulla|No basta|No para|No cancela|Espera para|Ok, no para|No no para"
 
 
 @pytest.mark.parametrize("said", STOPS.split("|"))

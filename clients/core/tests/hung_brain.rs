@@ -125,7 +125,11 @@ fn seconds_end_a_run_whose_brain_hangs() {
             took < Duration::from_secs(9),
             "hangs {hangs}: {took:?} with --seconds 5"
         );
-        assert_eq!(result, Err("timed out before the task ended".into()), "{lines:?}");
+        let why = result.unwrap_err();
+        assert!(
+            why.starts_with("timed out before the task ended (the limit was 5 s"),
+            "{why}: {lines:?}"
+        );
         // No more frames pile up behind the one the brain does not read.
         assert_eq!(
             lines.iter().any(|l| l.contains("the brain has not read")),

@@ -68,9 +68,8 @@ def client(base_url: str = "") -> httpx.AsyncClient:
     entry = _clients.get(base_url)
     if entry is None or entry[0] is not loop or entry[1].is_closed:
         # Match doctor: a local model should not require NO_PROXY to be reachable.
-        host = httpx.URL(base_url).host
-        local = _is_loopback(host)
-        proxied = None if local else system_transport(LIMITS, host)
+        local = _is_loopback(httpx.URL(base_url).host)
+        proxied = None if local else system_transport(LIMITS)
         c = httpx.AsyncClient(
             timeout=timeout_for(base_url),
             headers={"user-agent": USER_AGENT},

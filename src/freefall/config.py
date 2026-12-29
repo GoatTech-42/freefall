@@ -294,8 +294,8 @@ def ws_proxy(url: str) -> str | bool | None:
     """`proxy=` for websockets' connect: None (direct) for a loopback host, so
     a local server never sends its key and frames through a proxy (as the
     httpx clients and dexter do); True (the system proxy) otherwise, or its
-    address where websockets does not read it: Windows' `socks://`, and
-    ALL_PROXY when nothing else is set."""
+    address where websockets does not read it: `socks://` (Windows, or
+    HTTPS_PROXY), and ALL_PROXY when nothing else is set."""
     host = urlsplit(url).hostname
     if _is_loopback(host):
         return None
@@ -304,12 +304,10 @@ def ws_proxy(url: str) -> str | bool | None:
     if not host or urllib.request.proxy_bypass(host):
         return True  # websockets reads the exceptions too
     proxies = urllib.request.getproxies()
-    if proxies.get("wss"):
-        return True
-    if (socks := proxies.get("socks", "")).lower().startswith("socks://"):
-        return socks_url(socks, proxies)
-    if socks or proxies.get("https"):
-        return True
+    # In websockets' own order. It knows no socks:// address.
+    for name in ("wss", "socks", "https"):
+        if proxy := proxies.get(name):
+            return socks_url(proxy, proxies) or True
     every = proxies.get("all")
     return socks_url(every, proxies) or every or True
 
@@ -901,8 +899,12 @@ def load_config(
         if not p.is_file():
             if path is None:
                 # A config behind a link that points nowhere is a config that
-                # is away: the hosted defaults must not take its place without
-                # a word. A cloned repo's freefall.toml cannot stop Freefall.
+                # is away. Nobody can say what it held, and it is where a local
+                # model, the excluded apps and the risk threshold are set: the
+                # defaults would send the screen to a hosted model, and the
+                # person using the app never sees a warning in a log. So this
+                # stops, on every system. A cloned repo's freefall.toml cannot
+                # stop Freefall.
                 if p != CWD_CONFIG and (link := _missing_link(p)):
                     where = "it links" if link == p else f"{link} links"
                     raise ConfigError(

@@ -35,6 +35,8 @@ def test_the_windows_setting_is_socks5():
         ({}, True),
         (WINDOWS, "socks5h://127.0.0.1:1080"),
         ({"https": "http://p:1"}, True),
+        ({"https": "socks://p:1"}, "socks5h://p:1"),
+        ({"wss": "socks://p:1", "https": "http://q:1"}, "socks5h://p:1"),
         ({"socks": "http://p:1"}, True),  # macOS: websockets reads it
         ({"all": "socks5://p:1"}, "socks5://p:1"),
         ({"all": "http://p:1"}, "http://p:1"),
@@ -115,9 +117,20 @@ def test_a_proxy_that_is_down_is_an_error_that_names_it(settings):
 
 def test_an_ordinary_proxy_beside_a_socks_one_still_works(settings):
     settings({"https": "http://127.0.0.1:8080", "all": "socks5://127.0.0.1:1080"})
-    assert isinstance(socks.system_transport(), httpx.AsyncHTTPTransport)
+    t = socks.system_transport()
+    assert t.proxy_for(httpx.URL("https://model.test/v1")) == "http://127.0.0.1:8080"
+    assert t.proxy_for(httpx.URL("http://model.test/v1")) == "socks5://127.0.0.1:1080"
     settings({"https": "http://127.0.0.1:8080"})
     assert socks.system_transport() is None
+
+
+def test_a_plain_http_model_does_not_use_the_proxy_for_https(settings):
+    settings({"https": "socks5://127.0.0.1:1080"})
+    t = socks.system_transport()
+    assert t.proxy_for(httpx.URL("http://192.168.1.5:11434/v1")) is None
+    assert t.proxy_for(httpx.URL("https://model.test/v1")) == "socks5://127.0.0.1:1080"
+    settings({"http": "10.0.0.1:8080", "all": "socks5://127.0.0.1:1080"})
+    assert socks.system_transport().proxy_for(httpx.URL("http://model.test/v1")) == "http://10.0.0.1:8080"
 
 
 def test_a_server_on_this_computer_never_uses_it(settings):

@@ -90,6 +90,21 @@ pub fn shutdown_monitor(
     true
 }
 
+/// How often both hooks are taken out and put in again, seconds. Windows
+/// removes a low-level hook that was slow to answer (a PC waking up, a long
+/// stall) without telling its program, so Esc twice would go unheard until
+/// the end of the run. There is no way to ask; putting them in again is the
+/// documented cure, and doing so takes well under a millisecond.
+pub const RENEW_S: f64 = 2.0;
+
+/// Put the hooks in again: the old ones come out first, so one key press is
+/// never heard twice. None: Windows would not take them, and the caller must
+/// stop the run, because nobody listens for Esc any more.
+pub fn renew<H>(old: H, remove: impl FnOnce(H), install: impl FnOnce() -> Option<H>) -> Option<H> {
+    remove(old);
+    install()
+}
+
 /// When the hook thread dies, Esc twice can no longer be seen: the session
 /// stops as if the user pressed it (fail-safe), and the run ends.
 pub fn hooks_lost(t: f64) -> [UserEvent; 2] {
@@ -149,6 +164,26 @@ mod tests {
     use super::*;
     use crate::keys::EXTRA_INFO;
     use freefall_client_core::safety::{Decision, InputArbiter};
+
+    #[test]
+    fn the_hooks_come_out_before_they_go_in_again() {
+        let log = std::cell::RefCell::new(Vec::new());
+        let renewed = renew(
+            1,
+            |h| log.borrow_mut().push(format!("out {h}")),
+            || {
+                log.borrow_mut().push("in 2".into());
+                Some(2)
+            },
+        );
+        assert_eq!(renewed, Some(2));
+        assert_eq!(
+            *log.borrow(),
+            ["out 1", "in 2"],
+            "never two at once: one Esc would count twice"
+        );
+        assert_eq!(renew(1, |_| {}, || None), None, "the caller stops the run");
+    }
 
     #[test]
     fn user_escape_twice_kills_and_agent_input_is_ignored() {

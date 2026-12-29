@@ -633,6 +633,7 @@ PROMOTED_NO_INPUT_CODES = frozenset(
     {
         "element_disabled",
         "off_target_element",
+        "ambiguous_element",
         "off_target_window",
         "read_only_field",
         SECURE_FIELD,

@@ -34,6 +34,7 @@ from ..clock import ActionTiming
 from ..commands import (
     COORD_VERBS,
     ELEMENT_REF_VERBS,
+    ELEMENT_VERBS,
     GUIDE_VERBS,
     MAX_ACT_LINES,
     MUTATING,
@@ -656,6 +657,9 @@ RECOVERY_HINTS = {
     'clicked. Press the control itself (its #N in the list, or press "Name" with the control\'s own name) if '
     "the task needs it, or pick another element.",
     "off_target_element": "that element is not in the app you are working in. Use the elements listed this turn.",
+    # Windows and Linux: two controls with the same role, name and place.
+    "ambiguous_element": "nothing was pressed or typed: more than one control there looks the same, so its number "
+    "does not say which one is meant. Click the one you want by its position in the screenshot instead, or say so with say if you cannot.",
     "read_only_field": "nothing was typed: that text area shows text but cannot be edited (a message's header, a "
     "label). In a Mail compose window the body is not in the element list: focus Subject, press tab, then type; never "
     "click a point. Elsewhere, type into an editable field from this turn's elements.",
@@ -692,6 +696,10 @@ WINDOWS_REFUSALS = {
     "bad_command: no point for the click": "background_drag",
 }
 MAX_RECOVERIES = 2  # refusals in a row before the task stops
+STALE_NUMBERS = (
+    "What is around that control keeps changing, so its number is out of date each time. "
+    "Click it by its position in the screenshot instead."
+)
 FOCUS_REPORT_LAG_S = 1.2  # a client.state this long after a focus move reflects it
 # Finder's own text fields, by the name the Mac client gives in a line's
 # observed.focus_name: the field that renames a file, and Go to Folder's path.
@@ -987,9 +995,11 @@ def recoverable(error, mode):
 # approved point again to focus the field; read_only_field, refused before any
 # focus or key; not_selected, at most one click at the centre of the file name
 # the line was approved for, which selected nothing), or posted nothing at all
-# (inside_control: refused before the click). They keep their RECOVERY_HINTS
+# (inside_control and ambiguous_element: refused before the click). They keep their RECOVERY_HINTS
 # hint; DRIVE_RECOVERABLE is the open-not-found path with its own hint.
-DRIVE_RETRYABLE = frozenset({"input_not_focused", "read_only_field", "inside_control", "not_selected"})
+DRIVE_RETRYABLE = frozenset(
+    {"input_not_focused", "read_only_field", "inside_control", "not_selected", "ambiguous_element"}
+)
 
 
 def in_parts(cmd):
@@ -1065,6 +1075,7 @@ def task_mode(brain) -> str:
 class SessionBrain(Brain):
     recording: Recording | None = None
     _recoveries = 0
+    _stale_numbers = 0  # numbered lines in a row that found their control changed
     _refused_line = None  # the last action line, when the client refused it
     stops_on_refused_line = False  # _dispatch below stops or recovers on each line
     # Planner turns of the last refused line and of the last line that ran:
@@ -1855,6 +1866,13 @@ class SessionBrain(Brain):
             elif held_back(error, s, frame):
                 pass  # the next turn waits for the pictures, at most frames_held_max_s
             elif error == "stale_target":
+                self._stale_numbers += cmd.verb in ELEMENT_VERBS
+                clicks = task_mode(self) != "background" or resolve_platform(s.platform) != "linux"
+                if self._stale_numbers >= 2 and clicks:
+                    # A dialog or a list that never rests has changed again by
+                    # the time the planner answers. Linux takes no click in
+                    # the background: there the number is all there is.
+                    self.feedback.append(STALE_NUMBERS)
                 if not await s.ring.wait_for(lambda f: f.seq > frame.seq, 5):
                     self.killswitch.trigger("no fresh frame")
             elif (why := covered(error, cmd, s)) and self._count_refusal() < MAX_RECOVERIES:
@@ -1926,6 +1944,7 @@ class SessionBrain(Brain):
                 self._ran_turn_no = self._turn_no  # starts the count over once its turn ends unrefused
             else:
                 self._recoveries = 0
+            self._stale_numbers = 0
             self._refused_line = None
             self._not_found = None  # a line ran: a later name not found gets its own recovery turn
             if self.recording is not None and timing.extra.get("verdict") in ("allow", "confirm"):

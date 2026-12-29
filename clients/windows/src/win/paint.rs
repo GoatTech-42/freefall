@@ -5,8 +5,7 @@
 //! window, whose yellow border shows that the app is being shared.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
+use std::sync::{Mutex, PoisonError, mpsc};
 use std::time::Duration;
 
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
@@ -22,14 +21,18 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::probe;
-use crate::frame::{self, Bgra};
+use crate::frame::{self, Bgra, Drawing};
 
 /// How long a window may take to answer before it is asked to draw itself.
 const ANSWER_MS: u32 = 500;
 /// How long it may take to draw. `PrintWindow` has no limit of its own, so it
-/// runs on a thread of its own, and only one at a time.
+/// runs on a thread of its own, one for a window (`frame::Drawing`).
 const DRAW: Duration = Duration::from_secs(1);
-static DRAWING: AtomicBool = AtomicBool::new(false);
+static DRAWING: Mutex<Drawing> = Mutex::new(Drawing::new());
+
+fn drawing<T>(with: impl FnOnce(&mut Drawing) -> T) -> T {
+    with(&mut DRAWING.lock().unwrap_or_else(PoisonError::into_inner))
+}
 
 struct Canvas {
     dc: HDC,
@@ -78,17 +81,15 @@ pub fn window(hwnd: isize, rect: [f64; 4]) -> Result<Bgra, String> {
     if !drawn_as_shown(h) {
         return Err("it is drawn at another scale than it is shown".into());
     }
-    if DRAWING.swap(true, Ordering::SeqCst) {
-        return Err("another window is still being drawn".into());
-    }
+    drawing(|d| d.begin(hwnd))?;
     let (tx, rx) = mpsc::channel();
     let started = std::thread::Builder::new().spawn(move || {
         let img = draw(probe::hwnd(hwnd), rect);
-        DRAWING.store(false, Ordering::SeqCst);
+        drawing(|d| d.end(hwnd));
         let _ = tx.send(img);
     });
     if started.is_err() {
-        DRAWING.store(false, Ordering::SeqCst);
+        drawing(|d| d.end(hwnd));
         return Err("no thread to draw it on".into());
     }
     let img = rx

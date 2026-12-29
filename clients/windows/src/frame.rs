@@ -543,6 +543,35 @@ pub fn capture_unavailable(
     }
 }
 
+/// The windows that are drawing themselves now (`win::paint`). One that hangs
+/// in it keeps its own place only; the others still draw, up to a few that
+/// hang at the same time.
+#[derive(Debug, Default)]
+pub struct Drawing(Vec<isize>);
+
+impl Drawing {
+    const MOST: usize = 4;
+
+    pub const fn new() -> Drawing {
+        Drawing(Vec::new())
+    }
+
+    pub fn begin(&mut self, hwnd: isize) -> Result<(), String> {
+        if self.0.contains(&hwnd) {
+            return Err("it has not finished drawing itself yet".into());
+        }
+        if self.0.len() >= Self::MOST {
+            return Err("too many windows have not finished drawing themselves yet".into());
+        }
+        self.0.push(hwnd);
+        Ok(())
+    }
+
+    pub fn end(&mut self, hwnd: isize) {
+        self.0.retain(|h| *h != hwnd);
+    }
+}
+
 /// How long before `now` a frame was drawn, both in the 100 ns ticks of
 /// Windows' performance clock. Never negative: Windows can stamp a frame with
 /// the refresh it is about to be shown at.
@@ -568,6 +597,26 @@ pub fn ticks(count: i64, per_second: i64) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_window_that_hangs_while_it_draws_holds_up_only_itself() {
+        let mut d = Drawing::new();
+        d.begin(1).unwrap(); // never ends
+        assert!(d.begin(1).unwrap_err().contains("not finished"));
+        for _ in 0..3 {
+            d.begin(2).unwrap();
+            d.end(2);
+        }
+        for h in 2..5 {
+            d.begin(h).unwrap();
+        }
+        assert!(
+            d.begin(5).unwrap_err().contains("too many"),
+            "threads are not without end"
+        );
+        d.end(1);
+        assert!(d.begin(5).is_ok());
+    }
 
     #[test]
     fn a_frame_is_as_old_as_the_clock_says_and_never_from_the_future() {

@@ -405,6 +405,33 @@ pub fn windows_deny_v1(text: &str) -> bool {
     windows_search_with(windows_deny_v1_re(), text, false).unwrap_or(true)
 }
 
+/// Python `WINDOWS_ASKS` after the Defender rule: commands people run on
+/// purpose that can still lose files or stop a service, each with its reason.
+fn windows_ask_more() -> [(&'static Fancy, &'static str); 4] {
+    static SERVICE: OnceLock<Fancy> = OnceLock::new();
+    static COPY: OnceLock<Fancy> = OnceLock::new();
+    static ACCESS: OnceLock<Fancy> = OnceLock::new();
+    static CONTENT: OnceLock<Fancy> = OnceLock::new();
+    [
+        (
+            windows_extra_re(pypatterns::WINDOWS_ASK_SERVICE, &SERVICE),
+            "stops a Windows service",
+        ),
+        (
+            windows_extra_re(pypatterns::WINDOWS_ASK_COPY, &COPY),
+            "deletes files while copying",
+        ),
+        (
+            windows_extra_re(pypatterns::WINDOWS_ASK_ACCESS, &ACCESS),
+            "changes who can open files",
+        ),
+        (
+            windows_extra_re(pypatterns::WINDOWS_ASK_CONTENT, &CONTENT),
+            "replaces what a file holds",
+        ),
+    ]
+}
+
 fn windows_ask_re() -> &'static Fancy {
     static RE: OnceLock<Fancy> = OnceLock::new();
     RE.get_or_init(|| {
@@ -418,12 +445,28 @@ fn windows_ask_re() -> &'static Fancy {
     })
 }
 
-/// Python `windows_asks(text)`: a change to Microsoft Defender's protection
-/// that asks on a Windows client (`WINDOWS_ASK_TEXT`), on the raw text and
-/// again without cmd.exe's `^` escapes and invisible marks. An engine error
-/// asks.
+/// Python `windows_ask_reason(text)`: why a Windows command asks, the first
+/// rule that matches (Microsoft Defender's protection, then
+/// [`windows_ask_more`]), on the raw text and again without cmd.exe's `^`
+/// escapes and invisible marks; the rules after Defender's also read
+/// [`windows_caret_reading`]. An engine error asks.
+pub fn windows_ask_reason(text: &str) -> Option<&'static str> {
+    if windows_search_with(windows_ask_re(), text, true).unwrap_or(true) {
+        return Some(DEFENDER_REASON);
+    }
+    let caret = has_escape_or_quote(text)
+        .then(|| windows_caret_reading(text))
+        .filter(|c| c != text);
+    windows_ask_more().into_iter().find_map(|(re, reason)| {
+        let asks = windows_search_with(re, text, true).unwrap_or(true)
+            || caret.as_deref().is_some_and(|c| re.is_match(c).unwrap_or(true));
+        asks.then_some(reason)
+    })
+}
+
+/// Python `windows_asks(text)`: whether a Windows command asks.
 pub fn windows_asks(text: &str) -> bool {
-    windows_search_with(windows_ask_re(), text, true).unwrap_or(true)
+    windows_ask_reason(text).is_some()
 }
 
 /// Python `DEFENDER_REASON`.

@@ -14,8 +14,8 @@ use std::collections::BTreeSet;
 
 use crate::agent::{join_continuations, starts_freefall_agent};
 use crate::deny::{
-    DEFENDER_REASON, ESCAPED_REASON, ansi_c_spells_command, deny_text, normalize_for_deny, runs_downloaded_file,
-    windows_asks, windows_deny_text,
+    ESCAPED_REASON, ansi_c_spells_command, deny_text, normalize_for_deny, runs_downloaded_file, windows_ask_reason,
+    windows_deny_text,
 };
 
 /// The client's OS (session.create `platform`).
@@ -102,6 +102,9 @@ const CONFIRM_COMBOS: &[&[&str]] = &[
     &["cmd", "option", "delete"],
 ];
 // Windows: Shift+Delete deletes files without the Recycle Bin.
+// These rules run on the user's own machine, where Backspace is "delete" and
+// the Delete key "forwarddelete" (Python also asks for shift+delete when the
+// brain runs on another OS: WINDOWS_FOREIGN_CONFIRM_COMBOS).
 const WINDOWS_CONFIRM_COMBOS: &[&[&str]] = &[&["shift", "forwarddelete"]];
 // Quitting an app and closing a window or tab can lose unsaved work the
 // model cannot see: these ask at any risk score, and also with
@@ -387,8 +390,10 @@ impl Rules {
         }
         // After the agent deny, as in Python: "sc stop WinDefend && freefall
         // run --yes-live" is refused, not asked.
-        if self.platform == Platform::Windows && windows_asks(text) {
-            return Some(Verdict::new(Action::Confirm, DEFENDER_REASON));
+        if self.platform == Platform::Windows
+            && let Some(reason) = windows_ask_reason(text)
+        {
+            return Some(Verdict::new(Action::Confirm, reason));
         }
         match agent {
             Some(_) => Some(Verdict::new(Action::Confirm, "starts another Freefall agent")),

@@ -408,8 +408,11 @@ _WIN_LAUNCH = (
     r"""(?:"[^"\r\n]*+"|'[^'\r\n]*+'|[^\s;&|()<>"'/-][^\s;&|()<>"']*+)|--?[\w-]++)(?=\s))*+"""
     r"""|pcalua(?:\.exe)?\s++-a)\s++['"]?)?"""
 )
-# PowerShell runs what follows an assignment: `$x = Remove-Item C:\\x`.
-_PS_ASSIGN = r"\$(?:\w[\w:]*+|\{[^}\r\n]*+\})\s*+[+]?=(?!=)"
+# PowerShell runs what follows an assignment: `$x = Remove-Item C:\\x`. One
+# match takes a whole chain (`$a = $b = ...`), and a later link of it starts
+# none, so a long chain is read once.
+_PS_SET = r"\$(?:\w[\w:]*+|\{[^{}\r\n]*+\})\s*+[+]?=(?!=)"
+_PS_ASSIGN = rf"(?<![\w=])(?<!=\s){_PS_SET}(?:\s*+{_PS_SET})*+"
 # Start-Process or start also counts after cmd's @ (echo off for the line),
 # an assignment ($p = Start-Process ...) and the cmd keywords do, call, else
 # and if ... (for /l %i in (1,1,1) do start shutdown /s, if exist x start
@@ -474,7 +477,8 @@ def _win_args(word: str) -> str:
     """What stands between a command and the switch a rule looks for: the rest
     of the line, up to the next place where the same command starts (that one
     starts its own match, so a repeated command never reads the line again)."""
-    return rf"""(?:(?!['"({{][^\s'"({{]*+{word}\b)[^;&|\r\n])*?"""
+    folder = r"""(?:(?:[a-z]:)?[^\s;&|(){}<>'":]*[\\/])?"""
+    return rf"""(?:(?!['"({{]{folder}{word}(?:\.exe)?\s)[^;&|\r\n])*?"""
 
 
 _URL = r"(?:https?|ftp)://"
@@ -659,6 +663,8 @@ WINDOWS_ASK_CONTENT = re.compile(
         (?:(?:set|clear)-content(?=[\s;"']|$)|clc\s++\S)""",
     re.I | re.X,
 )
+# A word every rule below but the first needs.
+_WINDOWS_ASK_WORD = re.compile(r"service|spsv|sc|net|robocopy|icacls|takeown|content|clc", re.I)
 WINDOWS_ASKS = (
     (WINDOWS_ASK_TEXT, DEFENDER_REASON),
     (WINDOWS_ASK_SERVICE, "stops a Windows service"),
@@ -760,6 +766,10 @@ def windows_ask_reason(text: str) -> str | None:
     rules also read the text without backticks and quoted words
     (_windows_caret_reading)."""
     caret = _windows_caret_reading(text) if any(ch in text for ch in "^`'\"") else text
+    if not _WINDOWS_ASK_WORD.search(_MARKS.sub("", re.sub(r"[\^`'\"]", "", text))):
+        # None of the new rules' commands is in it, however it is quoted:
+        # ordinary text costs one search.
+        return DEFENDER_REASON if _windows_search(WINDOWS_ASK_TEXT, text) else None
     for rx, reason in WINDOWS_ASKS:
         if _windows_search(rx, text) or (rx is not WINDOWS_ASK_TEXT and caret != text and rx.search(caret)):
             return reason
@@ -1146,6 +1156,14 @@ WINDOWS_CONFIRM_COMBOS = [{"shift", "forwarddelete"}]
 # there that spelling asks too. A brain on Windows names Backspace "delete",
 # and Shift+Backspace only deletes a letter.
 WINDOWS_FOREIGN_CONFIRM_COMBOS = [{"shift", "delete"}]
+
+
+def foreign_confirm_combos(platform: str, brain_os: str) -> list[set[str]]:
+    """WINDOWS_FOREIGN_CONFIRM_COMBOS for a Windows client of a brain on
+    another OS (`brain_os`: sys.platform), else none."""
+    return WINDOWS_FOREIGN_CONFIRM_COMBOS if platform == "windows" and brain_os != "win32" else []
+
+
 # Windows only (the Win key is `cmd`): Win+R opens the Run box, which starts
 # any command typed into it, and Win+L locks the PC, which ends the session the
 # user is watching. Both ask, like a send.
@@ -4491,8 +4509,7 @@ class SafetyGate:
         self.line = TypedLine()
         pc = self.platform != "macos"
         self.confirm_combos = CONFIRM_COMBOS + WINDOWS_CONFIRM_COMBOS if pc else CONFIRM_COMBOS
-        if self.platform == "windows" and _keys.sys.platform != "win32":
-            self.confirm_combos = self.confirm_combos + WINDOWS_FOREIGN_CONFIRM_COMBOS
+        self.confirm_combos = self.confirm_combos + foreign_confirm_combos(self.platform, _keys.sys.platform)
         self.close_combos = CLOSE_COMBOS + WINDOWS_CLOSE_COMBOS if pc else CLOSE_COMBOS
         self.system_combos = WINDOWS_SYSTEM_COMBOS if self.platform == "windows" else []
         self.send_combos = WINDOWS_SEND_COMBOS if pc else SEND_COMBOS

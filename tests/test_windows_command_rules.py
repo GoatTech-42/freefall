@@ -214,12 +214,14 @@ def test_the_question_names_what_the_command_does(text, reason):
     assert v is not None and v.reason == reason
 
 
-@pytest.mark.parametrize("host", ["macos", "linux"])
-def test_shift_delete_asks_when_the_brain_is_not_on_windows(monkeypatch, host):
+@pytest.mark.parametrize("brain_os", ["darwin", "linux"])
+def test_shift_delete_asks_when_the_brain_is_not_on_windows(brain_os):
     """The brain names the key "delete" there, and the client presses Delete."""
-    as_brain_host(monkeypatch, host)
-    v = g.SafetyGate(platform="windows").rule_check(Command("press", {"keys": ["shift", "delete"]}, raw=""))
+    gate = g.SafetyGate(platform="windows")  # this file pins a Windows brain (conftest.py)
+    gate.confirm_combos = gate.confirm_combos + g.foreign_confirm_combos("windows", brain_os)
+    v = gate.rule_check(Command("press", {"keys": ["shift", "delete"]}, raw=""))
     assert v is not None and v.action == "confirm"
+    assert not g.foreign_confirm_combos("windows", "win32") and not g.foreign_confirm_combos("macos", brain_os)
 
 
 def test_shift_backspace_stays_free_with_a_windows_brain(monkeypatch):

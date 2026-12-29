@@ -2146,6 +2146,18 @@ fn a_click_while_a_background_line_reads_the_controls_stops_nothing() {
 }
 
 #[test]
+fn the_backend_hears_of_the_yes_for_that_line_only() {
+    let (mut c, mut brain, h) = login_session(Mode::Background);
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([yes("c1", "type \"a\""), bg("c2", "type \"b\"")]),
+    );
+    assert!(r[0]["ok"] == json!(true) && r[1]["ok"] == json!(true), "{r:?}");
+    assert_eq!(*h.allowed_secure.borrow(), [true, false]);
+}
+
+#[test]
 fn a_read_that_may_have_missed_the_focus_counts_as_a_password_field() {
     let (mut c, mut brain, h) = login_session(Mode::Background);
     *h.ax_cut_short.borrow_mut() = true;

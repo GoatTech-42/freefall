@@ -106,6 +106,11 @@ pub trait Input {
     fn take_typed_check(&mut self) -> Option<TypedCheck> {
         None
     }
+    /// Whether the user said yes to the line `post` sends next, told before
+    /// every post. Without it a backend sends no key into what may be a
+    /// password field, also one a Return or Tab in the line moved on to, which
+    /// the session's own check before the line cannot see.
+    fn allow_secure(&mut self, _yes: bool) {}
     /// Post events. Background mode delivers to `target` only (no pointer
     /// takeover); drive mode posts system input. Returns `observed.via`.
     fn post(

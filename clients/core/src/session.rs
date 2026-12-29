@@ -1494,7 +1494,10 @@ impl<T: Transport> Client<T> {
         if ask && secret {
             return Err(privacy::SECURE_FIELD.into());
         }
-        let via = self.post(&c.cmd_id, &events, target)?;
+        if has_read {
+            self.still_wanted()?;
+        }
+        let via = self.post(c, &events, target)?;
         if !matches!(
             line,
             Line::Move { .. } | Line::Release { .. } | Line::Scroll { dx: 0, dy: 0, .. }
@@ -1513,7 +1516,7 @@ impl<T: Transport> Client<T> {
 
     fn post(
         &mut self,
-        cmd_id: &str,
+        c: &WireCommand,
         events: &[plan::PlannedEvent],
         target: Option<TargetBinding>,
     ) -> Result<&'static str, String> {
@@ -1525,16 +1528,17 @@ impl<T: Transport> Client<T> {
             if !released.is_empty() {
                 self.log.push(format!("released after a failed post: {released:?}"));
             }
+        self.b.input.allow_secure(c.confirmed == Some(true));
             if self.cfg.platform.as_deref() == Some("windows")
+            if may_have_worked(e) {
+                self.record_action();
+            }
                 && self.cfg.mode == Mode::Background
                 && e == "off_target_window"
                 && let Some(hint) = refusal_hint(events)
             {
-            if may_have_worked(e) {
-                self.record_action();
-            }
                 self.refusals.push(InputRefusal {
-                    cmd_id: cmd_id.to_string(),
+                    cmd_id: c.cmd_id.clone(),
                     hint,
                 });
             }
@@ -1758,11 +1762,11 @@ impl<T: Transport> Client<T> {
         }
         let planned = table.rows.iter().find(|r| r.el.n == Some(n)).ok_or(STALE)?;
         let current = pick(planned, &table.rows, &now)?;
+        self.still_wanted()?;
         if privacy::other_item(planned, current, &table.rows, &now) {
             return Err(STALE.into()); // the list moved: another row is there now
         }
         if matches!(line, Line::PressElement { .. }) && privacy::other_question(planned, current) {
-        self.still_wanted()?;
             return Err(STALE.into()); // the same OK under another question
         }
         if matches!(line, Line::TypeElement { .. })
@@ -1829,7 +1833,8 @@ impl<T: Transport> Client<T> {
             self.secure_focus = true;
             self.note_own_input(Some(&current));
             let events = plan::plan(&Line::Type { text: text.clone() }, &m)?;
-            let via = self.post(&c.cmd_id, &events, Some(target))?;
+            self.still_wanted()?; // the app can take as long over the focus
+            let via = self.post(c, &events, Some(target))?;
             self.record_action();
             return Ok(json!({ "via": via, "element": read_back }));
         }
@@ -1862,11 +1867,6 @@ impl<T: Transport> Client<T> {
         self.poll_user()?;
         Ok(self.stopped)
     }
-
-    /// Feed one user input event from the OS monitor. Esc twice stops the
-    /// session for good; other user input NACKs what is in flight.
-    ///
-    /// Takeover follows the macOS client: it applies while commands are in
     /// An element action that failed and may have happened all the same (the
     /// app did not answer in time): it gets its fresh frame as one that
     /// worked, and a password field it was for counts as focused.
@@ -1887,6 +1887,11 @@ impl<T: Transport> Client<T> {
         }
     }
 
+
+    /// Feed one user input event from the OS monitor. Esc twice stops the
+    /// session for good; other user input NACKs what is in flight.
+    ///
+    /// Takeover follows the macOS client: it applies while commands are in
     /// flight or the agent holds a key or button, and not in background or
     /// guide mode (the user keeps working elsewhere there). Esc twice applies
     /// in every mode. Both let go of whatever the agent holds.

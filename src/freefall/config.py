@@ -273,11 +273,41 @@ def host_kind(host: str | None) -> str:
     return "lan" if any(ip in n for n in _LAN_NETS) else "remote"
 
 
-def ws_proxy(url: str) -> bool | None:
+def socks_url(proxy: str | None, proxies: dict[str, str]) -> str | None:
+    """`proxy` when it is a SOCKS address, else None. The Windows settings
+    write `socks=host:port`, which Python names socks4:// for https: any
+    program that listens there speaks SOCKS5, some only that."""
+    if not proxy or not proxy.lower().startswith("socks"):
+        return None
+    scheme, _, address = proxy.partition("://")
+    windows = proxies.get("socks", "")
+    if scheme.lower() == "socks" or windows.lower() == f"socks://{address}".lower():
+        return f"socks5h://{address}"
+    return proxy
+
+
+def ws_proxy(url: str) -> str | bool | None:
     """`proxy=` for websockets' connect: None (direct) for a loopback host, so
     a local server never sends its key and frames through a proxy (as the
-    httpx clients and dexter do); True (the system proxy) otherwise."""
-    return None if _is_loopback(urlsplit(url).hostname) else True
+    httpx clients and dexter do); True (the system proxy) otherwise, or its
+    address where websockets does not read it: Windows' `socks://`, and
+    ALL_PROXY when nothing else is set."""
+    host = urlsplit(url).hostname
+    if _is_loopback(host):
+        return None
+    import urllib.request  # not at start: only an outgoing connection needs it
+
+    if not host or urllib.request.proxy_bypass(host):
+        return True  # websockets reads the exceptions too
+    proxies = urllib.request.getproxies()
+    if proxies.get("wss"):
+        return True
+    if (socks := proxies.get("socks", "")).lower().startswith("socks://"):
+        return socks_url(socks, proxies)
+    if socks or proxies.get("https"):
+        return True
+    every = proxies.get("all")
+    return socks_url(every, proxies) or every or True
 
 
 def check_base_url(vendor: str, url: str) -> None:

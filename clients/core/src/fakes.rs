@@ -54,6 +54,8 @@ pub struct FakeCapture {
     /// The display is gone, or goes while the next grab runs.
     pub unplugged: Rc<RefCell<bool>>,
     pub unplugs_during_grab: Rc<RefCell<bool>>,
+    /// What the next grab has to say for the log (`Capture::notes`).
+    pub notes: Rc<RefCell<Vec<String>>>,
 }
 
 impl FakeCapture {
@@ -83,6 +85,7 @@ impl FakeCapture {
             moved_to: Rc::default(),
             unplugged: Rc::default(),
             unplugs_during_grab: Rc::default(),
+            notes: Rc::default(),
         }
     }
 }
@@ -119,6 +122,9 @@ impl Capture for FakeCapture {
     fn password_manager_windows_for(&self, target_pid: Option<u32>) -> Vec<[f64; 4]> {
         self.password_manager_targets.borrow_mut().push(target_pid);
         self.password_manager_windows()
+    }
+    fn notes(&mut self) -> Vec<String> {
+        self.notes.take()
     }
     fn grab(&mut self, _display: u32, plan: &CapturePlan) -> Result<Frame, String> {
         *self.grabs.borrow_mut() += 1;
@@ -296,6 +302,7 @@ pub struct FakeHandles {
     pub age: Rc<RefCell<Option<Duration>>>,
     pub window_reads: Rc<RefCell<u32>>,
     pub moved_to: Rc<RefCell<Option<[f64; 2]>>>,
+    pub notes: Rc<RefCell<Vec<String>>>,
     pub unplugged: Rc<RefCell<bool>>,
     pub unplugs_during_grab: Rc<RefCell<bool>>,
     pub ax_cut_short: Rc<RefCell<bool>>,
@@ -342,6 +349,7 @@ pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
         window_reads: capture.window_reads.clone(),
         moved_to: capture.moved_to.clone(),
         unplugged: capture.unplugged.clone(),
+        notes: capture.notes.clone(),
         unplugs_during_grab: capture.unplugs_during_grab.clone(),
         ax_cut_short: ax.cut_short.clone(),
     };

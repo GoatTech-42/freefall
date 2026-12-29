@@ -38,12 +38,21 @@ pub struct RawWindow {
     /// The window's own process image is ApplicationFrameHost.exe (read only
     /// for windows of FRAME_HOST_CLASS).
     pub frame_host: bool,
-    /// WS_EX_LAYERED or WS_EX_TRANSPARENT: may be see-through, so it never
-    /// counts as covering a password manager window behind it.
+    /// WS_EX_LAYERED or WS_EX_TRANSPARENT, or its affinity cannot be read:
+    /// what is behind it may show, so it never counts as covering a password
+    /// manager window or a password field behind it.
     pub see_through: bool,
     /// GetWindowDisplayAffinity is not WDA_NONE: left out of capture, so
     /// what is behind it shows in the frame.
     pub excluded_from_capture: bool,
+}
+
+/// `RawWindow::see_through` and `RawWindow::excluded_from_capture`. An
+/// `affinity` that cannot be read (None) says nothing: the window may be in
+/// the picture, so its own password fields count, and it may not be, so it
+/// covers nothing behind it.
+pub fn capture_flags(layered: bool, affinity: Option<u32>) -> (bool, bool) {
+    (layered || affinity.is_none(), affinity.is_some_and(|a| a != 0))
 }
 
 /// The frame every Store (UWP) app is drawn in. It belongs to

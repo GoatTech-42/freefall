@@ -476,6 +476,29 @@ fn a_password_field_is_black_in_the_picture() {
     assert!(!dark(250, 26), "the name box: {:?}", p.at(left + 250, top + 26));
 }
 
+/// The picture is black for a classic box without UI Automation too, so what
+/// that one finds by itself is checked on its own: the password box, and not
+/// the plain field.
+#[test]
+fn ui_automation_alone_finds_the_password_field() {
+    if !enabled() {
+        return;
+    }
+    win::init().unwrap();
+    let fx = fixture();
+    let target = fixture_target(&fx);
+    let (hwnd, [left, top, ..]) = fixture_window(target);
+    let found = win::secrets::told_by_uia(hwnd).expect("the fixture answers");
+    let has = |x: i32, y: i32| {
+        let (x, y) = (f64::from(left + x), f64::from(top + y));
+        found
+            .iter()
+            .any(|r| x >= r[0] && x < r[0] + r[2] && y >= r[1] && y < r[1] + r[3])
+    };
+    assert!(has(250, 66), "{found:?}");
+    assert!(!has(250, 26), "{found:?}");
+}
+
 /// What a menu or dialog without a capture item is drawn from.
 #[test]
 fn a_dialog_draws_itself_unless_its_app_keeps_it_out_of_pictures() {

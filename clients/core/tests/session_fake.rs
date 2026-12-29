@@ -162,6 +162,25 @@ fn a_password_manager_that_opens_during_the_grab_is_hidden_too() {
 }
 
 #[test]
+fn what_a_grab_has_to_say_is_in_the_log_before_why_it_failed() {
+    let (mut c, _brain, h) = session(Mode::DryRun, false);
+    h.notes.borrow_mut().push("password fields: a note".into());
+    *h.grab_fail.borrow_mut() = Some("capture: reset".into());
+    assert!(!c.capture_once().unwrap());
+    assert!(!c.capture_once().unwrap());
+    let said: Vec<&str> = c.log.iter().map(String::as_str).collect();
+    // Once, and never last: a run that ends shows the last line as its reason.
+    assert_eq!(
+        said,
+        [
+            "password fields: a note",
+            "no frame: capture: reset",
+            "no frame: capture: reset"
+        ]
+    );
+}
+
+#[test]
 fn frames_say_they_were_captured_after_the_inputs_before_them() {
     // The brain's settle counts a frame captured after a command's `at` as
     // showing that command, even when the frame beats the acknowledgement.

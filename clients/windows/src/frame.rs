@@ -550,6 +550,14 @@ pub fn age(drawn: i64, now: i64) -> Duration {
     Duration::from_nanos((now.saturating_sub(drawn).max(0) as u64).saturating_mul(100))
 }
 
+/// How long before the grab began the oldest of its frames was drawn. Counted
+/// from its beginning, which is the time the session gives the picture: the
+/// password fields are read first and that can take a while. A frame drawn
+/// meanwhile is not older than the grab. None when no frame is new.
+pub fn oldest(drawn: impl Iterator<Item = i64>, began: Option<i64>) -> Option<Duration> {
+    drawn.min().zip(began).map(|(drawn, began)| age(drawn, began))
+}
+
 /// The performance counter in 100 ns ticks, None for a counter that says
 /// nothing. Wide arithmetic: `count * 10^7` leaves 64 bits after days of
 /// uptime.
@@ -566,6 +574,18 @@ mod tests {
         assert_eq!(age(1_000_000, 1_400_000), Duration::from_millis(40));
         assert_eq!(age(1_000_000, 900_000), Duration::ZERO);
         assert_eq!(age(i64::MIN, 0), Duration::from_nanos(u64::MAX));
+        // The grab began at 5 s, the password fields took it 0.4 s and the
+        // frame was read after that: none of it makes the frame older.
+        let s = |t: f64| (t * 1e7) as i64;
+        let began = Some(s(5.0));
+        assert_eq!(oldest([s(4.9)].into_iter(), began), Some(Duration::from_millis(100)));
+        assert_eq!(oldest([s(5.2)].into_iter(), began), Some(Duration::ZERO));
+        assert_eq!(
+            oldest([s(5.2), s(4.8)].into_iter(), began),
+            Some(Duration::from_millis(200))
+        );
+        assert_eq!(oldest([].into_iter(), began), None, "nothing new since the last one");
+        assert_eq!(oldest([s(4.9)].into_iter(), None), None);
         // A 10 MHz counter is already in ticks; 24 MHz is not.
         assert_eq!(ticks(123, 10_000_000), Some(123));
         assert_eq!(

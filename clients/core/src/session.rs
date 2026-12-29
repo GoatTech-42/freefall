@@ -803,7 +803,9 @@ impl<T: Transport> Client<T> {
         // Commands run in this same loop, so every input acknowledged so far
         // was posted before this instant and none during the grab.
         let grabbed = self.now();
-        let frame = match self.b.capture.grab(display, &plan) {
+        let grab = self.b.capture.grab(display, &plan);
+        self.log.extend(self.b.capture.notes());
+        let frame = match grab {
             Ok(frame) => frame,
             Err(why) => {
                 // The monitor can go between the layout read above and the grab.

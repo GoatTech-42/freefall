@@ -253,6 +253,10 @@ fn raw_window(h: HWND) -> RawWindow {
             let _ = GetWindowRect(h, &mut r);
         }
         let ex = GetWindowLongPtrW(h, GWL_EXSTYLE) as u32;
+        let mut affinity = 0u32;
+        let affinity = GetWindowDisplayAffinity(h, &mut affinity).is_ok().then_some(affinity);
+        let layered = ex & (WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0) != 0;
+        let (see_through, excluded_from_capture) = winlist::capture_flags(layered, affinity);
         let class = class_name(h);
         let pid = pid_of(h);
         RawWindow {
@@ -266,12 +270,8 @@ fn raw_window(h: HWND) -> RawWindow {
             iconic: IsIconic(h).as_bool(),
             tool: ex & WS_EX_TOOLWINDOW.0 != 0 && ex & WS_EX_APPWINDOW.0 == 0,
             bounds: [r.left, r.top, r.right, r.bottom],
-            see_through: ex & (WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0) != 0,
-            excluded_from_capture: {
-                let mut affinity = 0u32;
-                // An unreadable affinity counts as excluded: it never covers a vault.
-                GetWindowDisplayAffinity(h, &mut affinity).is_err() || affinity != 0
-            },
+            see_through,
+            excluded_from_capture,
         }
     }
 }

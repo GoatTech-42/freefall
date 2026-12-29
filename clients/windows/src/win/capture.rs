@@ -165,9 +165,10 @@ struct Stream {
     last: Option<Bgra>,
     /// The running capture has sent no frame yet.
     waiting: bool,
-    /// How old the frame was that this read took. None when nothing new had
-    /// come: an unchanged screen still looks like the last frame now.
-    age: Option<Duration>,
+    /// When the frame was drawn that this read took, in the ticks of
+    /// `ticks_now`. None when nothing new had come: an unchanged screen still
+    /// looks like the last frame now.
+    drawn: Option<i64>,
     /// The content size the capture was last started again for.
     regrown: Option<SizeInt32>,
 }
@@ -184,7 +185,7 @@ impl Stream {
             size,
             last: None,
             waiting: true,
-            age: None,
+            drawn: None,
             regrown: None,
         })
     }
@@ -228,7 +229,7 @@ impl Stream {
     /// `last` holds a frame of the running capture. On an error the stream
     /// is not to be used again (`WinCapture::latest` drops it).
     fn update(&mut self, d3d: &D3d) -> Result<(), String> {
-        self.age = None;
+        self.drawn = None;
         let mut deadline = Instant::now()
             + if self.last.is_none() {
                 FIRST_FRAME_WAIT
@@ -245,7 +246,7 @@ impl Stream {
                 if let Some((img, content)) = read? {
                     self.last = Some(img);
                     self.waiting = false;
-                    self.age = drawn.zip(ticks_now()).map(|(drawn, now)| frame::age(drawn, now));
+                    self.drawn = drawn;
                     let cut_off = frame::cut_off([content.Width, content.Height], [self.size.Width, self.size.Height]);
                     if cut_off && self.regrown != Some(content) {
                         // The window or monitor grew past the buffers, so this
@@ -322,7 +323,7 @@ pub struct WinCapture {
     streams: HashMap<isize, Stream>,
     /// Private mode: the bound app instance. None: full screen only.
     target: Option<TargetBinding>,
-    /// Where password fields are, read before and after every grab.
+    /// Where password fields are, looked up before and after every grab.
     secrets: Secrets,
 }
 
@@ -410,9 +411,10 @@ impl WinCapture {
             .ok_or_else(|| NO_FRAME.into())
     }
 
-    /// The oldest of the frames this grab took from these streams.
-    fn age(&self, keys: &[isize]) -> Option<Duration> {
-        keys.iter().filter_map(|k| self.streams.get(k)?.age).max()
+    /// How long before `began`, the start of this grab, the oldest of the
+    /// frames it took from these streams was drawn.
+    fn age(&self, keys: &[isize], began: Option<i64>) -> Option<Duration> {
+        frame::oldest(keys.iter().filter_map(|k| self.streams.get(k)?.drawn), began)
     }
 
     fn encode(&self, img: Bgra, owner: Option<TargetBinding>, age: Option<Duration>) -> Result<Frame, String> {
@@ -497,10 +499,16 @@ impl Capture for WinCapture {
         windows.into_iter().map(|(_, w)| w).collect()
     }
 
+    fn notes(&mut self) -> Vec<String> {
+        self.secrets.notes()
+    }
+
     fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Frame, String> {
+        // `Frame::age` counts from here, not from the end of the reads below.
+        let began = ticks_now();
         let Some(keep) = &plan.keep else {
             // Full screen: the monitor, cropped to the plan's region.
-            let mut secret = self.secrets.read(None);
+            let before_it = self.secrets.read(None, false)?;
             let before = self.displays.get(display).cloned();
             let (img, rect) = self.monitor_stream(display)?;
             let mut img = frame::crop(img, [rect[0] as f64, rect[1] as f64], plan.region)?;
@@ -511,10 +519,11 @@ impl Capture for WinCapture {
             if before.as_ref() != self.displays.get(display) {
                 return Err(DISPLAY_CHANGED.into());
             }
-            secret.extend(self.secrets.read(None));
+            let after_it = self.secrets.read(None, true)?;
+            let mut secret = self.secrets.both(before_it, after_it);
             secret.extend(plan.hidden_after_grab(|| probe::password_manager_windows_for(plan.target_pid)));
             black_out(&mut img.data, img.width, img.height, 4, plan.region, &secret);
-            let age = self.age(&[-(display as isize)]);
+            let age = self.age(&[-(display as isize)], began);
             return self.encode(img, None, age);
         };
         // Private mode: only the bound instance's own windows, each from its
@@ -522,7 +531,7 @@ impl Capture for WinCapture {
         let target = self.target.ok_or("capture: Private mode without a bound target")?;
         // Password fields, before the pixels and again after them: a page can
         // scroll in between, and both places are covered.
-        let mut secret = self.secrets.read(Some(target.pid));
+        let before_it = self.secrets.read(Some(target.pid), false)?;
         let windows = probe::windows();
         // File Explorer: its folder windows, not the desktop and taskbars it
         // also owns (public #3285), as UI Automation reads it.
@@ -610,10 +619,11 @@ impl Capture for WinCapture {
         // A refused window is painted black in its place in the paint order,
         // so the windows under it never show where it really sits.
         let mut img = frame::composite_windows(plan.region, &wanted, &read);
-        secret.extend(self.secrets.read(Some(target.pid)));
+        let after_it = self.secrets.read(Some(target.pid), true)?;
+        let mut secret = self.secrets.both(before_it, after_it);
         secret.extend(plan.hidden_after_grab(|| probe::password_manager_windows_for(plan.target_pid)));
         black_out(&mut img.data, img.width, img.height, 4, plan.region, &secret);
-        let age = self.age(&hwnds);
+        let age = self.age(&hwnds, began);
         self.encode(img, Some(target), age)
     }
 

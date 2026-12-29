@@ -2,6 +2,7 @@
 //! webview sends is validated in `freefall-app-core` before it is stored or
 //! reaches the brain's command line.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -33,6 +34,7 @@ pub struct SettingsView {
     own_brain: bool,
     speech: Speech,
     hotkey: HotkeySupport,
+    shortcut_errors: BTreeMap<&'static str, String>,
     /// The accelerator as the OS names it, for display.
     talk_display: String,
     layouts: usize,
@@ -60,6 +62,7 @@ pub fn view(app: &App) -> SettingsView {
         own_brain: app.own_brain() && !app.fake,
         speech: app.speech(),
         hotkey: app.hotkey.lock().unwrap().clone(),
+        shortcut_errors: app.shortcut_errors.lock().unwrap().clone(),
         talk_display: Shortcut::parse(&s.talk_shortcut)
             .map(|x| x.accelerator())
             .unwrap_or_default(),
@@ -146,7 +149,8 @@ pub fn server_set(
 
 /// Side effects of a settings change.
 fn apply_change(handle: &AppHandle, app: &Arc<App>, before: &Settings, after: &Settings) {
-    if before.talk_shortcut != after.talk_shortcut {
+    let shortcuts = |s: &Settings| [&s.talk_shortcut, &s.open_shortcut, &s.stop_shortcut].map(String::clone);
+    if shortcuts(before) != shortcuts(after) {
         register_talk(handle, app);
     }
     if !after.voice_on {
@@ -251,10 +255,12 @@ pub fn register_talk(handle: &AppHandle, app: &Arc<App>) {
     let support = hotkey::support(&|k| std::env::var(k).ok());
     let gs = handle.global_shortcut();
     let _ = gs.unregister_all();
+    app.shortcut_errors.lock().unwrap().clear();
     if support != HotkeySupport::Global {
         *app.hotkey.lock().unwrap() = support;
         return;
     }
+    register_extra(handle, app);
     let text = app.settings.get().talk_shortcut;
     let Some(sc) = Shortcut::parse(&text) else {
         *app.hotkey.lock().unwrap() = HotkeySupport::Failed {
@@ -285,6 +291,30 @@ pub fn register_talk(handle: &AppHandle, app: &Arc<App>) {
         Ok(()) => HotkeySupport::Global,
         Err(e) => HotkeySupport::Failed { detail: e.to_string() },
     };
+}
+
+/// The shortcuts that show the window and that stop the task, when they are set.
+fn register_extra(handle: &AppHandle, app: &Arc<App>) {
+    let s = app.settings.get();
+    let extra: [(&'static str, String, fn(&AppHandle)); 2] = [
+        ("open", s.open_shortcut, crate::show_popover),
+        ("stop", s.stop_shortcut, crate::stop_now),
+    ];
+    for (name, text, act) in extra {
+        let Some(sc) = Shortcut::parse(&text) else { continue };
+        let result = handle
+            .global_shortcut()
+            .on_shortcut(sc.accelerator().as_str(), move |h, _s, event| {
+                if event.state() == ShortcutState::Pressed {
+                    let h = h.clone();
+                    // Never block the OS shortcut thread.
+                    std::thread::spawn(move || act(&h));
+                }
+            });
+        if let Err(e) = result {
+            app.shortcut_errors.lock().unwrap().insert(name, e.to_string());
+        }
+    }
 }
 
 fn cli(_app: &App) -> Result<BrainCli, String> {

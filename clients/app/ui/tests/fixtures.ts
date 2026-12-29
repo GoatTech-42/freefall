@@ -4,7 +4,7 @@ import type { Settings, SettingsView } from '../src/types'
 
 export const settings = (over: Partial<Settings> = {}): Settings => ({
   language: '', onboarded: true, onboarding_step: 'agent', provider: 'openai', model: '', server_url: '', default_mode: 'dry-run',
-  talk_shortcut: 'ctrl+space', voice_on: false, voice_rate: 0.5, stt: '', stt_language: '', microphone: '', auto_start_brain: true,
+  talk_shortcut: 'ctrl+space', open_shortcut: '', stop_shortcut: '', voice_on: false, voice_rate: 0.5, stt: '', stt_language: '', microphone: '', auto_start_brain: true,
   launch_at_login: false, update_daily: false, consent_given: true, consent_recipients: ['OpenAI'], private_app: '', drive_consent: false,
   home_layout: 'one-box', ...over,
 })
@@ -19,7 +19,7 @@ export const providers = [
 export const view = (over: Partial<SettingsView> = {}, s: Partial<Settings> = {}): SettingsView => ({
   settings: settings(s), recipients: ['OpenAI'], consent_covered: true, model_ready: true, key_state: 'saved', own_brain: false, speech: { state: 'service', name: 'OpenAI' }, hotkey: { state: 'global' }, talk_display: 'Ctrl+Space',
   layouts: 1, default_talk: 'ctrl+space', voice_local: false, providers, speech_models: ['parakeet:v3', 'whisper:small'],
-  stt_languages: ['', 'en', 'nl'], mic: 'fake', recording: false, logs: true, server_key: false, ...over,
+  stt_languages: ['', 'en', 'nl'], mic: 'fake', recording: false, logs: true, server_key: false, shortcut_errors: {}, ...over,
 })
 
 export const step = (name: string, over: Record<string, unknown> = {}) => ({

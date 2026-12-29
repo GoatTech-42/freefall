@@ -128,8 +128,9 @@ impl Shortcut {
     pub fn conflict(&self) -> Option<&'static str> {
         let me = self.text();
         // `text` orders modifiers ctrl, alt, shift, meta; the reserved list uses the same order.
-        RESERVED
-            .contains(&me.as_str())
+        // Shift alone is how a capital or a sign is typed.
+        let typed = self.shift && !(self.ctrl || self.alt || self.meta) && !function_key(&self.key);
+        (typed || RESERVED.contains(&me.as_str()))
             .then_some("This shortcut is used by the system or by common editing.")
     }
 }
@@ -137,7 +138,13 @@ impl Shortcut {
 fn valid_key(k: &str) -> bool {
     NAMED_KEYS.contains(&k)
         || (k.len() == 1 && k.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit()))
-        || (k.starts_with('f') && k[1..].parse::<u8>().is_ok_and(|n| (1..=12).contains(&n)))
+        || function_key(k)
+}
+
+fn function_key(k: &str) -> bool {
+    k.strip_prefix('f')
+        .and_then(|n| n.parse::<u8>().ok())
+        .is_some_and(|n| (1..=12).contains(&n))
 }
 
 /// The default talk shortcut: Ctrl+Space, or Ctrl+Shift+Space when the
@@ -233,6 +240,13 @@ mod tests {
         assert!(Shortcut::parse("ctrl+c").unwrap().conflict().is_some());
         assert!(Shortcut::parse("alt+f4").unwrap().conflict().is_some());
         assert!(Shortcut::parse("ctrl+space").unwrap().conflict().is_none());
+        assert!(
+            Shortcut::parse("shift+a").unwrap().conflict().is_some(),
+            "typing a capital"
+        );
+        assert!(Shortcut::parse("shift+enter").unwrap().conflict().is_some());
+        assert!(Shortcut::parse("shift+f5").unwrap().conflict().is_none());
+        assert!(Shortcut::parse("ctrl+shift+a").unwrap().conflict().is_none());
     }
 
     #[test]

@@ -90,6 +90,14 @@ h2 { font-size: 14px; line-height: 20px; font-weight: 600; }
 .either { display: grid; justify-items: center; }
 .either > * { grid-area: 1 / 1; }
 .either > .off { visibility: hidden; }
+.more { margin-top: 18px; }
+.more > button { display: flex; align-items: center; gap: 6px; width: 100%; min-height: 32px; padding: 0 8px; border-radius: 6px; font-weight: 500; text-align: left; }
+.more > button:hover { background: var(--hover); }
+.more > button[aria-expanded="true"] svg { transform: rotate(90deg); }
+.more > div { margin-top: 8px; }
+.short { flex-wrap: wrap; }
+.short > .grow { flex: 1 1 180px; }
+.short > .err { flex: 1 0 100%; margin-top: 0; }
 .lvl { display: grid; gap: 4px; flex: 1; min-width: 80px; }
 .lvl .bar { height: 6px; border-radius: 3px; overflow: hidden; background: var(--hover); border: 1px solid var(--line2); }
 .lvl i { display: block; height: 100%; background: var(--ok); transform-origin: left; }

@@ -13,6 +13,7 @@
 mod extra;
 mod system;
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -63,6 +64,8 @@ pub(crate) struct App {
     /// The popover's mode and app, for the talk key.
     pub(crate) context: Mutex<(String, Option<String>)>,
     pub(crate) hotkey: Mutex<HotkeySupport>,
+    /// Why an extra shortcut ("open", "stop") does not work now.
+    pub(crate) shortcut_errors: Mutex<BTreeMap<&'static str, String>>,
     pub(crate) cancel_install: Mutex<Option<Arc<AtomicBool>>>,
     pub(crate) flow: Mutex<Option<Flow>>,
     /// Brain starts and restarts asked for and not finished yet.
@@ -832,6 +835,7 @@ fn main() {
                 mic_label,
                 context: Mutex::new(("dry-run".into(), None)),
                 hotkey: Mutex::new(HotkeySupport::Global),
+                shortcut_errors: Mutex::default(),
                 cancel_install: Mutex::new(None),
                 flow: Mutex::new(None),
                 starting: AtomicUsize::new(0),

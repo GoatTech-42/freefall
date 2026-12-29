@@ -2,8 +2,8 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import type { Api } from '../api'
 import { format, t } from '../i18n'
-import { comboFromEvent } from '../shortcut'
 import type { SettingsView, SpeechProgress, SpeechStatus } from '../types'
+import { useRecorder } from '../useRecorder'
 import ConfirmRemove from './ConfirmRemove.vue'
 import KeyField from './KeyField.vue'
 import Kbd from './Kbd.vue'
@@ -30,27 +30,13 @@ async function saved() {
   document.querySelector<HTMLElement>('[data-testid="stt"]')?.focus()
 }
 const s = computed(() => props.view.settings)
-const recording = ref(false)
+// The next key combination becomes the talk shortcut; the backend checks it.
+const recording = useRecorder((combo) => emit('set', { talk_shortcut: combo }))
 const speech = ref<SpeechStatus | null>(null)
 const progress = reactive<Record<string, number>>({})
 const problem = ref('')
 let gone = false
 let stop: (() => void) | undefined
-
-// The next key combination becomes the talk shortcut; the backend checks it.
-function onKey(e: KeyboardEvent) {
-  if (!recording.value) return
-  e.preventDefault()
-  e.stopPropagation()
-  if (e.key === 'Escape') {
-    recording.value = false
-    return
-  }
-  const combo = comboFromEvent(e)
-  if (!combo) return
-  recording.value = false
-  emit('set', { talk_shortcut: combo })
-}
 
 const ready = (m: string) => speech.value?.models.some(([id, ok]) => id === m && ok) ?? false
 const downloaded = computed(() => props.view.speech_models.filter(ready))
@@ -118,7 +104,6 @@ const state = (id: string) =>
   id in progress ? format('stt.progress', { p: Math.round(progress[id]! * 100) }) : t(s.value.stt === id ? 'stt.used' : ready(id) ? 'stt.ready' : 'stt.missing')
 
 onMounted(async () => {
-  window.addEventListener('keydown', onKey, true)
   void refresh()
   const off = await props.api.onSpeech(onSpeech)
   if (gone) off()
@@ -126,7 +111,6 @@ onMounted(async () => {
 })
 onBeforeUnmount(() => {
   gone = true
-  window.removeEventListener('keydown', onKey, true)
   stop?.()
 })
 </script>

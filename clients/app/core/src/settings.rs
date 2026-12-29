@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
+use crate::hotkey::Shortcut;
 use crate::models;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -24,6 +25,9 @@ pub struct Settings {
     pub default_mode: String,
     /// Talk shortcut, "ctrl+space".
     pub talk_shortcut: String,
+    /// Shows the window, and stops the running task; "" = off.
+    pub open_shortcut: String,
+    pub stop_shortcut: String,
     /// Spoken replies (off: answers are written on screen).
     pub voice_on: bool,
     pub voice_rate: f64,
@@ -61,6 +65,8 @@ impl Default for Settings {
             server_url: String::new(),
             default_mode: "dry-run".into(),
             talk_shortcut: "ctrl+space".into(),
+            open_shortcut: String::new(),
+            stop_shortcut: String::new(),
             voice_on: false,
             voice_rate: 0.5,
             stt: String::new(),
@@ -92,9 +98,10 @@ impl Settings {
         if !["dry-run", "background", "guide"].contains(&self.default_mode.as_str()) {
             return Err("default mode is dry-run, background or guide".into());
         }
-        if crate::hotkey::Shortcut::parse(&self.talk_shortcut).is_none() {
+        if Shortcut::parse(&self.talk_shortcut).is_none() {
             return Err("unknown talk shortcut".into());
         }
+        self.extra_shortcuts()?;
         self.voice_rate = self.voice_rate.clamp(0.1, 1.0);
         let stt_ok = self.stt.is_empty()
             || self.stt == models::WHISPER_LOCAL
@@ -126,6 +133,26 @@ impl Settings {
         self.consent_recipients.sort();
         self.consent_recipients.dedup();
         self.consent_recipients.truncate(16);
+        Ok(())
+    }
+
+    /// The two extra shortcuts: known, free to take, and no two the same.
+    /// The errors are codes the UI has words for.
+    fn extra_shortcuts(&self) -> Result<(), String> {
+        let mut taken = vec![Shortcut::parse(&self.talk_shortcut)];
+        for text in [&self.open_shortcut, &self.stop_shortcut] {
+            if text.is_empty() {
+                continue;
+            }
+            let s = Shortcut::parse(text).ok_or("shortcut_unknown")?;
+            if s.conflict().is_some() {
+                return Err("shortcut_reserved".into());
+            }
+            if taken.contains(&Some(s.clone())) {
+                return Err("shortcut_double".into());
+            }
+            taken.push(Some(s));
+        }
         Ok(())
     }
 
@@ -445,6 +472,24 @@ mod tests {
         for (url, model) in [("", "m"), ("http://a.example", "m"), ("https://a.example", "")] {
             (s.server_url, s.model) = (url.into(), model.into());
             assert!(s.validate().is_err(), "{url} {model}");
+        }
+    }
+
+    #[test]
+    fn the_extra_shortcuts_are_off_and_never_taken_twice() {
+        let mut s = Settings::default();
+        assert_eq!((s.open_shortcut.as_str(), s.stop_shortcut.as_str()), ("", ""));
+        s.open_shortcut = "ctrl+alt+f".into();
+        s.stop_shortcut = "ctrl+alt+s".into();
+        assert!(s.validate().is_ok());
+        for (open, stop, why) in [
+            ("ctrl+alt+f", "Alt+Ctrl+F", "shortcut_double"),
+            ("ctrl+space", "", "shortcut_double"),
+            ("", "ctrl+c", "shortcut_reserved"),
+            ("banana", "", "shortcut_unknown"),
+        ] {
+            (s.open_shortcut, s.stop_shortcut) = (open.into(), stop.into());
+            assert_eq!(s.validate(), Err(why.to_string()), "{open} {stop}");
         }
     }
 

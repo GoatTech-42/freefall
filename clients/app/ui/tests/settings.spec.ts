@@ -1,6 +1,7 @@
 import { flushPromises, mount } from '@vue/test-utils'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import HistoryView from '../src/components/HistoryView.vue'
+import MicSettings from '../src/components/MicSettings.vue'
 import SettingsView from '../src/components/SettingsView.vue'
 import { setLang } from '../src/i18n'
 import type { HistoryEntry, SettingsTab } from '../src/types'
@@ -260,6 +261,77 @@ describe('SettingsView', () => {
     await w.setProps({ view: view({}, { drive_consent: true }) })
     await w.get('[data-testid="drive-switch"]').trigger('click')
     expect(api.settingsSet).toHaveBeenLastCalledWith({ drive_consent: false })
+    w.unmount()
+  })
+})
+
+describe('MicSettings', () => {
+  const mountMic = (over: Record<string, unknown> = {}, chosen = '') => {
+    const m = mockApi(over)
+    return { ...m, w: mount(MicSettings, { props: { api: m.api, chosen }, attachTo: document.body }) }
+  }
+  afterEach(() => vi.useRealTimers())
+
+  it('lists the microphones and shows the level only while the list is open', async () => {
+    vi.useFakeTimers()
+    const { api, w } = mountMic({}, 'Old headset')
+    await flushPromises()
+    expect(api.micLevel).not.toHaveBeenCalled()
+    await w.get('[data-testid="mic-choice"]').trigger('click')
+    await flushPromises()
+    expect(w.get('[role="meter"]').attributes('aria-valuenow')).toBe('50')
+    const all = w.findAll('[data-option]')
+    expect(all.map((o) => o.text())).toEqual(['The one Windows uses', 'Headset (USB)', 'Microphone Array', 'Old headsetNot connected'])
+    expect(all[3]!.attributes('disabled')).toBeDefined()
+    await w.get('[data-option="Headset (USB)"]').trigger('click')
+    expect(w.emitted('choose')).toEqual([['Headset (USB)']])
+    const asked = vi.mocked(api.micLevel).mock.calls.length
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(vi.mocked(api.micLevel).mock.calls.length).toBe(asked)
+    w.unmount()
+  })
+  it('a test shows the words that were heard, and stops by itself', async () => {
+    vi.useFakeTimers()
+    const { api, w } = mountMic()
+    const test = w.get('[data-testid="mic-test"]')
+    await test.trigger('click')
+    await flushPromises()
+    expect(w.get('[data-testid="mic-said"]').text()).toContain('Listening')
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(api.micTestEnd).toHaveBeenCalledWith(false)
+    expect(w.get('[data-testid="mic-said"]').text()).toBe('Freefall heard: “open the calculator”')
+    w.unmount()
+  })
+  it('nothing heard and a failure say what to do', async () => {
+    const run = async (over: Record<string, unknown>) => {
+      const { w } = mountMic(over)
+      await w.get('[data-testid="mic-test"]').trigger('click')
+      await flushPromises()
+      if (!w.find('[data-testid="mic-wrong"]').exists()) await w.get('[data-testid="mic-test"]').trigger('click')
+      await flushPromises()
+      const text = w.get('[data-testid="mic-wrong"]').text()
+      w.unmount()
+      return text
+    }
+    const fail = (code: string, detail: string | null) => vi.fn(async () => { throw { code, detail } })
+    expect(await run({ micTestEnd: vi.fn(async () => '') })).toContain('choose another microphone')
+    expect(await run({ micTestBegin: fail('mic', 'x') })).toContain('could not be opened')
+    expect(await run({ micTestEnd: fail('generic', 'no screen sent: declined') })).toContain('who may receive your voice')
+    expect(await run({ micTestEnd: fail('generic', 'odd') })).toBe('The test did not work: odd')
+  })
+  it('leaving during a test ends it', async () => {
+    const { api, w } = mountMic()
+    await w.get('[data-testid="mic-test"]').trigger('click')
+    await flushPromises()
+    w.unmount()
+    expect(api.micTestEnd).toHaveBeenCalledWith(true)
+  })
+  it('offers Windows Settings when Windows refuses, and no list where the system has its own', async () => {
+    const { api, w } = mountMic({ micList: vi.fn(async () => ({ names: [], refused: true })) })
+    await flushPromises()
+    expect(w.find('[data-testid="mic-choice"]').exists()).toBe(false)
+    await w.get('[data-testid="mic-settings"]').trigger('click')
+    expect(api.openMicSettings).toHaveBeenCalledOnce()
     w.unmount()
   })
 })

@@ -31,6 +31,11 @@ impl Ptt {
         }
     }
 
+    /// Record from this microphone from the next press on ("" = the system's choice).
+    pub fn choose(&self, device: &str) {
+        self.mic.lock().unwrap().choose(device);
+    }
+
     pub fn recording(&self) -> bool {
         self.held.lock().unwrap().is_some()
     }

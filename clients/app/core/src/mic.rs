@@ -12,6 +12,8 @@ use std::thread::JoinHandle;
 pub type SampleSink = Box<dyn FnMut(&[i16]) + Send>;
 
 pub trait Microphone: Send {
+    /// The device to open next, by the name [`names`] gives; "" is the system's choice.
+    fn choose(&mut self, _device: &str) {}
     /// Open the device and start delivering 24 kHz mono samples to `sink`.
     fn start(&mut self, sink: SampleSink) -> Result<(), String>;
     /// Close the device. Safe to repeat.
@@ -33,9 +35,13 @@ struct FakeState {
     opened: usize,
     closed: usize,
     fail: Option<String>,
+    device: String,
 }
 
 impl FakeMic {
+    pub fn device(&self) -> String {
+        self.inner.lock().unwrap().device.clone()
+    }
     pub fn failing(why: &str) -> Self {
         let m = FakeMic::default();
         m.inner.lock().unwrap().fail = Some(why.into());
@@ -59,6 +65,9 @@ impl FakeMic {
 }
 
 impl Microphone for FakeMic {
+    fn choose(&mut self, device: &str) {
+        self.inner.lock().unwrap().device = device.into();
+    }
     fn start(&mut self, sink: SampleSink) -> Result<(), String> {
         let mut s = self.inner.lock().unwrap();
         if let Some(why) = &s.fail {
@@ -248,6 +257,19 @@ pub fn system_mic() -> Box<dyn Microphone> {
     }
 }
 
+/// The microphones to choose from. Empty where the choice is made in the
+/// system's own sound settings (Linux).
+pub fn names() -> Vec<String> {
+    #[cfg(windows)]
+    {
+        cpal_mic::names()
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
 /// Windows (WASAPI through cpal). Unverified: type-checked from Linux only.
 #[cfg(windows)]
 mod cpal_mic {
@@ -257,7 +279,22 @@ mod cpal_mic {
     use std::sync::mpsc::{Sender, channel};
     use std::thread::JoinHandle;
 
+    fn name(dev: &cpal::Device) -> Option<String> {
+        dev.description().ok().map(|d| d.name().to_string())
+    }
+
+    pub fn names() -> Vec<String> {
+        let mut all: Vec<String> = cpal::default_host()
+            .input_devices()
+            .map(|devices| devices.filter_map(|d| name(&d)).collect())
+            .unwrap_or_default();
+        all.sort();
+        all.dedup();
+        all
+    }
+
     pub struct CpalMic {
+        device: String,
         stop: Option<Sender<()>>,
         thread: Option<JoinHandle<()>>,
     }
@@ -265,6 +302,7 @@ mod cpal_mic {
     impl CpalMic {
         pub fn new() -> Self {
             CpalMic {
+                device: String::new(),
                 stop: None,
                 thread: None,
             }
@@ -272,17 +310,29 @@ mod cpal_mic {
     }
 
     impl Microphone for CpalMic {
+        fn choose(&mut self, device: &str) {
+            self.device = device.into();
+        }
         fn start(&mut self, sink: SampleSink) -> Result<(), String> {
             if self.thread.is_some() {
                 return Ok(());
             }
             let (stop_tx, stop_rx) = channel::<()>();
             let (ready_tx, ready_rx) = channel::<Result<(), String>>();
+            let device = self.device.clone();
             // The stream lives on its own thread: it is not Send on every host.
             self.thread = Some(std::thread::spawn(move || {
                 let built = (|| -> Result<cpal::Stream, String> {
                     let host = cpal::default_host();
-                    let dev = host.default_input_device().ok_or("no microphone found")?;
+                    // Never another one than the user picked: they would talk to nobody.
+                    let dev = if device.is_empty() {
+                        host.default_input_device().ok_or("no microphone found")?
+                    } else {
+                        host.input_devices()
+                            .map_err(|e| e.to_string())?
+                            .find(|d| name(d).as_deref() == Some(&device))
+                            .ok_or_else(|| format!("{device} is not connected"))?
+                    };
                     let cfg = dev.default_input_config().map_err(|e| e.to_string())?;
                     let mut rs = Resampler::new(cfg.sample_rate(), cfg.channels());
                     let mut sink = sink;

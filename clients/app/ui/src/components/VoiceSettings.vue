@@ -7,12 +7,13 @@ import type { SettingsView, SpeechProgress, SpeechStatus } from '../types'
 import ConfirmRemove from './ConfirmRemove.vue'
 import KeyField from './KeyField.vue'
 import Kbd from './Kbd.vue'
+import MicSettings from './MicSettings.vue'
 import SelectMenu from './SelectMenu.vue'
 import SwitchRow from './SwitchRow.vue'
 
 // Settings, Voice: the talk shortcut, who turns speech into text, spoken answers.
 const props = defineProps<{
-  api: Pick<Api, 'speechStatus' | 'speechInstall' | 'speechCancel' | 'speechRemove' | 'onSpeech' | 'keySet' | 'keyCheck' | 'openKeyPage' | 'settingsGet'>
+  api: Pick<Api, 'speechStatus' | 'speechInstall' | 'speechCancel' | 'speechRemove' | 'onSpeech' | 'keySet' | 'keyCheck' | 'openKeyPage' | 'settingsGet' | 'micList' | 'micLevel' | 'micTestBegin' | 'micTestEnd' | 'openMicSettings'>
   view: SettingsView
 }>()
 const emit = defineEmits<{ set: [Record<string, unknown>]; changed: [SettingsView] }>()
@@ -142,6 +143,7 @@ onBeforeUnmount(() => {
     <p v-else-if="view.hotkey.state === 'wayland'" class="mute sm gap-ts">{{ t('talk.wayland') }}</p>
     <p v-if="view.layouts > 1" class="mute sm gap-ts">{{ t('voice.layouts') }}</p>
   </div>
+  <MicSettings :api="api" :chosen="s.microphone" @choose="(v) => emit('set', { microphone: v })" />
   <div class="fld">
     <span class="lb">{{ t('stt.title') }}</span>
     <SelectMenu data-testid="stt" :name="t('stt.title')" :options="sources" :model-value="source" @update:model-value="setSource" />

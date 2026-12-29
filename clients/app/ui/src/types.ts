@@ -98,6 +98,8 @@ export interface Settings {
   voice_rate: number
   stt: string
   stt_language: string
+  /** '' = the one the system uses. */
+  microphone: string
   auto_start_brain: boolean
   launch_at_login: boolean
   update_daily: boolean
@@ -157,6 +159,12 @@ export interface HistoryEntry {
   lines: string[]
   error: string | null
   note?: string | null
+}
+
+export interface Mics {
+  names: string[]
+  /** Windows does not let the app use one. */
+  refused: boolean
 }
 
 export interface NotesAnswer {

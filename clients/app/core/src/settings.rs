@@ -28,6 +28,8 @@ pub struct Settings {
     /// Speech-to-text: "" = the brain's default, a local model id, or "whisper-local".
     pub stt: String,
     pub stt_language: String,
+    /// The microphone by its name, "" = the one the system uses.
+    pub microphone: String,
     pub auto_start_brain: bool,
     pub launch_at_login: bool,
     pub update_daily: bool,
@@ -60,6 +62,7 @@ impl Default for Settings {
             voice_rate: 0.5,
             stt: String::new(),
             stt_language: String::new(),
+            microphone: String::new(),
             auto_start_brain: true,
             launch_at_login: false,
             update_daily: false,
@@ -95,6 +98,9 @@ impl Settings {
         }
         if !models::STT_LANGUAGES.contains(&self.stt_language.as_str()) {
             return Err("unknown speech language".into());
+        }
+        if self.microphone.chars().count() > 200 || self.microphone.chars().any(char::is_control) {
+            return Err("bad microphone name".into());
         }
         if self.private_app.chars().count() > 100 || self.private_app.chars().any(char::is_control) {
             return Err("bad app name".into());
@@ -299,6 +305,7 @@ mod tests {
         assert!(!s.drive_consent, "Drive is off until the user allows it");
         assert_eq!(s.talk_shortcut, "ctrl+space");
         assert_eq!(s.home_layout, "one-box");
+        assert_eq!(s.microphone, "", "the microphone the system uses");
     }
 
     #[test]
@@ -356,6 +363,7 @@ mod tests {
             |s| s.talk_shortcut = "banana".into(),
             |s| s.default_mode = "drive".into(),
             |s| s.home_layout = "three-boxes".into(),
+            |s| s.microphone = "a\nb".into(),
         ] {
             assert!(store.update(f).is_err());
         }

@@ -24,6 +24,7 @@ use freefall_app_core::i18n::{self, Lang};
 use freefall_app_core::keys::KeyStore;
 use freefall_app_core::log::{self, Log};
 use freefall_app_core::mic;
+use freefall_app_core::mic_check::MicCheck;
 use freefall_app_core::onboarding::Flow;
 use freefall_app_core::os::AppEntry;
 use freefall_app_core::os::{self, BackendFactory, FakeFactory, OsFactory};
@@ -55,6 +56,8 @@ pub(crate) struct App {
     pub(crate) history: History,
     pub(crate) log: Log,
     pub(crate) ptt: Arc<Ptt>,
+    /// The microphone test and level of Settings, Voice.
+    pub(crate) mic_check: Arc<MicCheck>,
     pub(crate) voice: Arc<Voice>,
     pub(crate) mic_label: &'static str,
     /// The popover's mode and app, for the talk key.
@@ -578,6 +581,7 @@ fn ensure_brain_now(app: &App, start: bool) -> BrainStatus {
     if !start {
         let status = brain.status();
         app.bridge.set_owner(brain.owner());
+        app.mic_check.brain(brain.owner(), None);
         return status;
     }
     let exe = std::env::current_exe().unwrap_or_default();
@@ -606,6 +610,7 @@ fn ensure_brain_now(app: &App, start: bool) -> BrainStatus {
     // Sessions present this brain's owner proof; Drive needs it.
     app.bridge.set_owner(brain.owner());
     app.bridge.set_brain_url(brain.url());
+    app.mic_check.brain(brain.owner(), Some(brain.url()));
     if let Some(note) = brain.moved_note() {
         app.log.line(&format!("brain: {note}"));
     }
@@ -735,6 +740,11 @@ fn main() {
             extra::permissions_check,
             extra::chatgpt_check,
             extra::open_logs,
+            extra::mic_list,
+            extra::mic_level,
+            extra::mic_test_begin,
+            extra::mic_test_end,
+            extra::open_mic_settings,
             extra::onboarding
         ])
         .setup(move |tauri_app| {
@@ -784,11 +794,32 @@ fn main() {
                     log: log.clone(),
                 }),
             );
+            let ptt = Ptt::new(bridge.clone(), microphone);
+            let another = || -> Box<dyn mic::Microphone> {
+                if fake {
+                    Box::new(mic::ToneMic::default())
+                } else {
+                    mic::system_mic()
+                }
+            };
+            let mic_check = MicCheck::new(
+                BridgeConfig {
+                    brain_url: url.clone(),
+                    seconds: TASK_SECONDS,
+                },
+                fake,
+                another(),
+                another(),
+            );
+            let device = settings.get().microphone;
+            ptt.choose(&device);
+            mic_check.choose(&device);
             let state = Arc::new(App {
                 lang,
                 fake,
                 brain: Mutex::new(BrainManager::new(&url)?.with_log(log.clone())),
-                ptt: Arc::new(Ptt::new(bridge.clone(), microphone)),
+                ptt: Arc::new(ptt),
+                mic_check: Arc::new(mic_check),
                 bridge,
                 keys: if fake { KeyStore::memory() } else { KeyStore::os() },
                 settings,

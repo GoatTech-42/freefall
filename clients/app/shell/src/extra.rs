@@ -10,11 +10,12 @@ use freefall_app_core::brain_cli::{BrainCli, InstallLine, KeyVerdict, SpeechStat
 use freefall_app_core::bridge::AppError;
 use freefall_app_core::hotkey::{self, HotkeySupport, Shortcut};
 use freefall_app_core::keys::Secret;
+use freefall_app_core::mic;
 use freefall_app_core::models::{self, PROVIDERS, Provider};
 use freefall_app_core::settings::{Settings, Speech};
 use serde::Serialize;
 use serde_json::Value;
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 
 use crate::{App, POPOVER};
@@ -109,6 +110,10 @@ fn apply_change(handle: &AppHandle, app: &Arc<App>, before: &Settings, after: &S
     if !after.voice_on {
         app.voice.stop();
     }
+    if before.microphone != after.microphone {
+        app.ptt.choose(&after.microphone);
+        app.mic_check.choose(&after.microphone);
+    }
     if before.drive_consent != after.drive_consent {
         // Revoking stops a Drive task at once.
         app.bridge.set_drive_consent(after.drive_consent);
@@ -150,7 +155,14 @@ pub fn set_context(app: State<'_, Arc<App>>, mode: String, app_name: Option<Stri
 
 fn check_ready(app: &App) -> Result<(String, Option<String>), AppError> {
     let (mode, private) = app.context.lock().unwrap().clone();
-    if let Some(e) = app.refusal(&mode, private.as_deref()) {
+    can_hear(app, &mode, private.as_deref())?;
+    let provider = app.settings.get().provider;
+    Ok((models::effective_mode(&provider, &mode).to_string(), private))
+}
+
+/// Everything a spoken request needs before the microphone opens.
+fn can_hear(app: &App, mode: &str, private: Option<&str>) -> Result<(), AppError> {
+    if let Some(e) = app.refusal(mode, private) {
         return Err(e);
     }
     // Said before the user talks, not after.
@@ -167,8 +179,7 @@ fn check_ready(app: &App) -> Result<(String, Option<String>), AppError> {
             detail: None,
         });
     }
-    let provider = app.settings.get().provider;
-    Ok((models::effective_mode(&provider, &mode).to_string(), private))
+    Ok(())
 }
 
 /// Start talking (the popover's Talk button; the hotkey does the same).
@@ -184,8 +195,9 @@ pub fn ptt_release(app: State<'_, Arc<App>>) {
 
 pub fn press(app: &App) -> Result<(), AppError> {
     let (mode, private) = check_ready(app)?;
-    // The talk key also ends anything being spoken.
+    // The talk key also ends anything being spoken, and a test of the microphone.
     app.voice.stop();
+    app.mic_check.cancel();
     app.ptt.press(&mode, private.as_deref())
 }
 
@@ -369,6 +381,66 @@ pub async fn update_check(app: State<'_, Arc<App>>) -> Result<Value, String> {
     tauri::async_runtime::spawn_blocking(move || cli(&app)?.update_check())
         .await
         .map_err(|e| e.to_string())?
+}
+
+#[derive(Serialize)]
+pub struct Mics {
+    /// Empty: this system has its own place to choose one.
+    names: Vec<String>,
+    /// Windows does not let this app use one.
+    refused: bool,
+}
+
+#[tauri::command(async)]
+pub fn mic_list(app: State<'_, Arc<App>>) -> Mics {
+    Mics {
+        names: if app.fake { Vec::new() } else { mic::names() },
+        refused: !app.fake && permissions::microphone_refused(),
+    }
+}
+
+/// How loud the microphone is, while the window that shows it is on screen.
+#[tauri::command(async)]
+pub fn mic_level(handle: AppHandle, app: State<'_, Arc<App>>) -> Result<f64, String> {
+    let seen = handle.get_webview_window(POPOVER).and_then(|w| w.is_visible().ok());
+    if seen != Some(true) {
+        return Err("the window is closed".into());
+    }
+    app.mic_check.level()
+}
+
+#[tauri::command(async)]
+pub fn mic_test_begin(app: State<'_, Arc<App>>) -> Result<(), AppError> {
+    can_hear(&app, "dry-run", None)?;
+    if app.bridge.busy() {
+        return Err(AppError {
+            code: "busy",
+            detail: None,
+        });
+    }
+    app.voice.stop();
+    app.mic_check.begin()
+}
+
+/// The words the brain heard, "" for none. `cancel`: nobody waits for them any more.
+#[tauri::command]
+pub async fn mic_test_end(app: State<'_, Arc<App>>, cancel: bool) -> Result<String, AppError> {
+    let check = app.mic_check.clone();
+    if cancel {
+        check.cancel();
+        return Ok(String::new());
+    }
+    tauri::async_runtime::spawn_blocking(move || check.end())
+        .await
+        .map_err(|e| AppError {
+            code: "generic",
+            detail: Some(e.to_string()),
+        })?
+}
+
+#[tauri::command(async)]
+pub fn open_mic_settings() -> Result<(), String> {
+    os::open_microphone_settings()
 }
 
 #[tauri::command(async)]

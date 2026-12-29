@@ -220,6 +220,14 @@ pub fn open_folder(dir: &std::path::Path) -> Result<(), String> {
     hand_over(&dir.to_string_lossy())
 }
 
+/// The page of Windows Settings where apps are allowed to use the microphone.
+pub fn open_microphone_settings() -> Result<(), String> {
+    if !cfg!(windows) {
+        return Err("that page is in Windows Settings".into());
+    }
+    hand_over("ms-settings:privacy-microphone")
+}
+
 /// The program this computer opens `what` with.
 fn hand_over(what: &str) -> Result<(), String> {
     #[cfg(windows)]

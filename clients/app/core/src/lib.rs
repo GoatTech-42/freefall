@@ -22,6 +22,7 @@ pub mod i18n;
 pub mod keys;
 pub mod log;
 pub mod mic;
+pub mod mic_check;
 pub mod models;
 pub mod onboarding;
 pub mod os;

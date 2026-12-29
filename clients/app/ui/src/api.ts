@@ -3,7 +3,7 @@
 import { invoke } from '@tauri-apps/api/core'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import type {
-  AppEntry, AppError, Boot, BrainStatus, ChatgptSignIn, HistoryEntry, KeyVerdict, NotesAnswer, OnboardingView, OverlayModel,
+  AppEntry, AppError, Boot, BrainStatus, ChatgptSignIn, HistoryEntry, KeyVerdict, Mics, NotesAnswer, OnboardingView, OverlayModel,
   PermissionRow, SettingsView, SpeechProgress, SpeechStatus, TaskInfo,
 } from './types'
 
@@ -40,6 +40,11 @@ export const api = {
   notes: (action: 'list' | 'add' | 'remove', appName?: string, note?: string) =>
     invoke<NotesAnswer>('notes', { action, appName: appName ?? null, note: note ?? null }),
   updateCheck: () => invoke<{ status: string; version?: string; error?: string }>('update_check'),
+  micList: () => invoke<Mics>('mic_list'),
+  micLevel: () => invoke<number>('mic_level'),
+  micTestBegin: () => invoke<void>('mic_test_begin'),
+  micTestEnd: (cancel: boolean) => invoke<string>('mic_test_end', { cancel }),
+  openMicSettings: () => invoke<void>('open_mic_settings'),
   openLogs: () => invoke<void>('open_logs'),
   permissionsCheck: () => invoke<PermissionRow[]>('permissions_check'),
   chatgptCheck: () => invoke<ChatgptSignIn>('chatgpt_check'),

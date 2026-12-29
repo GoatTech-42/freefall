@@ -39,6 +39,11 @@
     "allow-permissions-check",
     "allow-chatgpt-check",
     "allow-onboarding",
+    "allow-open-mic-settings",
+    "allow-mic-test-end",
+    "allow-mic-test-begin",
+    "allow-mic-level",
+    "allow-mic-list",
     "allow-open-logs"
   ]
 }

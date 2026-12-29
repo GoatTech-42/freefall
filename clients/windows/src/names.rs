@@ -1,6 +1,7 @@
 //! What `--private` (and "only this app" in the desktop app) can be asked
 //! for, pure: a program's file name, the name people use for a common app,
-//! the full path of one copy, or `pid:N` for one of two that run.
+//! the full path of one copy, or `pid:N` for one of two that run (`pid:N:start`
+//! with the time that one started, as the desktop app writes it).
 
 use crate::winlist::exe_matches;
 
@@ -10,16 +11,20 @@ pub enum Asked<'a> {
     Name(&'a str),
     /// A name with a folder: that copy only.
     Path(&'a str),
-    Pid(u32),
+    /// One process. With its start time, that program only: Windows gives
+    /// the number to another one later.
+    Pid(u32, Option<u64>),
 }
 
 pub fn asked(name: &str) -> Asked<'_> {
     let name = name.trim().trim_matches('"').trim();
     if let Some((kind, n)) = name.split_once(':')
         && kind.eq_ignore_ascii_case("pid")
-        && let Ok(pid) = n.trim().parse()
     {
-        return Asked::Pid(pid);
+        let (n, start) = n.split_once(':').map_or((n, None), |(n, start)| (n, Some(start)));
+        if let (Ok(pid), Ok(start)) = (n.trim().parse(), start.map(|s| s.trim().parse()).transpose()) {
+            return Asked::Pid(pid, start);
+        }
     }
     if name.contains(['\\', '/']) {
         Asked::Path(name)
@@ -106,7 +111,7 @@ pub fn shared_as(name: &str, image: Option<&str>) -> String {
         (Asked::Name(n), _) => n.into(),
         (_, Some(image)) => program(image).into(),
         (Asked::Path(p), None) => program(p).into(),
-        (Asked::Pid(_), None) => "the app you chose".into(),
+        (Asked::Pid(..), None) => "the app you chose".into(),
     }
 }
 
@@ -120,8 +125,12 @@ mod tests {
     fn a_name_a_path_and_a_process_are_told_apart() {
         assert_eq!(asked("  notepad "), Asked::Name("notepad"));
         assert_eq!(asked(r#" "C:\My Apps\a.exe" "#), Asked::Path(r"C:\My Apps\a.exe"));
-        assert_eq!(asked("PID: 42"), Asked::Pid(42));
-        for name in ["pid:", "pid:x", "pid:-1", "pid 42"] {
+        assert_eq!(asked("PID: 42"), Asked::Pid(42, None));
+        assert_eq!(
+            asked("pid:42:134112345678901234"),
+            Asked::Pid(42, Some(134_112_345_678_901_234))
+        );
+        for name in ["pid:", "pid:x", "pid:-1", "pid 42", "pid:42:", "pid:42:x", "pid:42:1:2"] {
             assert_eq!(asked(name), Asked::Name(name));
         }
     }
@@ -157,6 +166,7 @@ mod tests {
         assert_eq!(shared_as(mine, None), "notepad");
         assert_eq!(shared_as("pid:42", Some(mine)), "notepad");
         assert_eq!(shared_as("pid:42", None), "the app you chose");
+        assert_eq!(shared_as("pid:42:7", Some(mine)), "notepad");
         // As typed, when that is the program.
         assert_eq!(shared_as(" Notepad ", Some(mine)), "Notepad");
         assert_eq!(shared_as("Word", Some(WORD)), "WINWORD");

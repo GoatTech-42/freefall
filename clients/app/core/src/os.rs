@@ -98,14 +98,18 @@ impl BackendFactory for FakeFactory {
     }
 }
 
-/// The picker's list from each window's program name and process, topmost
-/// first. Freefall itself (`own`) is not an app to share. Two copies of one
-/// program are told apart by their process where `by_pid` can pick one
-/// (Windows); a name alone would always give the topmost.
+/// The picker's list from each window's program name, process and its start
+/// time, topmost first. Freefall itself (`own`) is not an app to share. Two
+/// copies of one program are told apart by their process where `by_pid` can
+/// pick one (Windows); a name alone would always give the topmost. The start
+/// time goes along: what is asked for is kept in the history, and by the time
+/// it runs again another program can have that process number.
 #[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
-fn app_entries(windows: impl IntoIterator<Item = (String, u32)>, own: u32, by_pid: bool) -> Vec<AppEntry> {
+fn app_entries(windows: impl IntoIterator<Item = (String, u32, u64)>, own: u32, by_pid: bool) -> Vec<AppEntry> {
     let mut out: Vec<AppEntry> = Vec::new();
-    for (name, pid) in windows {
+    let mut started = std::collections::HashMap::new();
+    for (name, pid, start) in windows {
+        started.insert(pid, start);
         if pid != own && !name.is_empty() && !out.iter().any(|a| a.pid == pid) {
             out.push(AppEntry {
                 ask: name.clone(),
@@ -123,7 +127,7 @@ fn app_entries(windows: impl IntoIterator<Item = (String, u32)>, own: u32, by_pi
             .collect();
         for (a, twice) in out.iter_mut().zip(twice) {
             if twice {
-                a.ask = format!("pid:{}", a.pid);
+                a.ask = format!("pid:{}:{}", a.pid, started[&a.pid]);
             }
         }
     }
@@ -196,7 +200,7 @@ impl BackendFactory for OsFactory {
         let names = x
             .candidates(&ProcProbe)
             .into_iter()
-            .filter_map(|c| Some((c.names.first()?.clone(), c.binding.pid)));
+            .filter_map(|c| Some((c.names.first()?.clone(), c.binding.pid, c.binding.start_time)));
         Ok(app_entries(names, std::process::id(), false))
     }
 
@@ -269,7 +273,8 @@ impl BackendFactory for OsFactory {
         use freefall_windows::win::probe;
         let names = probe::windows().into_iter().filter_map(|(_, w)| {
             let path = probe::image_path(w.owner.pid)?;
-            Some((freefall_windows::names::program(&path).to_string(), w.owner.pid))
+            let name = freefall_windows::names::program(&path).to_string();
+            Some((name, w.owner.pid, w.owner.start_time))
         });
         Ok(app_entries(names, std::process::id(), true))
     }
@@ -332,13 +337,13 @@ mod tests {
             ("", 8),
         ];
         let list = |by_pid| -> Vec<(String, u32)> {
-            app_entries(windows.map(|(n, p)| (n.to_string(), p)), 9, by_pid)
+            app_entries(windows.map(|(n, p)| (n.to_string(), p, 100 + u64::from(p))), 9, by_pid)
                 .into_iter()
                 .map(|a| (a.ask, a.pid))
                 .collect()
         };
         let want = |v: [(&str, u32); 3]| v.map(|(n, p)| (n.to_string(), p)).to_vec();
-        assert_eq!(list(true), want([("Editor", 7), ("pid:5", 5), ("pid:6", 6)]));
+        assert_eq!(list(true), want([("Editor", 7), ("pid:5:105", 5), ("pid:6:106", 6)]));
         assert_eq!(list(false), want([("Editor", 7), ("Notepad", 5), ("notepad", 6)]));
     }
 

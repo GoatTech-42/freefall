@@ -440,7 +440,8 @@ pub fn exe_matches(image_path: &str, name: &str) -> bool {
 /// visible window whose executable matches, else of one of the programs
 /// people call by that name (`names::programs_called`; when the name is one
 /// of theirs too, as for Outlook, the topmost of them). A path picks that copy
-/// only, and `pid:N` that process only. A window's title never counts: any
+/// only, `pid:N` that process only, and `pid:N:start` only while it is still the
+/// one that started then. A window's title never counts: any
 /// program can write any name there. `image` answers the image path of a pid
 /// (QueryFullProcessImageNameW).
 pub fn find_target(
@@ -459,13 +460,19 @@ pub fn find_target(
             .map(|(_, w)| w.owner)
     };
     let (found, name) = match names::asked(name) {
-        Asked::Pid(pid) => {
+        Asked::Pid(pid, start) => {
             let of = |(_, w): &&(isize, WindowInfo)| w.on_screen && w.owner.pid == pid;
             let Some(owner) = windows.iter().find(of).map(|(_, w)| w.owner) else {
                 return Err(format!(
                     "no visible window of the app with the process number {pid}; choose the app again"
                 ));
             };
+            if start.is_some_and(|start| start != owner.start_time) {
+                return Err(
+                    "the app you picked was closed, and another one has its process number now. Pick the app again"
+                        .into(),
+                );
+            }
             (Some(owner), name)
         }
         Asked::Path(path) => {
@@ -1236,6 +1243,9 @@ mod tests {
         assert_eq!(find(r"C:\Tools\Old\Editor.exe"), Ok(2));
         assert_eq!(find(" c:/tools/old/editor "), Ok(2));
         assert_eq!(find("pid:2"), Ok(2));
+        assert_eq!(find("pid:2:1"), Ok(2));
+        let e = find("pid:2:7").unwrap_err(); // it started at 1
+        assert!(e.contains("Pick the app again"), "{e}");
         let e = find(r"D:\Editor.exe").unwrap_err();
         assert!(e.contains("another copy is open. Type only Editor"), "{e}");
         assert!(find("pid:99").unwrap_err().contains("choose the app again"));

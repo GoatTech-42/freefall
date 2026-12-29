@@ -592,6 +592,7 @@ pub fn deletes_selection(keys: &BTreeSet<String>, focus: &[Focused]) -> Option<S
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::deny::DEFENDER_REASON;
 
     fn focused(role: &str) -> Focused {
         Focused {

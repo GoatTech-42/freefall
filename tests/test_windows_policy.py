@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from freefall import platforms
+from freefall import instant, platforms
 from freefall.act import keys, windows
 from freefall.act.events import HeldState, plan_events
 from freefall.brain import prompt
@@ -14,6 +14,8 @@ from freefall.capture import backends
 from freefall.commands import parse_line, quote
 from freefall.decide.fake import FakeDecider
 from freefall.safety import gate
+
+from brain_host import as_brain_host
 
 
 @pytest.fixture(autouse=True)
@@ -303,6 +305,59 @@ def test_windows_delete_and_backspace_are_distinct():
     for key, vk in [("delete", 0x2E), ("backspace", 0x08)]:
         events = plan_events(parse_line(f"press {key}"), None, HeldState())
         assert [windows.VK_NAMES[e.key] for e in events] == [vk, vk]
+
+
+@pytest.mark.parametrize(
+    ("spoken", "line", "vk", "asks"),
+    [
+        ("backspace", "press backspace", 0x08, False),
+        ("ctrl+bksp", "press control+backspace", 0x08, False),
+        ("shift backspace", "press shift+backspace", 0x08, False),
+        ("delete", "press forwarddelete", 0x2E, False),
+        ("shift delete", "press shift+forwarddelete", 0x2E, True),
+    ],
+)
+def test_a_spoken_delete_or_backspace_is_the_key_the_safety_check_reads(spoken, line, vk, asks):
+    # Public PR 280: the spoken Backspace went out as "press delete", which
+    # the line parser on Windows reads as the forward Delete key.
+    intent = instant.match("press " + spoken)
+    assert instant.plan(intent, 640, 400) == [line]
+    cmd = parse_line(line)
+    assert cmd.args["keys"] == list(intent.keys)
+    events = plan_events(cmd, None, HeldState())
+    assert [windows.VK_NAMES[e.key] for e in events if e.key not in keys.MODIFIERS] == [vk, vk]
+    verdict = gate.SafetyGate().rule_check(cmd)
+    assert (verdict.action if verdict else None) == ("confirm" if asks else None)
+
+
+@pytest.mark.parametrize(
+    ("client", "host"), [("macos", "macos"), ("macos", "windows"), ("windows", "windows"), ("linux", "linux")]
+)
+def test_delete_is_the_key_of_that_name_on_the_users_keyboard(monkeypatch, client, host):
+    # The Mac app may use a brain on a Windows PC: its Delete key is Backspace.
+    as_brain_host(monkeypatch, host)
+    for spoken in ("delete", "backspace"):
+        (line,) = instant.plan(instant.match("press " + spoken, platform=client), 640, 400)
+        want = "forwarddelete" if client == "windows" and spoken == "delete" else "delete"
+        assert parse_line(line).args["keys"] == [want], (spoken, line)
+
+
+@pytest.mark.parametrize(
+    ("spoken", "want"),
+    [
+        ("plus", ["+"]),
+        ("comma", [","]),
+        ("backtick", ["`"]),
+        ("ctrl+,", ["control", ","]),
+        ("ctrl plus", ["control", "+"]),
+        ("Ctrl++", ["control", "+"]),
+        ("ctrl + c", ["control", "c"]),
+    ],
+)
+def test_a_spoken_sign_reads_back_as_the_same_key(spoken, want):
+    intent = instant.match("press " + spoken)
+    (line,) = instant.plan(intent, 640, 400)
+    assert parse_line(line).args["keys"] == want == list(intent.keys)
 
 
 def test_windows_prompt_preserves_coordinate_space_and_pointer():

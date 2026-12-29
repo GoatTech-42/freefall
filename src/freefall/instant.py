@@ -37,7 +37,7 @@ import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 
-from .act.keys import parse_combo
+from .act.keys import command_key, parse_combo
 from .platforms import resolve_platform
 from .commands import MAX_TYPE_CHARS, element_name, quote
 from .elements import SECURE_ROLES
@@ -445,9 +445,15 @@ def match(
     if verb == "press" and rest:
         chord = re.sub(r"^(the\s+)", "", rest, flags=re.I)
         chord = re.sub(r"\s(key|keys)$", "", chord, flags=re.I).strip()
+        # "Ctrl++": the last "+" is a key.
+        chord = re.sub(r"(?<=[+\s])\+$", " plus", chord)
         words = chord.replace("+", " ").split()
         if not words or len(words) > 5:
             return None
+        # "Delete" is the key of that name on the user's keyboard, whatever OS
+        # the brain runs on: a Mac's deletes backwards.
+        delete = {"macos": "backspace", "windows": "forwarddelete"}.get(resolve_platform(platform), "delete")
+        words = [delete if w.lower() == "delete" else w for w in words]
         keys = parse_combo("+".join(words))
         if keys is None:
             return None
@@ -658,7 +664,9 @@ def plan(intent: Intent, width: int, height: int, pointer: tuple[int, int] | Non
     if k == "repeat":
         return [f"scroll {x} {y} {_scaled(intent.dx, intent.scale)} {_scaled(intent.dy, intent.scale)}"]
     if k == "press":
-        return ["press " + "+".join(intent.keys)]
+        # The line is parsed again, where these three signs alone mean something else.
+        named = {",": "comma", "`": "backtick", "+": "plus"}
+        return ["press " + "+".join(named.get(k) or command_key(k) for k in intent.keys)]
     if k == "element":
         if intent.element < 1:
             raise InstantError("no control by that name")

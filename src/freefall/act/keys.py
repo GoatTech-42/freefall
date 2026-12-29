@@ -179,6 +179,13 @@ def normalize_key(name: str) -> str | None:
     return k if k in KEY_CODES else None
 
 
+def command_key(key: str) -> str:
+    """Spell a canonical key for a command line, which is parsed again: here
+    "delete" is Backspace, but a brain on Windows reads the word in a line as
+    the forward Delete key."""
+    return "backspace" if sys.platform == "win32" and key == "delete" else key
+
+
 def parse_combo(combo: str) -> list[str] | None:
     """ "cmd+shift+t" -> ["cmd", "shift", "t"]; None if any key is unknown."""
     text = combo.strip()

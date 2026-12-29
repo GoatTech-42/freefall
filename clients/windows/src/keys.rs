@@ -46,7 +46,6 @@ pub fn wheel_units(lines: i64) -> Option<i16> {
 pub const MODIFIER_VKS: [u16; 8] = [0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0x5B, 0x5C];
 
 const NAMED: &[(&str, u16)] = &[
-    ("delete", 0x08),
     ("backspace", 0x08),
     ("tab", 0x09),
     ("return", 0x0D),
@@ -64,6 +63,9 @@ const NAMED: &[(&str, u16)] = &[
     ("right", 0x27),
     ("down", 0x28),
     ("forwarddelete", 0x2E),
+    // On Windows the word is the Delete key, as in the brain, whose safety
+    // check reads it that way (public PR 280). Backspace has its own name.
+    ("delete", 0x2E),
     ("help", 0x2F),
     ("cmd", 0x5B),
     ("win", 0x5B),
@@ -94,6 +96,7 @@ const EXTENDED: &[&str] = &[
     "right",
     "down",
     "forwarddelete",
+    "delete",
     "cmd",
     "win",
     "rightcmd",
@@ -1761,7 +1764,11 @@ mod tests {
             ("pgdn", 0x22, EXT),
             ("page_down", 0x22, EXT),
             ("del", 0x2E, EXT),
+            // As the brain's safety check reads the word on Windows.
+            ("delete", 0x2E, EXT),
+            ("forwarddelete", 0x2E, EXT),
             ("bksp", 0x08, 0),
+            ("backspace", 0x08, 0),
             ("ret", 0x0D, 0),
             ("spacebar", 0x20, 0),
             ("arrowleft", 0x25, EXT),

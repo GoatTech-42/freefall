@@ -34,8 +34,8 @@ def _rust_aliases() -> dict[str, str]:
 def test_the_rust_clients_read_every_key_name_the_brain_accepts():
     # The clients have a key of their own for Backspace, under that name. The
     # brain calls it "delete" (the macOS name), but on Windows the word delete
-    # is the forward Delete key (public issue #63), and public PR #280 is where the clients'
-    # key maps are to be aligned with that. So Backspace's other names read as
+    # is the forward Delete key (public issue #63), there and in the
+    # Windows client's key map. So Backspace's other names read as
     # `backspace`, never as `delete`, and `backspace` itself is no alias.
     want = {
         alias: "backspace" if key == "delete" else key for alias, key in keys.ALIASES.items() if alias != "backspace"

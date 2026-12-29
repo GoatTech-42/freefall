@@ -62,6 +62,60 @@ pub fn find_python(exe: &Path, resource_dir: Option<&Path>, get: &dyn Fn(&str) -
         .or_else(|| bundled_python(exe))
 }
 
+/// Secrets of services the brain never talks to, by the names their own tools
+/// give them. The brain reads pages and runs model output, so it does not hold
+/// what it has no use for.
+const FOREIGN_SECRETS: [&str; 24] = [
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+    "AZURE_CLIENT_SECRET",
+    "BITBUCKET_TOKEN",
+    "CARGO_REGISTRY_TOKEN",
+    "CLOUDFLARE_API_TOKEN",
+    "DATABASE_URL",
+    "DIGITALOCEAN_ACCESS_TOKEN",
+    "DOCKER_PASSWORD",
+    "GH_TOKEN",
+    "GITHUB_PAT",
+    "GITHUB_TOKEN",
+    "GITLAB_TOKEN",
+    "HEROKU_API_KEY",
+    "NODE_AUTH_TOKEN",
+    "NPM_TOKEN",
+    "NUGET_API_KEY",
+    "PGPASSWORD",
+    "PYPI_TOKEN",
+    "SENTRY_AUTH_TOKEN",
+    "SLACK_BOT_TOKEN",
+    "SLACK_TOKEN",
+    "STRIPE_SECRET_KEY",
+    "TWILIO_AUTH_TOKEN",
+];
+
+/// Start `cmd` without them. Everything else stays, provider keys the user set
+/// among it, and so does a name the user's own settings file reads a key from.
+pub fn drop_foreign_secrets(cmd: &mut Command) {
+    let named = std::env::home_dir()
+        .map(|h| h.join(".config").join("freefall").join("config.toml"))
+        .and_then(|p| std::fs::read(p).ok())
+        .unwrap_or_default();
+    for name in foreign_secrets(&String::from_utf8_lossy(&named)) {
+        cmd.env_remove(name);
+    }
+}
+
+fn foreign_secrets(settings_file: &str) -> impl Iterator<Item = &'static str> {
+    let words: Vec<&str> = settings_file
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .collect();
+    let keep: Vec<bool> = FOREIGN_SECRETS.iter().map(|n| words.contains(n)).collect();
+    FOREIGN_SECRETS
+        .into_iter()
+        .zip(keep)
+        .filter(|(_, k)| !k)
+        .map(|(n, _)| n)
+}
+
 /// The brain command on `addr`, with `env` as its provider keys and `extra`
 /// validated arguments (provider, speech model; see `Settings::brain_args`).
 pub fn command(
@@ -79,6 +133,7 @@ pub fn command(
         .arg(addr.port().to_string())
         .args(extra)
         .env("FREEFALL_EXIT_WITH_APP", "1");
+    drop_foreign_secrets(&mut cmd);
     // The brain this app starts serves this app only, and the proof of this
     // token is what lets it honour the user's Drive consent. Environment only.
     match owner {
@@ -539,6 +594,44 @@ mod tests {
             BrainStatus::Disconnected { detail } => assert!(detail.contains("FREEFALL_BRAIN_PYTHON")),
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn secrets_of_other_services_stay_out_of_the_brain() {
+        let key = vec![("OPENAI_API_KEY".to_string(), Secret::new("k"))];
+        let cmd = command(Path::new("python"), free_addr(), &key, &[], None);
+        let env: Vec<_> = cmd
+            .get_envs()
+            .map(|(k, v)| (k.to_str().unwrap(), v.is_some()))
+            .collect();
+        for gone in ["AWS_SECRET_ACCESS_KEY", "GITHUB_TOKEN", "GH_TOKEN", "NPM_TOKEN"] {
+            assert!(env.contains(&(gone, false)), "{gone} is taken out");
+        }
+        assert!(env.contains(&("OPENAI_API_KEY", true)));
+        // A key the brain has a use for is never on the list, however it is set.
+        for used in crate::keys::KEY_NAMES.into_iter().chain([
+            "CLAUDE_API_KEY",
+            "GOOGLE_API_KEY",
+            "DEEPSEEK_API_KEY",
+            "AI_GATEWAY_API_KEY",
+            "OPENAI_COMPATIBLE_API_KEY",
+            "OLLAMA_API_KEY",
+            "TYPESAFE_API_KEY",
+            "LIQUID_API_KEY",
+            "DASHSCOPE_API_KEY",
+            "FREEFALL_DEXTER_KEY",
+            "HF_TOKEN",
+        ]) {
+            assert!(!FOREIGN_SECRETS.contains(&used), "{used}");
+        }
+    }
+
+    #[test]
+    fn a_name_in_the_users_settings_file_is_kept() {
+        let file = "[keys]\nopenai-compatible = [\"GITHUB_TOKEN\"]\n";
+        let gone: Vec<_> = foreign_secrets(file).collect();
+        assert!(!gone.contains(&"GITHUB_TOKEN") && gone.contains(&"GH_TOKEN"));
+        assert_eq!(gone.len(), FOREIGN_SECRETS.len() - 1);
     }
 
     #[test]

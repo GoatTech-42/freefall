@@ -119,6 +119,7 @@ impl BrainCli {
         for k in crate::keys::KEY_NAMES {
             c.env_remove(k);
         }
+        crate::brain::drop_foreign_secrets(&mut c);
         // Never flash a console window, as for the brain itself.
         #[cfg(windows)]
         {

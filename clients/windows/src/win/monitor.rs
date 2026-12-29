@@ -3,6 +3,7 @@
 //! goes to the session through a channel, via [`crate::hooks`]. Esc twice
 //! stops everything; other user input while the agent works takes over.
 
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -19,6 +20,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WH_KEYBOARD_LL, WH_MOUSE_LL, WM_QUIT, WM_TIMER,
 };
 
+use super::probe;
+use crate::elevated::Deaf;
 use crate::hooks::{self, Pumped, RENEW_S};
 
 // Reserve the process-wide sink until both the monitor and its hook thread
@@ -125,8 +128,15 @@ pub struct Monitor {
     stopping: Arc<AtomicBool>,
     /// Set when the hook loop exits without `Drop` requesting shutdown (hooks are gone).
     lost: Arc<AtomicBool>,
+    /// Whether a window that runs as administrator has the keyboard, and when
+    /// that was looked at last.
+    deaf: RefCell<(Deaf, f64)>,
     handle: Option<JoinHandle<()>>,
 }
+
+/// How often the window in front is looked at, seconds: the session drains
+/// far more often than that.
+const LOOK_S: f64 = 0.1;
 
 impl Monitor {
     /// Install both hooks. One monitor per process.
@@ -237,6 +247,7 @@ impl Monitor {
             thread,
             stopping,
             lost,
+            deaf: RefCell::default(),
             handle: Some(handle),
         })
     }
@@ -247,6 +258,12 @@ impl Monitor {
         let mut events: Vec<UserEvent> = self.rx.try_iter().collect();
         if self.lost.swap(false, Ordering::SeqCst) {
             events.extend(hooks::hooks_lost(now()));
+        }
+        let (deaf, looked) = &mut *self.deaf.borrow_mut();
+        let t = now();
+        if t - *looked >= LOOK_S {
+            *looked = t;
+            events.extend(deaf.look(probe::front_outranked(), t));
         }
         events
     }

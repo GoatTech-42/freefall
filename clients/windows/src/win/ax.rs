@@ -528,6 +528,7 @@ impl Accessibility for WinAx {
     }
 
     fn act(&mut self, target: TargetBinding, element: &AxElement, action: &AxAction) -> Result<&'static str, String> {
+        crate::elevated::check(probe::outranked(target.pid), probe::front_outranked())?;
         let start = probe::memo_start_time();
         // One window's tree at a time: which window it is in tells where the
         // next keys go.

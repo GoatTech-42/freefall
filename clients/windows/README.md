@@ -119,10 +119,16 @@ the agent) applies while commands run or the agent holds a key or button,
 and not in background or guide mode, as in the macOS app: the rest of the
 batch never runs and held keys are let go.
 
-Esc twice may not reach Freefall while a window running as administrator
-has focus: Windows does not pass input meant for an elevated window to a
-non-elevated process's hooks. Click a normal window first, or close the
-terminal running `freefall-windows`. The client says so before the first frame.
+Windows does not pass input meant for a window that runs as administrator to
+a program that does not, in either direction: the hooks do not hear Esc there,
+and clicks and keys sent there are dropped. So while such a window has focus,
+no line runs in any mode and a Drive line under way is interrupted; a line
+aimed at one is refused. Both errors start with `elevated_target`. Click a
+normal window and the run goes on, or close the terminal running
+`freefall-windows`. `--private` with an app that runs as administrator does
+not start in Background and Drive, and says so in Dry run and Guide. The
+levels are read from each program's token (`win/probe.rs`, `level`); one that
+cannot be read counts as higher (`elevated.rs`).
 
 Drive runs only with `--drive-consent` (the tray asks first). The drive
 fixes above are tested with fakes on any OS and on a real desktop by

@@ -133,6 +133,12 @@ impl BackendFactory for OsFactory {
     fn build(&self, mode: Mode, private: Option<&str>) -> Result<Prepared, String> {
         freefall_windows::win::init()?;
         let target = private.map(freefall_windows::win::find_target).transpose()?;
+        if let (Some(t), Some(name)) = (target, private)
+            && freefall_windows::win::probe::outranked(t.pid)
+        {
+            // A task that could do nothing there fails at once, saying why.
+            freefall_windows::elevated::before_the_run(name, mode)?;
+        }
         let backends = freefall_windows::win::backends(target, mode == Mode::Background)?;
         let monitor = freefall_windows::win::monitor::Monitor::start()?;
         Ok(Prepared {

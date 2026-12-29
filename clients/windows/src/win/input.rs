@@ -39,6 +39,7 @@ use windows::core::BOOL;
 
 use super::{at_point, monitor, probe};
 use crate::background::{self, Answer, Msg, TaskWindow};
+use crate::elevated;
 use crate::keys::{self, EXTRA_INFO, Record};
 use crate::surface::{self, Gesture};
 use crate::winlist;
@@ -1030,6 +1031,19 @@ impl WinInput {
                 &on_target,
                 takes_input(front, target),
             )?;
+        } else {
+            let mut cursor = POINT::default();
+            // SAFETY: a plain read into our own struct.
+            let _ = unsafe { GetCursorPos(&mut cursor) };
+            elevated::check_points(events, (cursor.x as f64, cursor.y as f64), &|x, y| {
+                let at = POINT {
+                    x: x.floor() as i32,
+                    y: y.floor() as i32,
+                };
+                // SAFETY: a plain query; null over no window.
+                let pid = probe::pid_of(unsafe { WindowFromPoint(at) });
+                pid != 0 && probe::outranked(pid)
+            })?;
         }
         let (screen, front_layout) = screen_and_layout();
         let layout = self.held_layout.for_batch(front_layout);
@@ -1094,6 +1108,11 @@ impl Input for WinInput {
         target: Option<TargetBinding>,
     ) -> Result<&'static str, String> {
         self.typed_check = None;
+        // Before anything goes out. Letting go (`release_all`) is not here.
+        elevated::check(
+            target.is_some_and(|t| probe::outranked(t.pid)),
+            probe::front_outranked(),
+        )?;
         match mode {
             Mode::Background => {
                 self.start_key_at = None;

@@ -20,9 +20,8 @@ use freefall_client_core::privacy::{intersect, visible_parts};
 pub const SILENT_S: f64 = 10.0;
 /// A window behind another app's is asked at most this often, seconds.
 pub const BEHIND_S: f64 = 1.0;
-/// The rest between two reads of one window, in lengths of its last read: a
-/// slow app has time for its own work. Only the read after a picture, of the
-/// window in front, does not wait for it.
+/// The rest between two reads of a window that is not in front, in lengths of
+/// its last read: a slow app has time for its own work.
 const REST: f64 = 2.0;
 /// An app quicker than this is asked before the grab as well as after it.
 const QUICK_S: f64 = 0.05;
@@ -116,15 +115,15 @@ impl Fields {
         let Some(seen) = self.seen.get(&hwnd) else {
             return true;
         };
-        // A page can scroll while the picture is taken, so the windows in use
-        // are asked after it whether or not they were just before it. The one
-        // in front always, however long it takes, as long as it answers.
-        let again = match place {
-            Place::First => seen.took.is_some(),
-            Place::Shared => seen.took.is_some_and(|t| t < PASS_S),
-            Place::Behind => false,
-        };
-        (after && again) || now >= seen.next
+        match (place, seen.took) {
+            // A page can scroll while the picture is taken, so the one in
+            // front is asked after it, however long it takes, as long as it
+            // answers. Before it only when it is quick: the other windows
+            // would never get their turn next to a slow one.
+            (Place::First, Some(took)) => after || took < QUICK_S,
+            (Place::Shared, Some(took)) if after && took < PASS_S => true,
+            _ => now >= seen.next,
+        }
     }
 
     /// Ask the windows in the picture that are due, and say what to cover.
@@ -150,7 +149,7 @@ impl Fields {
                 Some(_) if !shown.iter().any(|w| w.hwnd == front) => shown.first().map_or(0, |w| w.hwnd),
                 _ => front,
             };
-            // It may have changed at any time since it was last asked.
+            // The user turned to it, so it may well answer now.
             if first != self.first {
                 self.first = first;
                 if let Some(seen) = self.seen.get_mut(&first) {
@@ -394,12 +393,17 @@ mod tests {
         // Closed before anybody asked: it may be in the picture, so it stays black.
         let after = f.pass(&raws[..1], None, 1, true, Some(&mut ask)).unwrap();
         assert_eq!(f.both(before, after), [raws[1].rect()]);
-        // Asked in the second pass: only its field.
+        // A slow window in front never keeps it black: it is asked before the
+        // next picture, and only its field is covered then.
         let (mut f, mut ask) = (Fields::default(), Fake::default());
         ask.says(1, Some(vec![]), 0.4);
         let field = [650.0, 200.0, 50.0, 20.0];
         ask.says(2, Some(vec![field]), 0.01);
-        assert_eq!(picture(&mut f, &raws, 1, &mut ask), [field]);
+        assert_eq!(picture(&mut f, &raws, 1, &mut ask), [raws[1].rect(); 2]);
+        for _ in 0..3 {
+            ask.at += 2.0;
+            assert_eq!(picture(&mut f, &raws, 1, &mut ask), [field, field]);
+        }
         // The taskbar is never asked, and never black.
         let bar = RawWindow {
             class: "Shell_TrayWnd".into(),
@@ -494,6 +498,14 @@ mod tests {
         assert_eq!(ask.asked(), [1], "behind: at most once a second");
         f.pass(&raws, None, 2, false, Some(&mut ask)).unwrap();
         assert_eq!(ask.asked()[0], 2, "it waited until then");
+        // One that gave no answer behind is tried again when the user turns to it.
+        ask.says(1, None, 0.01);
+        ask.at += 2.0;
+        f.pass(&raws, None, 2, false, Some(&mut ask)).unwrap();
+        ask.asked();
+        ask.at += 1.0;
+        f.pass(&raws, None, 1, false, Some(&mut ask)).unwrap();
+        assert_eq!(ask.asked()[0], 1);
     }
 
     #[test]

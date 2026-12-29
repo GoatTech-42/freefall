@@ -178,8 +178,11 @@ pub fn platform_of(client_name: &str) -> Option<&'static str> {
     }
 }
 
+/// `data` is a JSON value until an incoming event's type is known. An
+/// outgoing one holds its payload itself, so a full element table is
+/// written once, not first copied into a tree.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-pub struct Envelope {
+pub struct Envelope<D = Value> {
     #[serde(rename = "type")]
     pub kind: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -188,7 +191,7 @@ pub struct Envelope {
     pub session: Option<String>,
     #[serde(default)]
     pub ts: f64,
-    pub data: Value,
+    pub data: D,
 }
 
 // ------------------------------------------------------------------ client -> brain
@@ -597,7 +600,7 @@ pub fn encode(kind: &str, session: Option<&str>, ts: f64, id: u64, data: &impl S
         id: Some(format!("evt_{id:016x}")),
         session: session.map(str::to_string),
         ts,
-        data: serde_json::to_value(data).expect("payload serializes"),
+        data,
     };
     serde_json::to_string(&env).expect("envelope serializes")
 }

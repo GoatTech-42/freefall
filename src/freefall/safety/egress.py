@@ -141,7 +141,8 @@ def keep_local(cfg: Config) -> list[str]:
 
 def keep_unnamed_local(cfg: Config, why: str, voice_hint: str = "--stt parakeet:v3") -> list[str]:
     """The safety check and speech-to-text the user did not name stay on this
-    computer: the offline 'local' checker, and push to talk off. Used by
+    computer: the offline 'local' checker, and push to talk off or with a
+    speech model that is already downloaded. Used by
     keep_local, and by `serve --only-named-hosted` (the Windows client's
     bundled brain, which inherits the shell's keys: a key in the environment
     alone never sends anything to that company). `why` starts each note.
@@ -155,11 +156,18 @@ def keep_unnamed_local(cfg: Config, why: str, voice_hint: str = "--stt parakeet:
         )
         cfg.decider = "local"
     if "stt" not in cfg.named and not stt_is_local(cfg.stt, cfg):
-        notes.append(
-            f"{why}, so push to talk does not send your voice to "
-            f"{cfg.stt}: pick a speech model on this computer ({voice_hint}), "
-            "or set stt to choose a hosted one"
-        )
+        from ..audio import local_speech
+
+        # Still "off" with a model here: push to talk falls back to it, and
+        # naming it would turn Live mode off (session.live_start).
+        if spec := local_speech.downloaded():
+            notes.append(f"{why}, so push to talk uses {spec} on this computer instead of {cfg.stt}")
+        else:
+            notes.append(
+                f"{why}, so push to talk does not send your voice to "
+                f"{cfg.stt}: pick a speech model on this computer ({voice_hint}), "
+                "or set stt to choose a hosted one"
+            )
         cfg.stt = "off"
     return notes
 

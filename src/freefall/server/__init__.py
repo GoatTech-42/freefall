@@ -307,10 +307,14 @@ class _Control:
         return self
 
     async def __aexit__(self, *exc):
-        for path in self.paths:
-            path.unlink(missing_ok=True)
-        self.server.close()
-        await self.server.wait_closed()
+        try:
+            for path in self.paths:
+                path.unlink(missing_ok=True)
+        finally:
+            # Windows refuses to delete a file someone has open: the port
+            # must close all the same.
+            self.server.close()
+            await self.server.wait_closed()
         return False
 
 

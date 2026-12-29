@@ -175,3 +175,23 @@ def test_missing_key_points_the_apps_brain_at_settings(monkeypatch):
     from_app = str(MissingKey("anthropic", "ANTHROPIC_API_KEY"))
     assert from_app == "No key for Anthropic. Paste it in Settings > Models."
     assert "ANTHROPIC_API_KEY" not in from_app
+
+
+def test_a_downloaded_speech_model_is_named_and_loaded_and_live_stays_on(env, capsys):
+    """PR 2329: the note asked for a speech model that was already there."""
+    from freefall.audio import local_speech
+
+    loaded = []
+    env.setattr(local_speech, "problem", lambda spec: None if spec == "parakeet:v3" else "not downloaded")
+    env.setattr(local_speech, "preload", loaded.append)
+    cfg = serve_config(env, "--only-named-hosted")
+    assert loaded == ["parakeet:v3"] and cfg.stt == "off"
+    assert not local_speech.voice_stays_local(cfg)  # Live mode
+    out = capsys.readouterr().out
+    assert f"push to talk uses parakeet:v3 on this computer instead of {HOSTED_STT}" in out
+    assert "pick a speech model" not in out
+
+    loaded.clear()
+    env.setenv("FREEFALL_STT", "off")
+    serve_config(env, "--only-named-hosted")
+    assert loaded == []  # the user said off

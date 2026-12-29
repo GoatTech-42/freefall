@@ -2360,6 +2360,8 @@ def cmd_serve(args):
         if why := local_speech.problem(cfg.stt):
             print(f"note: push to talk will not work yet. {why}", flush=True)
         local_speech.preload(cfg.stt)
+    elif cfg.stt == "off" and "stt" not in cfg.named and (spec := local_speech.downloaded()):
+        local_speech.preload(spec)  # push to talk falls back to it: the first request need not wait
     if cfg.pointer and cfg.pointer.strip().lower() not in ("off", "none"):
         from .point import PointerError, pointer_url
 

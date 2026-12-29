@@ -18,15 +18,21 @@ use crate::uia::{self, UiaElement};
 /// How far around its chosen entry a closed drop-down is looked for.
 const CLOSED_LIST_DEPTH: usize = 4;
 
-fn is_surface(e: &IUIAutomationElement) -> bool {
+fn is_surface(e: &IUIAutomationElement) -> Result<bool, String> {
     // SAFETY: a plain read on a live element.
-    unsafe { e.CurrentFrameworkId() }.is_ok_and(|f| f == surface::FRAMEWORK)
+    let framework = told(unsafe { e.CurrentFrameworkId() })?;
+    Ok(framework.is_some_and(|f| f == surface::FRAMEWORK))
+}
+
+/// What UI Automation answered, None for "nothing there" (`uia::at_point`).
+fn told<T>(answer: windows::core::Result<T>) -> Result<Option<T>, String> {
+    uia::at_point(answer.map_err(|e| (e.code().0, e.to_string())))
 }
 
 /// The window draws its controls itself and ignores posted mouse messages.
-pub fn ignores_messages(uia: &IUIAutomation, h: HWND) -> bool {
+pub fn ignores_messages(uia: &IUIAutomation, h: HWND) -> Result<bool, String> {
     // SAFETY: a read-only question about a window of the target.
-    unsafe { uia.ElementFromHandle(h) }.is_ok_and(|e| is_surface(&e))
+    told(unsafe { uia.ElementFromHandle(h) })?.map_or(Ok(false), |e| is_surface(&e))
 }
 
 /// Do the gesture through the control at its point. None: this surface takes
@@ -44,10 +50,10 @@ pub fn act(uia: &IUIAutomation, gesture: Gesture, target: TargetBinding) -> Resu
     };
     // SAFETY: plain reads on this thread's UIA client and live elements.
     unsafe {
-        let Ok(innermost) = uia.ElementFromPoint(point) else {
+        let Some(innermost) = told(uia.ElementFromPoint(point))? else {
             return Ok(None);
         };
-        if !is_surface(&innermost) {
+        if !is_surface(&innermost)? {
             return Ok(None);
         }
         if innermost.CurrentProcessId().unwrap_or(0) as u32 != target.pid {

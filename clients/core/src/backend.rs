@@ -59,6 +59,19 @@ pub enum AxAction {
     Insert(String),
 }
 
+/// Whether an action or a post that failed with `error` may have happened, or
+/// happened in part: the app did not answer in time, or took some of the text.
+pub fn may_have_worked(error: &str) -> bool {
+    (error.starts_with("app_not_responding: ") && !error.contains("nothing was done"))
+        || [
+            "type_not_delivered: only a part",
+            "type_not_delivered: the box took only",
+            "type_not_delivered: the target control's text",
+        ]
+        .iter()
+        .any(|part| error.starts_with(part))
+}
+
 pub trait Accessibility {
     /// The bound target's accessibility tree, rects in pixels of the frame
     /// that shows `region` at `frame` size. Reads only that process.

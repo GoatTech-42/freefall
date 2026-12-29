@@ -2146,6 +2146,47 @@ fn a_click_while_a_background_line_reads_the_controls_stops_nothing() {
 }
 
 #[test]
+fn a_read_that_may_have_missed_the_focus_counts_as_a_password_field() {
+    let (mut c, mut brain, h) = login_session(Mode::Background);
+    *h.ax_cut_short.borrow_mut() = true;
+    let r = command(&mut brain, &mut c, json!([bg("c1", "type \"ada\"")]));
+    assert_eq!(r[0]["error"], json!("secure_field"), "{r:?}");
+    // Only the window says it has the keyboard: which field is not known.
+    let fields = h.tree.borrow_mut().split_off(0);
+    h.tree.borrow_mut().push(AxNode {
+        role: "window".into(),
+        focused: true,
+        enabled: true,
+        owner: Some(APP),
+        rect: [0, 0, 640, 400],
+        children: fields,
+        ..Default::default()
+    });
+    let r = command(&mut brain, &mut c, json!([bg("c2", "type \"ada\"")]));
+    assert_eq!(r[0]["error"], json!("secure_field"), "{r:?}");
+    // The focused field was seen.
+    h.tree.borrow_mut()[0].children[0].focused = true;
+    let r = command(&mut brain, &mut c, json!([bg("c3", "type \"ada\"")]));
+    assert_eq!(r[0]["ok"], json!(true), "{r:?}");
+}
+
+#[test]
+fn a_password_field_that_may_have_taken_the_focus_counts_as_focused() {
+    let no_answer = "app_not_responding: the app did not answer in time, so this may or may not have worked";
+    for (why, want) in [(no_answer, "secure_field"), ("stale_target", "ok")] {
+        let (mut c, mut brain, h) = login_session(Mode::Drive);
+        c.cfg.drive_consent = true;
+        *h.ax_act_fail.borrow_mut() = Some(why.into());
+        let drive = |line: &str| json!({"cmd_id": "c", "line": line, "frame_seq": 1, "mode": "drive"});
+        let mut focus = drive("focus #2");
+        focus["element"] = json!({"table": "t1", "n": 2});
+        let r = command(&mut brain, &mut c, json!([focus, drive("type \"ada\"")]));
+        assert_eq!(r[0]["error"], json!(why));
+        assert_eq!(r[1]["error"].as_str().unwrap_or("ok"), want, "{why}");
+    }
+}
+
+#[test]
 fn a_takeover_during_the_grab_drops_the_frame_from_before_it() {
     // The brain takes a frame that follows the notice as a newer screen.
     let (mut c, mut brain, h) = drive_session();

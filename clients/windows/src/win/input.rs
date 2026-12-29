@@ -663,7 +663,7 @@ impl WinInput {
             return Ok(None);
         };
         let Some(gesture) = gesture.filter(|_| !is_covered) else {
-            if !at_point::ignores_messages(&uia, h) {
+            if !at_point::ignores_messages(&uia, h)? {
                 return Ok(None);
             }
             return Err(if is_covered {

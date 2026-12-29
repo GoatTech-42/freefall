@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::backend::{AxAction, Backends, TypedCheck};
+use crate::backend::{AxAction, Backends, TypedCheck, may_have_worked};
 use crate::lines::{self, Line};
 use crate::media::{self, MediaKind};
 use crate::owner;
@@ -1530,6 +1530,9 @@ impl<T: Transport> Client<T> {
                 && e == "off_target_window"
                 && let Some(hint) = refusal_hint(events)
             {
+            if may_have_worked(e) {
+                self.record_action();
+            }
                 self.refusals.push(InputRefusal {
                     cmd_id: cmd_id.to_string(),
                     hint,
@@ -1595,7 +1598,9 @@ impl<T: Transport> Client<T> {
     /// The same read tells whether focus is on another control than `planned`,
     /// what had it in the frame the line was planned on (with that frame's
     /// mapping). A read that shows no focus proves nothing: not every app
-    /// says what has it, and none does while it is behind another.
+    /// says what has it, and none does while it is behind another. One that
+    /// left something out may have left the focused password field out, so
+    /// without a focused control it counts as one.
     fn keys_land(&mut self, planned: Option<(Focus, Mapping)>) -> KeysLand {
         let secret = KeysLand {
             in_secret: true,
@@ -1615,12 +1620,16 @@ impl<T: Transport> Client<T> {
             },
         };
         match self.b.ax.tree(target, m.region, m.frame) {
-            Ok(tree) => KeysLand {
-                in_secret: privacy::types_into_secure(&tree, target, clicked),
-                elsewhere: planned.is_some_and(|(then, map)| {
-                    privacy::focus_of(&tree, target).is_some_and(|now| now.is_other(&then, map == m))
-                }),
-            },
+            Ok(tree) => {
+                let now = privacy::focus_of(&tree, target);
+                let unseen = self.b.ax.cut_short() && !now.as_ref().is_some_and(Focus::is_control);
+                KeysLand {
+                    in_secret: unseen || privacy::types_into_secure(&tree, target, clicked),
+                    elsewhere: planned
+                        .zip(now)
+                        .is_some_and(|((then, map), now)| now.is_other(&then, map == m)),
+                }
+            }
             Err(e) => {
                 self.log
                     .push(format!("focus read failed, counted as a password field: {e}"));
@@ -1753,6 +1762,7 @@ impl<T: Transport> Client<T> {
             return Err(STALE.into()); // the list moved: another row is there now
         }
         if matches!(line, Line::PressElement { .. }) && privacy::other_question(planned, current) {
+        self.still_wanted()?;
             return Err(STALE.into()); // the same OK under another question
         }
         if matches!(line, Line::TypeElement { .. })
@@ -1762,7 +1772,6 @@ impl<T: Transport> Client<T> {
         {
             return Err(STALE.into()); // the user is typing in it
         }
-        self.still_wanted()?;
         let current = current.el.clone();
         let action = match line {
             Line::PressElement { .. } => AxAction::Press,
@@ -1812,7 +1821,10 @@ impl<T: Transport> Client<T> {
             if c.confirmed != Some(true) {
                 return Err(privacy::SECURE_FIELD.into());
             }
-            self.b.ax.act(target, &current, &AxAction::Focus)?;
+            self.b
+                .ax
+                .act(target, &current, &AxAction::Focus)
+                .inspect_err(|e| self.note_unsure(e, secure))?;
             self.clicked = None;
             self.secure_focus = true;
             self.note_own_input(Some(&current));
@@ -1823,7 +1835,11 @@ impl<T: Transport> Client<T> {
         }
         // Typing changes that field; a press can change any of them.
         self.note_own_input(matches!(action, AxAction::Insert(_)).then_some(&current));
-        let via = self.b.ax.act(target, &current, &action)?;
+        let via = self
+            .b
+            .ax
+            .act(target, &current, &action)
+            .inspect_err(|e| self.note_unsure(e, secure))?;
         // Only an action that actually focuses an element moves keyboard focus.
         // ValuePattern.SetValue (`ax-value`), AT-SPI EditableText (`ax-insert`)
         // and Invoke/Toggle/DoAction (`ax-press`) can act without moving focus
@@ -1851,6 +1867,26 @@ impl<T: Transport> Client<T> {
     /// session for good; other user input NACKs what is in flight.
     ///
     /// Takeover follows the macOS client: it applies while commands are in
+    /// An element action that failed and may have happened all the same (the
+    /// app did not answer in time): it gets its fresh frame as one that
+    /// worked, and a password field it was for counts as focused.
+    fn note_unsure(&mut self, why: &str, secure: bool) {
+        if may_have_worked(why) {
+            self.record_action();
+            self.secure_focus |= secure;
+        }
+    }
+
+    /// A line that read the screen acts only when the user did nothing
+    /// meanwhile: Esc twice or a takeover during the read stops it before
+    /// anything goes out, and has answered it already.
+    fn still_wanted(&mut self) -> Result<(), String> {
+        match self.poll_user()? {
+            Decision::Ignore => Ok(()),
+            _ => Err(INTERRUPTED.into()),
+        }
+    }
+
     /// flight or the agent holds a key or button, and not in background or
     /// guide mode (the user keeps working elsewhere there). Esc twice applies
     /// in every mode. Both let go of whatever the agent holds.

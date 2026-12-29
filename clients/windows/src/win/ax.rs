@@ -14,7 +14,7 @@
 //! none of those patterns). One action is chosen in `uia::plan_act`; never a
 //! password field.
 
-use freefall_client_core::backend::{Accessibility, AxAction};
+use freefall_client_core::backend::{Accessibility, AxAction, may_have_worked};
 use freefall_client_core::privacy::{AxNode, TargetBinding};
 use freefall_client_core::protocol::AxElement;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
@@ -276,9 +276,6 @@ impl WinAx {
     }
 }
 
-/// The app did not answer a question that was asked before anything was done.
-const NOTHING_DONE: &str = "app_not_responding: the app did not answer in time, so nothing was done; look at a new \
-screenshot";
 const EM_SETSEL: u32 = 0x00B1;
 const EM_REPLACESEL: u32 = 0x00C2;
 
@@ -287,7 +284,7 @@ const EM_REPLACESEL: u32 = 0x00C2;
 pub(super) fn patterns(e: &IUIAutomationElement) -> Result<Patterns, String> {
     fn told<T>(answer: windows::core::Result<T>) -> Result<Option<T>, String> {
         match answer {
-            Err(e) if timed_out(&e) => Err(NOTHING_DONE.into()),
+            Err(e) if timed_out(&e) => Err(uia::NOTHING_DONE.into()),
             answer => Ok(answer.ok()),
         }
     }
@@ -449,11 +446,11 @@ fn type_into_edit(h: HWND, text: &str) -> Option<Result<(), String>> {
         Some(String::from_utf16_lossy(&buf[..n.min(buf.len())]))
     };
     let Some(before) = shown() else {
-        return Some(Err(NOTHING_DONE.into()));
+        return Some(Err(uia::NOTHING_DONE.into()));
     };
     let end = before.encode_utf16().count();
     if ask(h, EM_SETSEL, end, end as isize).is_none() {
-        return Some(Err(NOTHING_DONE.into()));
+        return Some(Err(uia::NOTHING_DONE.into()));
     }
     let units: Vec<u16> = text.encode_utf16().chain([0]).collect();
     if ask(h, EM_REPLACESEL, 1, units.as_ptr() as isize).is_none() {
@@ -508,7 +505,8 @@ impl Accessibility for WinAx {
             // SAFETY: a window of the target, checked just above.
             let root = match unsafe { self.uia.ElementFromHandleBuildCache(probe::hwnd(root), &self.cache) } {
                 Ok(r) => r,
-                Err(e) if timed_out(&e) => {
+                // SAFETY: a plain query.
+                Err(e) if uia::counts_as_unread(e.code().0, unsafe { IsWindow(Some(probe::hwnd(root))) }.as_bool()) => {
                     let at = order.iter().find(|(h, _)| *h == hwnd).map_or([0.0; 4], |(_, r)| *r);
                     let mut e = uia::unread_window(hwnd, pid, at.map(|v| v.round() as i64));
                     map_rects(&mut e, region, frame);
@@ -526,7 +524,7 @@ impl Accessibility for WinAx {
                 self.last.push(e);
             }
         }
-        self.cut_short = budget.spent() || self.silent || unread;
+        self.cut_short = budget.cut_short() || self.silent || unread;
         for e in &mut self.last {
             uia::mark_focus_window(e, focus);
         }
@@ -590,10 +588,14 @@ impl Accessibility for WinAx {
             }),
             _ => None,
         };
-        by_message.unwrap_or_else(|| perform(&live, &act))?;
+        let done = by_message.unwrap_or_else(|| perform(&live, &act));
+        if done.as_ref().is_err_and(|e| !may_have_worked(e)) {
+            return done.map(|()| act.via());
+        }
+        // Also when it may have happened: the next keys go where it left them.
         let mut task = input::task(&self.task);
         task.acted(input::main_window(top), known);
         task.moving = true;
-        Ok(act.via())
+        done.map(|()| act.via())
     }
 }

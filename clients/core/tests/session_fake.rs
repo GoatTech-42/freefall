@@ -1882,6 +1882,42 @@ fn a_hidden_target_window_is_reported_as_a_frame_hold_until_it_is_back() {
 }
 
 #[test]
+fn a_locked_pc_or_a_permission_prompt_pauses_the_screen_and_says_why() {
+    let away: std::rc::Rc<std::cell::RefCell<Option<&'static str>>> = Default::default();
+    let (client_end, brain_end) = mem_pair();
+    let mut brain = Brain(brain_end);
+    brain.say("session.created", json!({"session": "s_1", "brain": "test"}));
+    let (mut backends, _h) = fakes::backends(None);
+    let capture = fakes::FakeCapture {
+        away: away.clone(),
+        ..Default::default()
+    };
+    let grabs = capture.grabs.clone();
+    backends.capture = Box::new(capture);
+    let mut c = Client::new(ClientConfig::new("test"), client_end, backends);
+    c.start(Duration::from_secs(1)).unwrap();
+    assert!(c.capture_once().unwrap());
+    drain(&mut brain);
+
+    // Each reason is told once, and nothing is even captured meanwhile.
+    for why in ["a prompt is open", "the PC is locked"] {
+        *away.borrow_mut() = Some(why);
+        assert!(!c.capture_once().unwrap());
+        assert!(!c.capture_once().unwrap());
+        let held = drain(&mut brain);
+        assert_eq!(held.len(), 1, "{held:?}");
+        assert_eq!(held[0].1["frames_held"], why);
+    }
+    assert_eq!(*grabs.borrow(), 1);
+
+    *away.borrow_mut() = None;
+    assert!(c.capture_once().unwrap());
+    let back = drain(&mut brain);
+    assert!(back[0].1.get("frames_held").is_none(), "{back:?}");
+    assert_eq!(back[1].0, "media", "{back:?}");
+}
+
+#[test]
 fn a_target_hidden_from_the_first_capture_is_reported_too() {
     let (mut c, mut brain, away) = hideable_session();
     away.set(true);

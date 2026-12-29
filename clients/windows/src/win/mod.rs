@@ -5,6 +5,7 @@ pub mod at_point;
 pub mod audio;
 pub mod ax;
 pub mod capture;
+pub mod desk;
 pub mod displays;
 pub mod input;
 pub mod jpeg;

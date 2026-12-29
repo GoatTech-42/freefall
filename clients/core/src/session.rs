@@ -588,6 +588,11 @@ impl<T: Transport> Client<T> {
         // Live layout first (#748): bounds, windows and input must agree
         // with the OS right now, not with startup coordinates.
         self.b.capture.refresh();
+        if let Some(why) = self.b.capture.screen_away() {
+            self.log.push(format!("no frame: {why}"));
+            self.hold_frames(why)?;
+            return Ok(false);
+        }
         let display = self.cfg.scope.display();
         let bounds = self.b.capture.display_bounds(display).ok_or("unknown display")?;
         let windows = self.b.capture.windows();
@@ -599,11 +604,7 @@ impl<T: Transport> Client<T> {
                 // settle waits 1.5 s after an action and the next turn
                 // starts right after, so a later report came too late for
                 // a window minimized just after a press (public #3401).
-                if self.frames_held.is_none() {
-                    self.frames_held = Some((WINDOW_AWAY.into(), self.now()));
-                    let held = self.b.input.held();
-                    self.send_state(held, Point { x: 0.0, y: 0.0 }, None)?;
-                }
+                self.hold_frames(WINDOW_AWAY)?;
                 return Ok(false);
             }
         };
@@ -663,6 +664,18 @@ impl<T: Transport> Client<T> {
             self.send_table(target, seq, plan.region, size)?;
         }
         Ok(true)
+    }
+
+    /// No frame can be sent for now. The brain hears each reason once, and
+    /// nothing stays held down with no picture to watch it on.
+    fn hold_frames(&mut self, why: &str) -> Result<(), String> {
+        if self.frames_held.as_ref().is_some_and(|(w, _)| w == why) {
+            return Ok(());
+        }
+        self.release_input();
+        self.frames_held = Some((why.into(), self.now()));
+        let held = self.b.input.held();
+        self.send_state(held, Point { x: 0.0, y: 0.0 }, None)
     }
 
     fn send_table(&mut self, target: TargetBinding, seq: u32, region: [f64; 4], size: [u32; 2]) -> Result<(), String> {

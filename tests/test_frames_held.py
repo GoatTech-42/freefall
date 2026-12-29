@@ -5,9 +5,12 @@ stale; once frames flow again only a frame newer than the hold is planned on.
 If the hold lasts, the run stops and names the cause."""
 
 import asyncio
+from pathlib import Path
 
 import pytest
 from test_server import ack, client, frame, send, until
+
+from freefall.brain import loop
 
 HELD = "frame held: focused password field has no bounds"
 NO_ACCESS = "frame held: Accessibility is off, so password fields cannot be hidden"
@@ -73,6 +76,30 @@ def test_the_run_stops_and_names_the_cause_when_frames_stay_held():
             assert result.status == "error"
             assert "stopped sending the screen" in result.error and "Accessibility is off" in result.error
             assert result.commands == 0
+
+    asyncio.run(run())
+
+
+def test_a_windows_permission_prompt_gets_time_for_the_user_to_answer(monkeypatch):
+    # The reason as clients/windows/src/desk.rs sends it.
+    prompt = "a Windows permission prompt is open, and only the user can answer it"
+    rust = (Path(__file__).parents[1] / "clients/windows/src/desk.rs").read_text(encoding="utf-8")
+    assert f'"{prompt}"' in rust and loop.WINDOWS_PROMPT_HOLD.search(prompt)
+    assert not loop.WINDOWS_PROMPT_HOLD.search("the PC is locked")
+
+    async def run():
+        async with client("background") as (ws, s):
+            b = s.brain(planning=True)
+            b.cfg.frames_held_max_s = 0.2
+            await state(ws, frames_held=prompt, frames_held_since=1.0)
+            waiting = asyncio.create_task(b._wait_frames())
+            await asyncio.sleep(0.6)
+            assert not waiting.done()  # past the limit of any other hold
+            await state(ws, frames_held="the PC is locked", frames_held_since=1.0)
+            assert await asyncio.wait_for(waiting, 3) == "the PC is locked"  # that one has the usual limit
+            await state(ws, frames_held=prompt, frames_held_since=1.0)
+            monkeypatch.setattr(loop, "WINDOWS_PROMPT_MAX_S", 0.4)
+            assert await asyncio.wait_for(b._wait_frames(), 3) == prompt  # and never for ever
 
     asyncio.run(run())
 

@@ -24,6 +24,7 @@
 
 pub mod background;
 pub mod brain;
+pub mod desk;
 pub mod displays;
 pub mod elevated;
 pub mod frame;

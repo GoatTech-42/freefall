@@ -176,6 +176,11 @@ FOCUS_UNCHECKED_HOLD = re.compile(r"\bfocused (?:field|element)\b.*\bcould not b
 # A pixel click this close to the screen's top-left corner is refused (_corner_click_refusal).
 CORNER_PX = 2
 HOLD_TURN_AFTER_S = 3.0
+# The Windows client holds frames while Windows asks for permission on a
+# screen of its own (clients/windows/src/desk.rs, PROMPT): the user has to
+# read it and answer, so the run waits longer than for other holds.
+WINDOWS_PROMPT_HOLD = re.compile(r"\bWindows permission prompt\b")
+WINDOWS_PROMPT_MAX_S = 180.0
 # While that hold lasts, a line that would write text is refused: the
 # focused field is the one the client could not check.
 HOLD_TEXT_REFUSED = "a new picture comes once the app can check the field"
@@ -8649,7 +8654,14 @@ class Brain:
         start = self.clock.now()
         while self.frames_held and (held := self.frames_held()) is not None:
             reason, since = held
-            if self.clock.now() >= deadline or self.killswitch.stopped:
+            if self.killswitch.stopped:
+                return reason
+            if WINDOWS_PROMPT_HOLD.search(reason):
+                # Once it is answered, any other hold gets its own full wait.
+                deadline = self.clock.now() + self.cfg.frames_held_max_s
+                if self.clock.now() >= start + max(WINDOWS_PROMPT_MAX_S, self.cfg.frames_held_max_s):
+                    return reason
+            elif self.clock.now() >= deadline:
                 return reason
             if (
                 hold_turn

@@ -24,6 +24,8 @@ pub struct FakeCapture {
     /// The owner the next frames report (Private mode). None = full screen.
     pub owner: Option<TargetBinding>,
     pub grabs: Rc<RefCell<u32>>,
+    /// Why the user's screen is away (`Capture::screen_away`).
+    pub away: Rc<RefCell<Option<&'static str>>>,
     /// Windows the fake reports as password managers (global points).
     pub password_managers: Rc<RefCell<Vec<[f64; 4]>>>,
     /// The target pid each password manager read was scoped to.
@@ -55,6 +57,7 @@ impl FakeCapture {
             windows: Rc::default(),
             owner: None,
             grabs: Rc::new(RefCell::new(0)),
+            away: Rc::default(),
             password_managers: Rc::default(),
             password_manager_targets: Rc::default(),
             plans: Rc::default(),
@@ -73,6 +76,9 @@ impl Default for FakeCapture {
 }
 
 impl Capture for FakeCapture {
+    fn screen_away(&self) -> Option<&'static str> {
+        *self.away.borrow()
+    }
     fn displays(&self) -> Vec<DisplayInfo> {
         vec![self.display.clone()]
     }

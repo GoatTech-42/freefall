@@ -22,6 +22,13 @@ pub trait Capture {
     /// coordinates (X11) or cannot change (portal snapshots). The session
     /// calls this at the top of every capture cycle.
     fn refresh(&mut self) {}
+    /// Why the screen is not the user's desktop now (the PC is locked, or
+    /// Windows asks for permission on a screen of its own): no frame is sent
+    /// until it is back, and the reason goes to the brain. Default: never,
+    /// for a backend that cannot tell.
+    fn screen_away(&self) -> Option<&'static str> {
+        None
+    }
     fn displays(&self) -> Vec<DisplayInfo>;
     /// `[x, y, w, h]` of a display in global points.
     fn display_bounds(&self, display: u32) -> Option<[f64; 4]>;

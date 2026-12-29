@@ -120,6 +120,12 @@ the agent) applies while commands run or the agent holds a key or button,
 and not in background or guide mode, as in the macOS app: the rest of the
 batch never runs and held keys are let go.
 
+While the PC is locked, the screen saver is on or a Windows permission prompt
+is open, no frame is sent and no line runs in any mode, for what is captured
+then is not what the user sees. The brain is told why and the task goes on
+when the user's screen is back; it gives up after 30 s, or after three
+minutes of waiting for the answer to a permission prompt (`desk.rs`).
+
 Windows does not pass input meant for a window that runs as administrator to
 a program that does not, in either direction: the hooks do not hear Esc there,
 and clicks and keys sent there are dropped. So while such a window has focus,

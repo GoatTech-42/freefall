@@ -435,6 +435,10 @@ impl Capture for WinCapture {
         self.refresh_layout();
     }
 
+    fn screen_away(&self) -> Option<&'static str> {
+        super::desk::away()
+    }
+
     fn displays(&self) -> Vec<DisplayInfo> {
         // Per-monitor DPI aware: points are physical pixels on Windows.
         self.displays

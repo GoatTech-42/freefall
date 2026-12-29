@@ -1109,6 +1109,9 @@ impl Input for WinInput {
     ) -> Result<&'static str, String> {
         self.typed_check = None;
         // Before anything goes out. Letting go (`release_all`) is not here.
+        if let Some(why) = super::desk::away() {
+            return Err(crate::desk::refusal(why));
+        }
         elevated::check(
             target.is_some_and(|t| probe::outranked(t.pid)),
             probe::front_outranked(),

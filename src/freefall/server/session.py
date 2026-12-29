@@ -626,6 +626,7 @@ class Session:
         self.frame_guard = None  # optional per-frame privacy check (privacy.FrameGuard)
         self.ax_windows = []  # target window rects from the last ax.result, frame px
         self.ax_frame = None  # [w, h] of the frame those rects belong to
+        self.ax_partial = False  # the last ax.result left something out
         self.elements = ElementStore()  # accessibility element tables (ax.elements)
         # Acting modes: earlier tasks and how they ended, oldest first, so
         # "make it bigger" or "go back to the game" means something. Part of
@@ -2948,7 +2949,10 @@ class Session:
 
     async def ax_query(self):
         """Actionable elements of the session's target app (only that app when
-        one is set; the frontmost app only without a target), in frame px."""
+        one is set; the frontmost app only without a target), in frame px.
+        None: no answer, or a read that failed (`truncated` with no element):
+        what the app holds is unknown. `ax_partial`: the read left something
+        out, so a control that is not in the list may still be there."""
         key = "ax_" + uuid.uuid4().hex
         reply = await self.request(key, "ax.query", 2.0, query_id=key)
         if not reply:
@@ -2960,7 +2964,9 @@ class Session:
         self.ax_frame = reply.get("frame")
         if self.frame_guard is not None:
             self.frame_guard.learn(self.ax_frame, self.ax_windows)
-        return [e for e in reply.get("elements", []) if isinstance(e, dict)]
+        elements = [e for e in reply.get("elements", []) if isinstance(e, dict)]
+        self.ax_partial = reply.get("truncated") is True
+        return None if self.ax_partial and not elements else elements
 
     async def hit_query(self, x: int, y: int, frame) -> dict | None:
         """What the client's accessibility hit test finds at pixel (x, y) of

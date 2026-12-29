@@ -5245,6 +5245,7 @@ class Brain:
         posted_t = res.posted_t
         ctx = readback.Context(
             read=self.read_controls,
+            partial=lambda: self.controls_partial,
             stopping=self._stopping,
             changes=lambda: getattr(self.ring, "changes", None),
             before=before,
@@ -10824,6 +10825,9 @@ class Brain:
         a target): its windows on every layer, its alerts and system prompts.
         None: unknown, or the client reported only normal windows."""
         return None
+
+    # The last read_controls left something out: what is not in it is unknown.
+    controls_partial = False
 
     async def read_controls(self) -> list[dict] | None:
         """The controls of the app on screen, each with its current value,

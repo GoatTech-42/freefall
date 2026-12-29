@@ -1414,7 +1414,8 @@ class SessionBrain(Brain):
         without one). None when the client has no `ax.query`, no answer, or
         read no app (Private mode with nothing bound) or another app than the
         one in front (a session bound to its target while the task works in
-        another app): nothing was read about the app on screen."""
+        another app): nothing was read about the app on screen.
+        `controls_partial` says that the read left something out."""
         s = self.executor.s
         if "ax.query" not in getattr(s, "capabilities", ()):
             return None
@@ -1432,6 +1433,7 @@ class SessionBrain(Brain):
         shown = getattr(latest, "app", None)
         if elements is None or not app or (front and app != front and app != shown):
             return None
+        self.controls_partial = bool(getattr(s, "ax_partial", False))
         return elements
 
     def clicks_keep_app(self):

@@ -2183,6 +2183,29 @@ fn a_read_that_may_have_missed_the_focus_counts_as_a_password_field() {
 }
 
 #[test]
+fn an_answer_about_controls_says_when_the_read_failed_or_left_something_out() {
+    let (mut c, mut brain, h) = login_session(Mode::Background);
+    let mut ask = |c: &mut Client<MemTransport>| {
+        brain.say("ax.query", json!({"query_id": "q", "query": "elements"}));
+        c.pump(T).unwrap();
+        brain.expect("ax.result")
+    };
+    let whole = ask(&mut c);
+    assert_eq!(whole["elements"].as_array().unwrap().len(), 3);
+    assert!(whole.get("truncated").is_none(), "{whole}");
+    *h.ax_cut_short.borrow_mut() = true;
+    let part = ask(&mut c);
+    assert_eq!(
+        (&part["truncated"], part["elements"].as_array().unwrap().len()),
+        (&json!(true), 3)
+    );
+    *h.ax_cut_short.borrow_mut() = false;
+    *h.ax_fail.borrow_mut() = Some("uia: no answer".into());
+    let none = ask(&mut c);
+    assert_eq!((&none["truncated"], &none["elements"]), (&json!(true), &json!([])));
+}
+
+#[test]
 fn a_password_field_that_may_have_taken_the_focus_counts_as_focused() {
     let no_answer = "app_not_responding: the app did not answer in time, so this may or may not have worked";
     for (why, want) in [(no_answer, "secure_field"), ("stale_target", "ok")] {

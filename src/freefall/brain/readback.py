@@ -440,6 +440,8 @@ class Context:
     secure: bool = False
     mail_body: bool = False
     client_checked: bool = False
+    # The last read left something out: "nothing changed" is then not known.
+    partial: Callable[[], bool] = lambda: False
     focus_moved: bool = False  # the client saw focus move with the line
     # A frame captured after the line, and frames not held (a password field
     # check holds them): without one the screen is not known.
@@ -528,7 +530,8 @@ def _judge(kind: str, line: str, text: str, ctx: Context, after: list[dict] | No
         return out
     if _toggle(ctx):
         return judge_toggle(line, find(ctx.before, ctx.target), find(after, ctx.target), fresh=fresh)
-    return judge_change(line, signature(ctx.before), signature(after), moved=_moved(ctx), fresh=fresh)
+    out = judge_change(line, signature(ctx.before), signature(after), moved=_moved(ctx), fresh=fresh)
+    return Readback(UNREAD, "change") if out.status == FAILED and ctx.partial() else out
 
 
 async def read_back(kind: str, line: str, text: str, ctx: Context) -> Readback:

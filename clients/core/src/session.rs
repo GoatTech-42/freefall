@@ -1083,27 +1083,33 @@ impl<T: Transport> Client<T> {
             }
             BrainEvent::AxQuery(q) => {
                 // Only the bound target's elements; without one, nothing (no other app is read).
-                let (elements, frame, windows) = match (self.binding(), self.frames.back().map(|sent| sent.map)) {
-                    (Some(target), Some(m)) => {
-                        let tree = self.b.ax.tree(target, m.region, m.frame);
-                        if self.stopped_during_read()? {
-                            return Ok(());
-                        }
-                        let windows = self
-                            .last_keep
-                            .as_ref()
-                            .map(|rects| rects.iter().map(|&r| m.mask_rect(r)).collect());
-                        let elements = match tree {
-                            Ok(tree) => privacy::element_table(&tree, target, m.frame).0,
-                            Err(why) => {
-                                self.log.push(format!("no elements: {why}"));
-                                Vec::new()
+                // A read that failed or left something out is not an app
+                // without that control: the brain is told which it was.
+                let (elements, partial, frame, windows) =
+                    match (self.binding(), self.frames.back().map(|sent| sent.map)) {
+                        (Some(target), Some(m)) => {
+                            let tree = self.b.ax.tree(target, m.region, m.frame);
+                            if self.stopped_during_read()? {
+                                return Ok(());
                             }
-                        };
-                        (elements, Some(m.frame), windows)
-                    }
-                    _ => (Vec::new(), None, None),
-                };
+                            let windows = self
+                                .last_keep
+                                .as_ref()
+                                .map(|rects| rects.iter().map(|&r| m.mask_rect(r)).collect());
+                            let (elements, partial) = match tree {
+                                Ok(tree) => {
+                                    let (elements, more) = privacy::element_table(&tree, target, m.frame);
+                                    (elements, more || self.b.ax.cut_short())
+                                }
+                                Err(why) => {
+                                    self.log.push(format!("no elements: {why}"));
+                                    (Vec::new(), true)
+                                }
+                            };
+                            (elements, partial, Some(m.frame), windows)
+                        }
+                        _ => (Vec::new(), false, None, None),
+                    };
                 let app = match &self.cfg.scope {
                     CaptureScope::Private { name, .. } => Some(name.clone()),
                     CaptureScope::FullScreen { .. } => None,
@@ -1114,6 +1120,7 @@ impl<T: Transport> Client<T> {
                         query_id: q.query_id.clone(),
                         app,
                         elements,
+                        truncated: partial.then_some(true),
                         frame,
                         windows,
                     },
@@ -1336,6 +1343,11 @@ impl<T: Transport> Client<T> {
                 self.wake = None;
             }
             let result = self.execute(&c);
+            if self.queue.is_empty() {
+                // The user stopped it while it read the screen: every queued
+                // line is answered already, this one too (`on_user_event`).
+                break;
+            }
             self.finished.push(result);
             self.queue.pop_front();
         }
@@ -1343,11 +1355,6 @@ impl<T: Transport> Client<T> {
     }
 
     fn send_results(&mut self) -> Result<(), String> {
-            if self.queue.is_empty() {
-                // The user stopped it while it read the screen: every queued
-                // line is answered already, this one too (`on_user_event`).
-                break;
-            }
         if self.finished.is_empty() {
             return Ok(());
         }
@@ -1449,6 +1456,7 @@ impl<T: Transport> Client<T> {
             let planned: Vec<String> = events.iter().map(ToString::to_string).collect();
             return Ok(json!({ "via": "dry-run", "planned": planned }));
         }
+        let mut has_read = false;
         if mapping.is_some()
             && let Some(seq) = named
         {
@@ -1458,7 +1466,6 @@ impl<T: Transport> Client<T> {
             }
         }
         // Fail closed: typing into a password field needs the user's yes on
-        let mut has_read = false;
         // this very line, whatever the brain could name. Nothing is typed;
         // the brain asks and sends the line again with `confirmed`.
         // Return submits the field and Space presses what has focus, so they
@@ -1478,6 +1485,7 @@ impl<T: Transport> Client<T> {
             .and_then(|s| Some((s.focus.clone()?, s.map)));
         let ask = c.confirmed != Some(true);
         let lands = if into_focused_field(&line) && (ask || !frame_retained || planned.is_some()) {
+            has_read = true;
             self.keys_land(planned)
         } else {
             KeysLand::default()
@@ -1485,7 +1493,6 @@ impl<T: Transport> Client<T> {
         if lands.elsewhere {
             // The user (or the app) moved focus since: another field.
             return Err(STALE.into());
-            has_read = true;
         }
         let secret = leaves_field_then_types(&line) || lands.in_secret;
         if mapping.is_none() && !frame_retained && secret {
@@ -1521,18 +1528,18 @@ impl<T: Transport> Client<T> {
         target: Option<TargetBinding>,
     ) -> Result<&'static str, String> {
         self.note_own_input(None);
+        self.b.input.allow_secure(c.confirmed == Some(true));
         self.b.input.post(events, self.cfg.mode, target).inspect_err(|e| {
+            if may_have_worked(e) {
+                self.record_action();
+            }
             // Part of the events may have gone out: let go of anything
             // the agent still holds before reporting the failure.
             let released = self.release_input();
             if !released.is_empty() {
                 self.log.push(format!("released after a failed post: {released:?}"));
             }
-        self.b.input.allow_secure(c.confirmed == Some(true));
             if self.cfg.platform.as_deref() == Some("windows")
-            if may_have_worked(e) {
-                self.record_action();
-            }
                 && self.cfg.mode == Mode::Background
                 && e == "off_target_window"
                 && let Some(hint) = refusal_hint(events)
@@ -1755,6 +1762,7 @@ impl<T: Transport> Client<T> {
         // and frame, in the same window, list row and dialog, and only once.
         let m = self.frames.back().map(|s| s.map).ok_or("no_frame_mapping")?;
         let tree = self.b.ax.tree(target, m.region, m.frame)?;
+        self.still_wanted()?;
         let (now, _) = privacy::table_rows(&tree, target, m.frame);
         let table = self.tables.iter().find(|t| t.id == r.table).ok_or(STALE)?;
         if table.seq <= self.stale_through {
@@ -1762,7 +1770,6 @@ impl<T: Transport> Client<T> {
         }
         let planned = table.rows.iter().find(|r| r.el.n == Some(n)).ok_or(STALE)?;
         let current = pick(planned, &table.rows, &now)?;
-        self.still_wanted()?;
         if privacy::other_item(planned, current, &table.rows, &now) {
             return Err(STALE.into()); // the list moved: another row is there now
         }
@@ -1860,13 +1867,6 @@ impl<T: Transport> Client<T> {
         Ok(json!({ "via": via, "element": read_back }))
     }
 
-    /// A control read can take seconds in a busy app. Looks at the user's
-    /// input again after one: true when they stopped, and then nothing of that
-    /// read may be sent or kept.
-    fn stopped_during_read(&mut self) -> Result<bool, String> {
-        self.poll_user()?;
-        Ok(self.stopped)
-    }
     /// An element action that failed and may have happened all the same (the
     /// app did not answer in time): it gets its fresh frame as one that
     /// worked, and a password field it was for counts as focused.
@@ -1887,6 +1887,13 @@ impl<T: Transport> Client<T> {
         }
     }
 
+    /// A control read can take seconds in a busy app. Looks at the user's
+    /// input again after one: true when they stopped, and then nothing of that
+    /// read may be sent or kept.
+    fn stopped_during_read(&mut self) -> Result<bool, String> {
+        self.poll_user()?;
+        Ok(self.stopped)
+    }
 
     /// Feed one user input event from the OS monitor. Esc twice stops the
     /// session for good; other user input NACKs what is in flight.

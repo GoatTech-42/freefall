@@ -24,9 +24,10 @@ covers "already": a planner done with no action passes only on a value it
 read. Nothing here knows a pane, an app or a test case, and the harness's
 own readers are never used.
 
-A client that cannot read controls (no `ax.query`), or one that does not
-answer, leaves the done as it was: there is nothing to read, and that is
-logged (`setting_unread`).
+A client that cannot read controls (no `ax.query`), one that does not
+answer, or a read that left something out and does not list the control,
+leaves the done as it was: whether the control is there is not known, and
+that is logged (`setting_unread`).
 """
 
 from __future__ import annotations
@@ -157,6 +158,10 @@ async def unconfirmed(brain: loop.Brain) -> str | None:
         brain._log("setting_unread")
         return None
     options = rows(elements)
+    partial = bool(getattr(brain, "controls_partial", False))
+    if not options and partial:
+        brain._log("setting_unread", partial=True)
+        return None
     if not options:
         why = "no control with a readable value is on screen"
         brain._log("setting_check", ok=False, why=why)
@@ -170,6 +175,11 @@ async def unconfirmed(brain: loop.Brain) -> str | None:
             pick = await _ask(brain, question, listing)
         n = int(pick.choice) if str(pick.choice).isdigit() else 0
         row = options[n - 1] if 1 <= n <= len(options) else None
+        if row is None and partial:
+            # The read left something out (a huge or busy app): the control
+            # may be there all the same.
+            brain._log("setting_unread", partial=True)
+            return None
         if row is None:
             why = "the control the task names is not on screen"
             brain._log("setting_check", ok=False, why=why, rows=len(options))

@@ -31,6 +31,9 @@ use crate::owner::OwnerToken;
 pub const MODES: [Mode; 4] = [Mode::DryRun, Mode::Background, Mode::Guide, Mode::Drive];
 /// The id of the confirm pill's consent question (a confirmation of the brain has its own).
 pub const CONSENT_ID: &str = "consent";
+/// Longest a task runs. Stop and Esc twice end it at any time before; the
+/// words `result.failed.time.text` name this limit.
+pub const TASK_SECONDS: u64 = 60 * 60;
 const CONSENT_WAIT: Duration = Duration::from_secs(120);
 const MAX_LINES: usize = 500;
 const MAX_TASKS: usize = 50;
@@ -705,6 +708,15 @@ mod tests {
         };
         assert!(input.post(&[], Mode::Drive, None).is_err());
         assert_eq!(*stage.seen.lock().unwrap(), ["aside"], "nothing is typed into Freefall");
+    }
+
+    #[test]
+    fn a_long_task_gets_its_time_and_the_limit_is_said() {
+        use crate::i18n::{Lang, t};
+        let hours = TASK_SECONDS / 3600;
+        assert!((1..=4).contains(&hours), "longer than five minutes, and still a limit");
+        assert!(t(Lang::En, "result.failed.time.text").contains(&format!("after {hours} hour")));
+        assert!(t(Lang::Nl, "result.failed.time.text").contains(&format!("na {hours} uur")));
     }
 
     #[test]

@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use freefall_app_core::brain::{self, BrainManager, BrainStatus};
-use freefall_app_core::bridge::{AppError, Bridge, BridgeConfig, EventSink, MODES, TaskInfo, TaskState};
+use freefall_app_core::bridge::{AppError, Bridge, BridgeConfig, EventSink, MODES, TASK_SECONDS, TaskInfo, TaskState};
 use freefall_app_core::history::History;
 use freefall_app_core::hotkey::HotkeySupport;
 use freefall_app_core::i18n::{self, Lang};
@@ -43,8 +43,6 @@ const PILL: &str = "pill";
 const PILL_SIZE: (f64, f64) = (460.0, 200.0);
 /// How long a finished task's companion and drawings stay before the overlay hides.
 const LINGER: std::time::Duration = std::time::Duration::from_secs(6);
-/// A task may run this long (seconds) before the client gives up.
-const TASK_SECONDS: u64 = 300;
 
 pub(crate) struct App {
     lang: Lang,

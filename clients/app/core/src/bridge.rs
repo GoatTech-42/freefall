@@ -13,7 +13,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use freefall_client_core::backend::{Input, TypedCheck};
 use freefall_client_core::consent;
+use freefall_client_core::plan::PlannedEvent;
+use freefall_client_core::privacy::TargetBinding;
 use freefall_client_core::protocol::Mode;
 use freefall_client_core::runner::{self, Args, UiHooks};
 use freefall_client_core::safety::{UserEvent, UserEventKind};
@@ -83,6 +86,46 @@ pub trait EventSink: Send + Sync + 'static {
     fn said(&self, _text: &str) {}
     /// Esc twice or Stop: anything being spoken must stop.
     fn speech_stop(&self) {}
+    /// Drive is about to use the real pointer and keyboard: this app's own
+    /// windows leave, and the user's app is in front again. An error keeps the
+    /// input from being sent.
+    fn step_aside(&self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// Drive input that never lands in Freefall itself: before every batch the
+/// app's windows step aside, and what would still hit one is not sent.
+struct Aside {
+    inner: Box<dyn Input>,
+    sink: Arc<dyn EventSink>,
+}
+
+impl Input for Aside {
+    fn name(&self) -> &'static str {
+        self.inner.name()
+    }
+    fn take_typed_check(&mut self) -> Option<TypedCheck> {
+        self.inner.take_typed_check()
+    }
+    fn post(
+        &mut self,
+        events: &[PlannedEvent],
+        mode: Mode,
+        target: Option<TargetBinding>,
+    ) -> Result<&'static str, String> {
+        self.sink.step_aside()?;
+        self.inner.post(events, mode, target)
+    }
+    fn held(&self) -> Vec<String> {
+        self.inner.held()
+    }
+    fn release_all(&mut self) -> Result<Vec<String>, String> {
+        self.inner.release_all()
+    }
+    fn let_go(&mut self) -> Result<Vec<String>, String> {
+        self.inner.let_go()
+    }
 }
 
 pub struct NullSink;
@@ -397,7 +440,8 @@ impl Bridge {
         answer.map(|yes| if yes { "\n".to_string() } else { "n\n".to_string() })
     }
 
-    fn name_voice_task(&self, id: u64, title: &str) {
+    /// True when this gave the task its name.
+    fn name_voice_task(&self, id: u64, title: &str) -> bool {
         let named = {
             let mut s = self.shared.lock().unwrap();
             s.tasks
@@ -409,6 +453,7 @@ impl Bridge {
         if named {
             self.emit(id);
         }
+        named
     }
 
     fn emit_overlay(&self) {
@@ -425,6 +470,18 @@ impl Bridge {
         stop: &Arc<AtomicBool>,
     ) -> Result<(), String> {
         let mut prepared = self.factory.build(mode, private)?;
+        if mode == Mode::Drive {
+            prepared.backends.input = Box::new(Aside {
+                inner: prepared.backends.input,
+                sink: self.sink.clone(),
+            });
+            // From the first look at the screen on the user's app is in front.
+            // A spoken request keeps the window until it is heard: the button
+            // held in it is what ends the recording.
+            if text.is_some() {
+                let _ = self.sink.step_aside();
+            }
+        }
         prepared.hooks.user_events = with_stop(prepared.hooks.user_events, stop.clone());
         // The brain this app started proves its token before anything is sent
         // (the client core's owner handshake); any other brain is named unverified.
@@ -479,7 +536,11 @@ impl Bridge {
                     UiEvent::Say { text } => observer.sink.said(text),
                     UiEvent::Stopped => observer.sink.speech_stop(),
                     // A spoken request has no text until the brain has heard it.
-                    UiEvent::Task { title, .. } => observer.name_voice_task(id, title),
+                    UiEvent::Task { title, .. } => {
+                        if observer.name_voice_task(id, title) && mode == Mode::Drive {
+                            let _ = observer.sink.step_aside();
+                        }
+                    }
                     _ => {}
                 }
                 observer.shared.lock().unwrap().overlay.apply(&e);
@@ -581,6 +642,64 @@ mod tests {
         b.set_drive_consent(false);
         assert_eq!(b.ask("do it", "drive", None).unwrap_err().code, "drive_gated");
         assert!(MODES.contains(&Mode::Drive), "still listed for the UI");
+    }
+
+    /// Notes the order of what happens, and may refuse to leave the front.
+    #[derive(Default)]
+    struct Stage {
+        seen: M<Vec<&'static str>>,
+        stays: bool,
+    }
+    impl EventSink for Stage {
+        fn task_changed(&self, _: &TaskInfo) {}
+        fn step_aside(&self) -> Result<(), String> {
+            self.seen.lock().unwrap().push("aside");
+            if self.stays {
+                Err("still in front".into())
+            } else {
+                Ok(())
+            }
+        }
+    }
+    struct Hand(Arc<Stage>);
+    impl Input for Hand {
+        fn name(&self) -> &'static str {
+            "hand"
+        }
+        fn post(&mut self, _: &[PlannedEvent], _: Mode, _: Option<TargetBinding>) -> Result<&'static str, String> {
+            self.0.seen.lock().unwrap().push("input");
+            Ok("hand")
+        }
+        fn held(&self) -> Vec<String> {
+            vec!["shift".into()]
+        }
+        fn let_go(&mut self) -> Result<Vec<String>, String> {
+            Ok(vec!["shift".into()])
+        }
+    }
+
+    #[test]
+    fn drive_input_waits_until_freefall_is_out_of_the_way() {
+        let stage = Arc::new(Stage::default());
+        let mut input = Aside {
+            inner: Box::new(Hand(stage.clone())),
+            sink: stage.clone(),
+        };
+        assert_eq!(input.post(&[], Mode::Drive, None).unwrap(), "hand");
+        assert_eq!(*stage.seen.lock().unwrap(), ["aside", "input"]);
+        assert_eq!((input.name(), input.held().len()), ("hand", 1));
+        assert_eq!(input.let_go().unwrap(), ["shift"], "held input is still let go");
+
+        let stage = Arc::new(Stage {
+            stays: true,
+            ..Default::default()
+        });
+        let mut input = Aside {
+            inner: Box::new(Hand(stage.clone())),
+            sink: stage.clone(),
+        };
+        assert!(input.post(&[], Mode::Drive, None).is_err());
+        assert_eq!(*stage.seen.lock().unwrap(), ["aside"], "nothing is typed into Freefall");
     }
 
     #[test]

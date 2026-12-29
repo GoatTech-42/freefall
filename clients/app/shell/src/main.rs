@@ -25,7 +25,7 @@ use freefall_app_core::keys::KeyStore;
 use freefall_app_core::mic;
 use freefall_app_core::onboarding::Flow;
 use freefall_app_core::os::AppEntry;
-use freefall_app_core::os::{BackendFactory, FakeFactory, OsFactory};
+use freefall_app_core::os::{self, BackendFactory, FakeFactory, OsFactory};
 use freefall_app_core::overlay::OverlayModel;
 use freefall_app_core::settings::{SettingsStore, Speech};
 use freefall_app_core::speech::{self, Voice};
@@ -70,6 +70,8 @@ pub(crate) struct App {
     cancelled: AtomicU64,
     /// One settings change at a time: each one reads, merges and writes.
     pub(crate) changing: Mutex<()>,
+    /// The confirm pill is open, and the window it took the keyboard from.
+    pill: Mutex<Option<Option<isize>>>,
     /// When the popover last lost the focus (a click on the tray icon takes it).
     blurred: Mutex<Option<std::time::Instant>>,
 }
@@ -185,6 +187,21 @@ impl EventSink for Sink {
         self.voice.stop();
     }
 
+    fn step_aside(&self) -> Result<(), String> {
+        let handle = self.app.clone();
+        let left = on_main(&self.app, move || {
+            // First the other app, then the window: only the program in front may choose who follows it.
+            let left = os::give_front_back(None);
+            hide(&handle, POPOVER);
+            left
+        });
+        if left == Some(true) {
+            Ok(())
+        } else {
+            Err("Freefall's own window stayed in front, so nothing was typed or clicked".into())
+        }
+    }
+
     fn overlay_changed(&self, m: &OverlayModel) {
         for label in [OVERLAY, PILL, POPOVER] {
             let _ = self.app.emit_to(label, "overlay-model", m);
@@ -207,6 +224,34 @@ impl EventSink for Sink {
             });
         }
     }
+}
+
+/// Run `f` on the main thread, where window changes are done when it returns.
+/// None: the app is closing, or did not get to it in time.
+fn on_main<T: Send + 'static>(app: &AppHandle, f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.run_on_main_thread(move || {
+        let _ = tx.send(f());
+    })
+    .ok()?;
+    rx.recv_timeout(std::time::Duration::from_secs(3)).ok()
+}
+
+/// Close the confirm pill and give the keyboard back to the window it took it
+/// from. On the main thread.
+fn close_pill(app: &AppHandle) {
+    let from = app.state::<Arc<App>>().pill.lock().unwrap().take();
+    match (from, app.get_webview_window(POPOVER)) {
+        (Some(Some(window)), _) => {
+            os::give_front_back(Some(window));
+        }
+        // The question came while the user was in Freefall's own window.
+        (Some(None), Some(w)) if w.is_visible().unwrap_or(false) => {
+            let _ = w.set_focus();
+        }
+        _ => {}
+    }
+    hide(app, PILL);
 }
 
 fn hide(app: &AppHandle, label: &str) {
@@ -235,6 +280,13 @@ fn apply_overlay_windows(app: &AppHandle, m: &OverlayModel) {
     }
     if let Some(w) = app.get_webview_window(PILL) {
         if m.confirm.is_some() {
+            let opens = {
+                let state = app.state::<Arc<App>>();
+                let mut pill = state.pill.lock().unwrap();
+                let opens = pill.is_none();
+                pill.get_or_insert_with(os::other_in_front);
+                opens
+            };
             // A fixed logical size, bottom centre of the primary monitor.
             let _ = w.set_size(tauri::LogicalSize::new(PILL_SIZE.0, PILL_SIZE.1));
             if let Ok(Some(mon)) = w.primary_monitor() {
@@ -246,9 +298,13 @@ fn apply_overlay_windows(app: &AppHandle, m: &OverlayModel) {
                 let _ = w.set_position(tauri::PhysicalPosition::new(x, y));
             }
             let _ = w.show();
-            let _ = w.set_focus();
+            // Once per question: a later change must not take the keyboard from the user again.
+            if opens {
+                let _ = w.set_focus();
+            }
         } else {
-            let _ = w.hide();
+            let handle = app.clone();
+            on_main(app, move || close_pill(&handle));
         }
     }
 }
@@ -347,7 +403,9 @@ async fn list_apps(app: State<'_, Arc<App>>) -> Result<Vec<AppEntry>, AppError> 
 
 /// The pill's answer. Only an open confirmation takes it.
 #[tauri::command]
-fn confirm_answer(app: State<'_, Arc<App>>, confirm_id: String, approved: bool) {
+fn confirm_answer(handle: AppHandle, app: State<'_, Arc<App>>, confirm_id: String, approved: bool) {
+    // The user's app has the keyboard again before the answer lets anything go on.
+    close_pill(&handle);
     app.bridge.answer_confirm(&confirm_id, approved);
 }
 
@@ -689,6 +747,7 @@ fn main() {
                 foreign_brain: AtomicBool::new(false),
                 cancelled: AtomicU64::new(0),
                 changing: Mutex::new(()),
+                pill: Mutex::new(None),
                 blurred: Mutex::new(None),
             });
             tauri_app.manage(state.clone());

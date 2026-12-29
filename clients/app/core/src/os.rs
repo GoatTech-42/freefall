@@ -182,6 +182,27 @@ impl BackendFactory for OsFactory {
     }
 }
 
+/// The window in front, when it belongs to another program (Windows; None elsewhere).
+pub fn other_in_front() -> Option<isize> {
+    #[cfg(windows)]
+    return freefall_windows::win::front::other();
+    #[cfg(not(windows))]
+    None
+}
+
+/// Give the keyboard back when a window of this app has it: to `window`, else
+/// to the app right behind. False: this app is still in front. Elsewhere the
+/// window manager does it when the window hides.
+pub fn give_front_back(window: Option<isize>) -> bool {
+    #[cfg(windows)]
+    return freefall_windows::win::front::give_back(window);
+    #[cfg(not(windows))]
+    {
+        let _ = window;
+        true
+    }
+}
+
 /// Open a web page in the user's browser. Only https, and only addresses the
 /// app itself holds (the callers pass a provider id, never text from the UI).
 pub fn open_page(url: &'static str) -> Result<(), String> {

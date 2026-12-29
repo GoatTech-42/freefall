@@ -63,13 +63,25 @@ public enum ElementContext {
 
     /// An unnamed control is listed when it has a tooltip or a named
     /// ancestor, so a pixel click on it can still be named for the gate.
-    public static func listsUnnamed(pressable: Bool, help: String, ancestor: String) -> Bool {
-        pressable && !(help.isEmpty && ancestor.isEmpty)
+    /// A text input is always listed, named or not: the body of a new, empty
+    /// note has no title, label, value or placeholder, and with no row for
+    /// it the planner pressed the disabled New Note button for ten turns
+    /// (case notes-002) while keyboard focus sat in that body.
+    public static func listsUnnamed(pressable: Bool, help: String, ancestor: String, textInput: Bool = false) -> Bool {
+        textInput || (pressable && !(help.isEmpty && ancestor.isEmpty))
     }
 
     /// A password field: never read, and nothing under it either.
     public static func isSecure(role: String, subrole: String) -> Bool {
         role == "AXSecureTextField" || subrole == "AXSecureTextField"
+    }
+
+    /// A password field's row as it may leave this Mac: role, frame, table
+    /// number, enabled and layer only. No title, label, placeholder, id,
+    /// value, help, ancestor or dialog text, whatever the reader filled in.
+    public static func textFree(_ info: AXElementInfo) -> AXElementInfo {
+        AXElementInfo(role: "AXSecureTextField", x: info.x, y: info.y, w: info.w, h: info.h, n: info.n,
+                      enabled: info.enabled, layer: info.layer)
     }
 
     /// A dialog's title and the text in it (static texts, a bounded walk,

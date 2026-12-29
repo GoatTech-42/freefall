@@ -167,6 +167,8 @@ fn client_payloads_fit_the_spec() {
                 after_cmd: Some("c_1".into()),
                 bundle: None,
             }),
+            frames_held: Some("the window is minimized or on another desktop".into()),
+            frames_held_since: Some(3.5),
         },
     );
     let me = TargetBinding { pid: 1, start_time: 2 };
@@ -192,6 +194,8 @@ fn client_payloads_fit_the_spec() {
             table: "t1".into(),
             frame_seq: 1,
             frame: [10, 10],
+            app: Some("Notes".into()),
+            covered: Some(vec![1]),
             elements: Some(els.clone()),
             truncated: Some(true),
             unchanged: None,
@@ -199,6 +203,7 @@ fn client_payloads_fit_the_spec() {
                 n: None,
                 ..els[0].clone()
             }]),
+            read_t: Some(3.5),
         },
     );
     keys_fit(
@@ -206,8 +211,9 @@ fn client_payloads_fit_the_spec() {
         "AXResult",
         &AxResult {
             query_id: "q".into(),
-            app: None,
+            app: Some("FixtureApp".into()),
             elements: els,
+            windows: Some(vec![[0, 0, 10, 10]]),
             frame: Some([10, 10]),
         },
     );

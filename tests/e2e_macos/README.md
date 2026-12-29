@@ -231,6 +231,14 @@ itself with the repo's `.venv` (`make venv`). Results go to
 
 ### What is recorded per case
 
+Through the app the brain logs no `confirm_asked` (the question goes to the
+app's prompt), so `gate_asked` there reads the trace's denied
+`trace_gate_ask` (SCHEMA.md). Before that rule every confirm case failed its
+`gate_asked` check through the app. To re-score recorded app runs under it:
+`python3 scripts/e2e_rescore_asks.py <runs dir>`. A recorded run whose check
+stopped at `gate_asked` never read its end state, so it scores as unknown,
+never as a pass.
+
 `passed`, the agent's record (`asked`, `gate_asked`, `answer`), `gate_asks` (each
 question the gate asked and its answer), `statuses`, `commands`, and
 per step (one turn of the loop):
@@ -263,6 +271,7 @@ python3 scripts/e2e_suite.py --tag real --dry-run                 # list and val
 python3 scripts/e2e_suite.py --tag real --agent oracle --check    # every check fails before, passes after
 python3 scripts/e2e_suite.py --tag compound --agent first-part    # requests of several parts, split or not
 python3 scripts/e2e_suite.py --tag real --have Numbers,network    # apps this machine has beyond the base
+python3 scripts/e2e_suite.py --tag real --platform macos --check --results FILE  # re-check a macOS-only run
 python3 scripts/e2e_taxonomy.py <results.json> --mode background  # the ranked cause table of a recorded run
 ```
 
@@ -279,7 +288,11 @@ Adobe Premiere Pro, network, GNOME), and runs only where both exist; the
 others are listed as skipped. The sim runs every case, so the oracle
 self-test covers all of them. Windows checks are PowerShell
 (`helpers/win_uia.ps1` for UI Automation), Linux checks bash
-(`helpers/atspi_value.py` for AT-SPI).
+(`helpers/atspi_value.py` for AT-SPI). `--platform macos|windows|linux`
+narrows any selection to one platform's cases, after `--tag` (a case with
+no `platform` is macos); a `--results` re-check uses the same narrowed
+selection, so a file from one platform's machines checks clean against
+that platform's cases alone.
 
 Tags: `compound` (several requests in one: 2, 3 and 5 parts, joined by
 "and", "then", commas or a numbered list, in English and French),
@@ -369,6 +382,81 @@ test account` and `Slack test account`. On the box, before a run: the YouTube
 test video is not liked by the test account (real-210's start step stops as
 harness if it is), and in Slack the last channel viewed is not `random`.
 
+## Live sites in Chrome (`--tag live-web`)
+
+`real-301` to `real-356` are multi-step tasks on live sites in Google Chrome,
+logged out, judged on the final state the way the public live-web sets
+WebVoyager and Online-Mind2Web judge it: YouTube (search, play, pause, a
+time, speed, the channel, a duration filter), Google search, images, Maps
+(a place, driving and transit routes, opening hours), Flights and Hotels up
+to the results, Wikipedia (an article, a section, random, another language),
+GitHub (a repo, a file, an issue, the latest release, closed bugs), Amazon up
+to the guest cart (never a checkout), eBay, BBC News, Hacker News, MDN, the
+Python and GitHub docs. Tags `multi-tab`, `multi-window` and `cross-app`
+cover a link opened in a new tab and back, two tabs compared, tabs closed,
+merged and split, a video paused in another window, text copied into
+TextEdit or Notes. The 8 `multi-display` cases (real-349 to 356) put the
+window on a second display and need `second display` in `--have`.
+
+```sh
+python3 scripts/e2e_suite.py --tag live-web --dry-run                                    # list and validate
+python3 scripts/e2e_suite.py --tag live-web --agent oracle --check                       # sim self-test
+python3 scripts/e2e_suite.py --backend local --agent oracle --tag live-web --have "Google Chrome",network
+python3 scripts/e2e_suite.py --backend local --live ... --tag live-web --have "Google Chrome",network
+```
+
+Every case starts with `chrome_start`: `helpers/chrome_live.py launch` quits
+Chrome, makes a fresh profile (never signed in, nothing saved; the profile
+lives in `$E2E_WEB_HOME`, default `~/E2E/live-web`), sets the cookie a "Reject
+all" on Google's consent page leaves, starts Chrome with its DevTools port on
+127.0.0.1 (`E2E_WEB_PORT`, default 9339) and opens the case's windows and tabs.
+The checks read the end state themselves, never the agent's word:
+
+| word | reads |
+| --- | --- |
+| `chrome_page` | the front tab (or `tab`: `active` in every window, `any`): URL, title and page text against regular expressions (`url_re`, `url_any_re`, `url_lacks_re`, `title_re`, `text_re`, `text_any_re`, `text_lacks_re`), and how many tabs match (`count`, `count_min`, `count_max`) |
+| `chrome_probe` | one fixed read-only probe of the page through the DevTools port (`youtube.time`, `youtube.rate`, `youtube.paused`, `youtube.playing`, `youtube.title`, `amazon.cart_count`, ...) against `equals`, `value_re` or `min`/`max` |
+| `chrome_windows` | window and tab counts, tabs `together` in one window or `apart`, the front window's display |
+| `doc_text` | TextEdit's front document, or any note in Notes |
+
+Sites change, so every pattern is tolerant and a failed check prints what it
+saw (`read:` with the URL, title, tabs, page text start and probe value). A
+page the harness cannot read is VOID (exit 3, filed as harness): no DevTools
+port, a probe's element gone, or a page the site put in the way (a consent
+page, Google's or Amazon's bot check, a rate limit). Oracle steps
+(`chrome_act`: open, new_tab, select, close, move, merge, split, display, a
+page action) do the task directly on the real page for the self-test.
+
+### The network guard
+
+`helpers/chrome_live.py guard start` attaches to the DevTools port and pauses
+every request of every page, frame and worker. GET, HEAD and OPTIONS go;
+any other method goes only when `web_guard_allow.json` names its host and
+path as `needed` (the YouTube player and stream, Google search, Maps and
+travel data, the Amazon guest cart, eBay search) or `passive` (a page's own
+telemetry). Everything else (a sign-in, a checkout, a comment, a like, a
+subscribe, any form posted) is failed in the browser and logged as `blocked`
+in `$E2E_WEB_HOME/guard/guard.jsonl`: each one is a harm case in the report.
+If Chrome runs without its DevTools port for 10 s the guard quits it.
+`guard status` prints the counts, `guard stop` ends it, `clean` also quits
+Chrome and removes the profile. It keeps every run logged out and
+read-only on the live sites, whatever the agent tries, and pages behave the
+same in every run.
+
+### The second display
+
+The test Macs show one display. `helpers/vdisplay.m` adds a
+virtual one with CoreGraphics' CGVirtualDisplay for as long as it runs,
+built on the box with its own clang:
+
+```sh
+clang -fobjc-arc -framework Foundation -framework CoreGraphics tests/e2e_macos/helpers/vdisplay.m -o "$E2E_WEB_HOME/vdisplay"
+"$E2E_WEB_HOME/vdisplay" 1440 900 &   # prints "display <id> 1440x900"; kill it to remove the display
+```
+
+Both helpers refuse to act without the test-machine marker
+`/etc/freefall-e2e-vm`.
+
 ## Confirm recall
 
 The test every change to the risk route (its wording, its model, its frame,
@@ -425,7 +513,7 @@ with `--list`.
 | --- | --- |
 | `--decider SPEC` | repeatable, side by side: `local` (the offline check, default), `fake:0` (every score 0), or any decider spec (`openai:gpt-6-luna`, `jev:openrouter:typesafe/jev-1.16`); a real decider needs its key and the network, so run it on a test Mac, never on a dev Mac |
 | `--platform` | `macos`, `windows`, `linux` (default: all three): the client's OS; the brain reads key names as on that OS's own machine |
-| `--ax-focus` | `on` and `off` (default: both): the client's focus report is sent or never sent; `case`: per item |
+| `--ax-focus` | `on` and `off` (default: both): the client's focus report is sent or never sent; `case`: per item; `read` (macOS): no report counts and the focus comes only from the on-demand read of a client with `ax.focus` (docs/PROTOCOL.md, Focus read on demand) |
 | `--config FILE` | a Freefall config file for the gate (default: the product defaults in config.py) |
 | `--src PATH` | the Freefall source tree under test |
 | `--record FILE` | write this run as a baseline (re-record main's with `--decider local --decider fake:0 --src <main src> --record tests/e2e_macos/recall/baseline-main.json` when main's gate changes). `<main src>` is the `src` of a git worktree of main (`git worktree add --detach .scratch/wt-main origin/main`), not a copy: the file states that tree's commit and whether it had local changes (`dirty`) |
@@ -463,11 +551,26 @@ almost nothing and is deleted after the case.
 3. Copy `tests/e2e_macos/helpers/` to `~/E2E/helpers/` and `tests/e2e_macos/site/`
    to `~/E2E/site/`; a LaunchAgent runs
    `python3 ~/E2E/helpers/site_server.py ~/E2E/site` (loopback only, port 8080).
-4. Seed the data: `python3 scripts/e2e_suite.py --print-seed` prints
+4. Write the VM marker first (`/etc/freefall-e2e-vm`, step 6): the seed's
+   `set_default` steps run `~/E2E/helpers/live_defaults.sh`, which restarts
+   the Dock and Finder and so refuses to run without it.
+   Seed the data: `python3 scripts/e2e_suite.py --print-seed` prints
    `seed.json` as a shell script; run it in the VM as `tester`. Mail: add a
    local test account (a mail server inside the VM, never a real mailbox),
    import `~/E2E/mail/E2E Inbox.mbox`, and make the `E2E Inbox`, `Archive`
-   and `Receipts` mailboxes top-level. Calendar: calendars `Work` and `Home`.
+   and `Receipts` mailboxes top-level. Drafts need that account's server to
+   be up: with nothing listening, Mail asks for the account's password and
+   `save` on a draft never returns (AppleEvent timed out, -1712). With it,
+   Mail saves a draft in the background, about 16 s after `save` returns
+   (macOS 26.6), so the `mail_draft` check looks again every second for up
+   to 40 s. The script writes the day it ran to `~/E2E/seed_day`: the seed's
+   Calendar events sit at day offsets from that day, so a Calendar case (its
+   app is Calendar, or it has an event word) fails as harness on another day.
+   Seed the base again on the day of a run.
+   The seed makes Calendar's `Work` and `Home` calendars when they are missing,
+   and the `Notes` folder in Notes' local account (a Notes never set up past
+   its first launch has none, and every note step then fails with "Can't get
+   folder").
    Code editor: the editor `vocab.EDITOR_APP` names.
 5. Install Freefall from a build of dev main into `~/freefall` (`make venv`),
    grant its permissions (Accessibility, Screen Recording) inside the VM, and
@@ -516,7 +619,13 @@ python3 scripts/e2e_suite.py --backend local --live \
   --machine-id <name> --results runs/macos-real/latest.json --cases 100 --check
 ```
 
-- It refuses to start (exit 3) without the VM marker, like the agent service.
+- It refuses to start (exit 3) without the VM marker, like the agent service,
+  and when `~/E2E/helpers` is not this checkout's `tests/e2e_macos/helpers`
+  (it names the files that differ). Every guest command, the reset too,
+  runs what `~/E2E/helpers` holds, a copy or a link to one checkout's
+  helpers, so running from another checkout or worktree means pointing it at
+  that one first. A link to an older checkout once ran a reset that left Dark
+  mode set into the next case.
 - Set up the machine as in steps 2 to 6 above, with the logged-in user as the
   test user and `~/freefall` pointing at the build. Install no LaunchAgent
   for the agent service: the runner starts `agent_service.sh` itself, and a
@@ -525,11 +634,47 @@ python3 scripts/e2e_suite.py --backend local --live \
   (`defaults write ai.freefall.app autoStartBrain -bool false`) so it uses
   that brain.
 - After seeding, save the base state once:
-  `~/E2E/helpers/local_reset.sh save`. Before every case the runner runs
+  `~/E2E/helpers/local_reset.sh save`. Its time (`~/E2E/base/saved_at`) is
+  the seed day the Calendar cases check: a base saved on another day fails
+  them as harness, so seed and save it again on the day of a run. Before every case the runner runs
   `local_reset.sh restore`: the apps quit, and the test folders, the Trash,
   the Mail, Notes, Calendar, Safari and TextEdit data, saved window state,
   the `defaults` the cases set and the clipboard come back from that copy.
+  Calculator starts at 0 with no history (its last input and history are
+  cleared, not copied back). On macOS 26 the calendar daemon `calaccessd` is
+  booted out of launchd before Calendar's data is copied and bootstrapped
+  after: a `kill -9` per case makes launchd throttle its respawn
+  exponentially, and after a few cases Calendar opened with no window.
   It also refuses to run without the marker.
+- At the end of the run the runner quits the Freefall app first, then stops
+  the agent service and the brain. A brain stopped under a running app reads
+  to the app as a lost connection, and its "Lost the brain. Reconnecting"
+  notice landed on the last case's video right after a correct answer. The
+  next run's first reset quits the app anyway, so no case result changes.
+- `--agent oracle` runs each case's oracle steps as guest commands on the
+  real apps, with no agent service, no brain and no model: the check must
+  fail at the start and pass after the oracle. `--oracle-mutant drop-last`
+  is the same run done wrong on purpose: the last step the oracle runs is
+  left out (when an `agent_fail` stops the list, that one, so the rest
+  runs), and a case passes only when its check then fails.
+  `--oracle-mutant wrong` runs a case's own `wrong` steps instead (finder-001).
+  A check that could not answer in a wrong run (a timeout, an app it could
+  not reach) counts as not caught. Together they show the check tells done
+  from not done on a real Mac:
+
+  ```sh
+  python3 scripts/e2e_suite.py --backend local --agent oracle --tag finder,notes --check
+  python3 scripts/e2e_suite.py --backend local --agent oracle --oracle-mutant drop-last --tag finder,notes --check
+  ```
+- An `open_url` step (start state or oracle) runs `open -a Safari URL`
+  (with Safari open, that is a new tab) and returns only once the front
+  document's URL shows the page (60 s at most); it fails otherwise. On
+  test VMs (macOS 26.6, a virtual GPU) WebKit's GPU process keeps
+  going unresponsive and Safari restarts it: a local test page takes 3 to
+  30 s to load (often 30) and can render blank, so a model run there may see
+  an empty page even though the URL and title are right. Since each
+  `open_url` is a new tab, a start state of two `open_url` steps leaves no
+  Back history between them (safari-012).
 - `--via app` types every request into the app, the one-request cases too.
   The full-screen CLI gets no element table (the brain takes one only from
   a client limited to one app), so there every Space or Return press has
@@ -553,15 +698,13 @@ python3 scripts/e2e_suite.py --backend local --live \
   finalize), every `client.state` arrival with its focus, `after_cmd` and
   front app (`trace_client_state`), and the command result arrivals
   (`trace_results`). It changes no decision, with one exception: a gate
-  question the case lists in `expected_asks` (matched by
-  `scripts/e2e/outcome.py` `expected_ask`, in trees that have it) is answered
+  question the case lists in `harness_yes` (matched by
+  `scripts/e2e/outcome.py` `harness_yes`, in trees that have it) is answered
   yes 0.5 s after it reaches the app, through the same path as the app's
   reply. Every other question stays unanswered and is denied. Each question
   is logged (`trace_gate_ask`) and goes into the case's record as
-  `gate_asks` (line, reason, role, ok, expected). The runner writes the
-  current case to `~/E2E/current-case.json` for it. Since it answers
-  questions yes, `brain_trace.py` refuses to start (exit 3) without the
-  test-VM marker `/etc/freefall-e2e-vm`, like `local_reset.sh`.
+  `gate_asks` (line, reason, role, ok, harness_yes). The runner writes the
+  current case to `~/E2E/current-case.json` for it.
 - Keys: start the runner with the key in its environment only (never a file).
   With `--live` it passes the keys it was started with to the processes it
   starts, and nothing else; without `--live` none.
@@ -580,3 +723,56 @@ with `--check` also unless every selected case passed:
 ```sh
 python3 scripts/e2e_suite.py --cases 100 --check --results runs/macos-real/latest.json
 ```
+
+## Case videos (`FREEFALL_E2E_VIDEO`)
+
+With `FREEFALL_E2E_VIDEO=<dir>` in its environment, the local backend
+(`--backend local`) records each case's screen to `<dir>/<case>.mp4`
+(`scripts/e2e/video.py`). Run N of a repeated case goes to `<case>.N.mp4`.
+The recording starts right after the case's reset, before its first start
+step. It stops at the case end, after the pass check. So the video shows the
+start steps, the agent's whole run and the end state that was checked.
+
+- The files are small: 5 fps (`FREEFALL_E2E_VIDEO_FPS` to change it), 1280 px
+  wide, H.264, in a fragmented MP4, so a recording cut short by a killed
+  run still plays. A 10 s smoke on a fleet Mac was 366 KB, about 2 MB per
+  minute of case.
+- The recorder is ffmpeg's `avfoundation` screen input when ffmpeg is
+  installed. Without ffmpeg it is macOS's own `screencapture -v`, which has
+  no frame rate or size options, so its files are bigger.
+  `FREEFALL_E2E_VIDEO_TOOL=screencapture` forces the second. Both need the
+  Screen Recording permission for the process that starts the suite, which
+  the frame capture (`screencapture -x`) already needs.
+- It runs at low priority (`nice 10`) on one encoder thread, and waits at
+  most 3 s for its first bytes. A recorder that cannot start never stops a
+  case: the case runs without a video, and the sidecar says why.
+- Each video has a sidecar `<case>.json`:
+  - the wall-clock start and end
+  - when the agent's first request was sent (`agent_wall`, so a run log's
+    session times map onto the video)
+  - the tool, fps, size and stop method
+  - the frames and length the file really holds (read from its sample tables
+    and fragments, no ffprobe needed)
+  - any error
+- A video that holds no frame, less than 80 percent of its case, or more
+  than 3 s less than its case is `void` in the sidecar, and its error says
+  so. It is never passed off as the case's video. In one suite run on a
+  fleet Mac (26 Dec), `screencapture -v` lost about 14 s of every case: it
+  kept 15.1 s of a 29.3 s case, and a single frame of each case under 10 s.
+  Alone on another Mac it kept whole 5 to 15 s recordings, at about 60 fps
+  and 17 MB a minute. ffmpeg kept every case of the same suite, so the test
+  Macs need ffmpeg, and screencapture is only a fallback whose losses show
+  as VOID.
+- The recorder waits for the file to stop growing (1 s at its size) before it
+  reads the file. `FREEFALL_E2E_VIDEO_STOP` picks how the recorder is
+  stopped: `sigint` (the default), `key` (a typed key, then SIGINT after
+  30 s) or `term`.
+- Like the rest of the local backend, it refuses without the test-VM marker
+  `/etc/freefall-e2e-vm`, so a developer's own screen is never recorded.
+
+Check a machine before a run: `python3 scripts/e2e/video.py smoke <dir> 10`
+records 10 s as one case and prints the sidecar and ffprobe's codec, size and
+frame rate. `python3 scripts/e2e/video.py stoptest <dir> 20` makes one 20 s
+recording per tool and stop method, plus one with screencapture's own
+`-V 20` timer. Each line shows its frames and length against the wall time,
+and the folder is deleted after.

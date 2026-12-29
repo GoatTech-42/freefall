@@ -64,6 +64,13 @@ struct ModeSegments: View {
     }
 }
 
+extension AppState {
+    /// The mode pickers' binding: a change there is the user's pick (chooseMode).
+    var modePick: Binding<InputMode> {
+        Binding(get: { self.mode }, set: { self.chooseMode($0) })
+    }
+}
+
 extension InputMode {
     var title: String {
         switch self {
@@ -127,7 +134,7 @@ struct PrimaryButton: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .font(.system(size: 12.5, weight: .semibold))
-            .foregroundStyle(.white)
+            .foregroundStyle(.black)
             .padding(.horizontal, 12)
             .frame(height: 28)
             .background(RoundedRectangle(cornerRadius: Theme.Radius.button)

@@ -47,6 +47,18 @@ ApplicationFrameHost, which draws every Store app's frame:
 matches, the error lists the visible windows it considered (title, executable
 file name, and why each did not count); titles can name your files, so edit
 them before sharing that list.
+In Background (and Drive), a few apps are opened first when they are not
+running: `notepad`, `CalculatorApp` (Calculator; on Windows Server calc.exe
+starts the classic `win32calc`, which is bound instead), `SystemSettings` (Settings)
+and `explorer` (File Explorer, which runs as the desktop and taskbar, so it
+counts as open only with a folder window). Each is started from the Windows
+folder by its full path, never from PATH or the current folder, without the
+model keys in its environment; the client prints "<app> was not open, so
+Freefall opened it to share it" and waits up to 20 s for its window. Dry run
+and Guide never start anything, and any other app still has to be running.
+A later `open` line that names the shared app (by its executable or its
+everyday name, `open "Calculator"` for `CalculatorApp`) answers
+`already-open` while that process runs, instead of a refusal.
 Esc twice stops everything.
 
 Command results and replies go to stdout. The exit status is 0 when the task
@@ -90,7 +102,7 @@ checkout, set `FREEFALL_PYTHON` to a Python with the brain installed
 |---|---|---|
 | Process identity, window list | `OpenProcess` + `GetProcessTimes` (exited processes refused), `EnumWindows`, `IsWindowVisible`, `IsIconic`, `DWMWA_CLOAKED`, `DWMWA_EXTENDED_FRAME_BOUNDS` | `winlist.rs` |
 | Capture, full screen | Windows.Graphics.Capture monitor item, D3D11 staging readback, WIC JPEG | `frame.rs` (crop, fit the longer edge to 1920) |
-| Capture, Private mode | one capture item per top-level window of the target, composited on black; no window or a failed window capture means no frame; `Frame.owner` is the target | `frame.rs` (composite), `winlist.rs` (paint order) |
+| Capture, Private mode | one capture item per top-level window of the target, composited on black; no window or a failed window capture means no frame; `Frame.owner` is the target; a window that grows past its capture gets a new one at the new size, started after the old one is closed (Windows 10 sends nothing to a second capture of the same window); until the new one sends its first frame the old cut-off picture is not used: if it does not start or sends nothing in 2 s, the grab fails and the next one opens a fresh capture | `frame.rs` (composite), `winlist.rs` (paint order) |
 | Accessibility | `IUIAutomation`, `ElementFromHandleBuildCache` on the target's windows, one cache request (control view, subtree) | `uia.rs` (`to_ax`, rect mapping, re-locating an element) |
 | Password manager windows (desktop apps) | The visible part blacked out of every frame before JPEG, full screen and Private mode: windows whose app image (QueryFullProcessImageNameW) is 1Password, Bitwarden, KeePassXC, KeePass, Dashlane, LastPass, Proton Pass or CredentialUIBroker, and Explorer's window titled exactly "Credential Manager"; a window above covers it unless it is layered, click-through (WS_EX_LAYERED, WS_EX_TRANSPARENT) or left out of capture (GetWindowDisplayAffinity); the list is read before and after each grab; `--show-password-managers` turns it off | `winlist.rs` (`password_manager_rects`), `win/capture.rs` |
 | Secure fields | `IsPassword` cached; the value is never in the cache request and is read afterwards for plain fields only, never for a password field or under one; a password field is never acted on by element | `uia.rs` (`reads_value`, `plan_act`) |
@@ -159,17 +171,22 @@ particular apps, Windows versions and display configurations.
 `packaging/build-msi.ps1` builds `Freefall-<version>-x64.msi` (WiX 5, pinned):
 the release client in `bin\` (added to PATH), the python.org Windows
 embeddable Python in `brain\python\` (version and SHA-256 pinned in the
-script), the brain and its dependencies next to it, `freefall-brain.cmd`
-to start it on loopback, and `freefall.cmd`, the Start menu entry. Only
-`bin\` goes on PATH, so `bin\freefall-brain.cmd` runs the brain launcher one
-folder up: `freefall-brain.cmd` (arguments pass through, e.g. `--port 8799`)
-and `freefall-windows` both work by name in a new terminal (public #1105).
+script), the brain and its dependencies next to it, and `freefall.cmd`, the Start
+menu entry. `bin\` (on PATH) also holds `freefall-brain`, which starts the
+brain on loopback (arguments pass through, e.g. `--port 8799`), and
+`freefall`, its command line (`freefall doctor`): pip's console-script
+launchers (`freefall-brain.exe`, `freefall.exe`, written by
+`packaging/make_launcher.py` with the pip pinned in
+`packaging/build-pip-lock.txt`), pointed at the bundled Python. They hand the
+arguments on as typed, so cmd.exe never parses them a second time (public
+#2555: a `.cmd` with `%*` ran whatever followed an unquoted `&`). All three
+work by name in a new terminal (public #1105).
 
 - **Started by hand.** `freefall-windows` run from a terminal, without
   `--fake`, starts the bundled brain itself when nothing listens at `--brain`
   (public #1213: it used to stop at "connection refused"). It finds the brain
   one folder above its own `bin\` (`brain\python\python.exe`), runs it the
-  way `freefall-brain.cmd` does on the `--brain` port, waits up to a minute
+  way `freefall-brain` does on the `--brain` port, waits up to a minute
   for it to listen, prints its notes (a missing model key, for one), and
   stops it when the run ends; the brain also exits when the client's pipe to
   it closes. If the brain exits before it listens, never listens, or dies
@@ -177,6 +194,17 @@ and `freefall-windows` both work by name in a new terminal (public #1105).
   line each. `--fake` never starts one (it is the Start menu entry's check),
   and a client outside an install adds how to start a brain to "cannot reach
   the brain".
+
+- **A key set after the brain started.** Windows gives a variable set in
+  Settings or with `setx` only to programs started after it, so a brain that
+  was already running kept saying the key was missing. Before it reports a
+  model key missing, the brain now reads that key's variable (and no other)
+  from the user's and the system's environment variables in the registry,
+  takes it, and prints a `note:` naming the variable, never its value. A key
+  set only in one terminal (`$env:NAME = ...`) never reaches a brain started
+  elsewhere: the client then prints that this terminal has the key and the
+  brain does not, and to close the "Freefall brain" window and start
+  Freefall again, instead of asking to set the key a second time.
 
 - **The brain proves it is ours.** A brain the client or the Start menu entry
   starts gets a fresh 32-byte owner token in `FREEFALL_OWNER_TOKEN` (the
@@ -189,7 +217,7 @@ and `freefall-windows` both work by name in a new terminal (public #1105).
   verified" before any frame. The token never crosses the socket. If another
   program (not a Freefall brain) holds the asked port, the client starts its
   brain on the next free one, up to 10 ports on. A brain started by hand
-  (`freefall-brain.cmd`, no token) is used as it is, and the run prints
+  (`freefall-brain`, no token) is used as it is, and the run prints
   "brain not verified: this launch did not start the brain".
 
 - **A second launch.** A brain started with a token serves only the
@@ -206,8 +234,9 @@ and `freefall-windows` both work by name in a new terminal (public #1105).
   starts keeps the keys set in the shell (that is where the planner's key
   lives on Windows), but runs with `serve --only-named-hosted`: the safety
   check and speech-to-text use a hosted model only when you named one
-  (`decider` / `stt` in the brain's config file, `FREEFALL_DECIDER` /
-  `FREEFALL_STT`, or `--decider` / `--stt` to `freefall-brain.cmd`).
+  (`decider` / `stt` in the brain's config file,
+  `%USERPROFILE%\.config\freefall\config.toml`, `FREEFALL_DECIDER` /
+  `FREEFALL_STT`, or `--decider` / `--stt` to `freefall-brain`).
   Otherwise the safety check is the offline `local` checker and push to talk
   is off, even with `OPENAI_API_KEY` set, and the brain prints a `note:`
   saying so (public #1250). Every run then prints which hosted services the
@@ -216,7 +245,7 @@ and `freefall-windows` both work by name in a new terminal (public #1105).
   Anthropic (planner)`. A self-hosted server is named when its
   `FREEFALL_<VENDOR>_BASE_URL` in this shell is not loopback; an
   OpenAI-compatible server without one is named as "set in the brain's
-  config". `freefall-brain.cmd` run by hand does not add the flag.
+  config". `freefall-brain` run by hand does not add the flag.
 
 - **What a user sees.** The installer shows the license, its progress and a
   last page that says where Freefall was installed and that it is in the
@@ -224,17 +253,17 @@ and `freefall-windows` both work by name in a new terminal (public #1105).
   entry "Freefall" (all users) runs `freefall.cmd`. It first says that the
   Windows preview plans each task and shows what it would do, and does not
   click or type yet. It starts the brain in its own minimized window through
-  `freefall-brain.cmd`, unless a brain already answers. It waits up to a
+  `freefall-brain`, unless a brain already answers. It waits up to a
   minute for the connection check to pass (`freefall-windows --fake` with no
   task: fake backends, so the check installs no input hooks and captures no
   screen), then asks for tasks and runs each one with `freefall-windows` in
-  dry-run. `cmd.exe` runs both launchers, so no new program ships for them;
-  the build writes them with CRLF line ends. Apps and features lists Freefall
+  dry-run. `cmd.exe` runs it, so no new program ships for it; the build
+  writes it with CRLF line ends. Apps and features lists Freefall
   with links to the project and its issues, and removes it.
 - **Package check.** Before installing anything, the `msi` CI job and the
   release job run `scripts/ci/check_msi.py tables` on the built MSI. It reads
-  the MSI's own database and fails unless it ships `freefall.cmd`, both
-  `freefall-brain.cmd` copies, the client, the brain's `python.exe` and
+  the MSI's own database and fails unless it ships `freefall.cmd`,
+  `bin\freefall.exe`, `bin\freefall-brain.exe`, the client, the brain's `python.exe` and
   `LICENSE.txt`, the Start menu entry running `freefall.cmd`, the PATH entry,
   the setup pages and the upgrade code. The v0.2.0 MSI had no launchers, no
   Start menu entry and no setup pages (public #1440, #1462). The same script
@@ -248,8 +277,12 @@ and `freefall-windows` both work by name in a new terminal (public #1105).
   MSI silently and checks the Apps and features entry (name, version,
   publisher, uninstall command), the Start menu entry and its target, the
   installed files, that the installed brain imports, and, with the PATH a
-  new terminal gets, that `freefall-brain.cmd` and `freefall-windows` are
-  found by name and the brain starts by name. Then it uninstalls
+  new terminal gets, that `freefall`, `freefall-brain` and `freefall-windows`
+  are found by name and the brain starts by name, and that an argument such as
+  `a&echo PWNED` reaches `freefall` and `freefall-brain` whole from cmd.exe,
+  PowerShell and a program's argument list, with nothing else run. The
+  build checks that both launchers are the pinned pip's `t64.exe`
+  (`check_msi.py launchers`). Then it uninstalls
   and checks that the entry, the Start menu entry and the folder are gone.
 
 - **Signed Python.** Windows Smart App Control, which runs only signed or
@@ -290,7 +323,7 @@ and `freefall-windows` both work by name in a new terminal (public #1105).
   wheels (cffi, cryptography, msgpack, pillow, pydantic-core, pywin32,
   rpds-py, websockets). The build prints them; Smart App Control judges those
   by reputation.
-- **Isolated brain:** `freefall-brain.cmd` runs `python.exe -I -B`, so user
+- **Isolated brain:** `freefall-brain` runs `python.exe -I -B`, so user
   site-packages, `PYTHONPATH` and `PYTHONUSERBASE` cannot load code into it.
 - **No build-machine paths:** the client is built with `--remap-path-prefix`
   for the checkout and the cargo home, pip installs with `--no-compile`,

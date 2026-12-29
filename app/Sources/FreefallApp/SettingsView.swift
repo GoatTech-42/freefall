@@ -71,7 +71,7 @@ struct SettingsView: View {
         Form {
             Section(header: FormHeader("Behaviour")) {
                 LabeledContent("Input mode") {
-                    ModeSegments(mode: $state.mode, driveAllowed: state.driveConsent).frame(width: 320)
+                    ModeSegments(mode: state.modePick, driveAllowed: state.driveConsent).frame(width: 320)
                 }
                 VStack(alignment: .leading, spacing: 2) {
                     HStack {
@@ -186,11 +186,7 @@ struct SettingsView: View {
             }
             LabeledContent("Provider and model") {
                 HStack {
-                    Picker("", selection: Binding(get: { state.provider }, set: { name in
-                        state.provider = name
-                        state.model = ModelChoice.preselectedModel(provider: name)
-                        state.brainSettingsChanged()
-                    })) {
+                    Picker("", selection: Binding(get: { state.provider }, set: { state.chooseModel($0) })) {
                         ForEach(BrainLaunch.providers, id: \.name) { Text($0.name).tag($0.name) }
                     }.labelsHidden().frame(width: 110)
                     TextField("", text: $state.model).font(T.mono).textFieldStyle(.roundedBorder).frame(width: 130)
@@ -268,7 +264,7 @@ struct SettingsView: View {
                 }
                 Text(state.sendingText + ".").font(T.callout).foregroundStyle(P.ink2)
                 Text(state.captureMode == .screen
-                     ? "Every window on the display you are using streams to the model while Freefall runs, plus your voice and the text of the app you are using."
+                     ? "Every window on the display you are using streams to the model while Freefall runs, plus the text and controls of the app you ask Freefall to use, even when another window covers it, and your voice."
                      : "Only that app's windows are sent; everything else is blacked out, and Freefall reads and acts in that app only.")
                     .font(T.callout).foregroundStyle(P.ink2)
                 if state.companion.memoryEnabled {
@@ -284,7 +280,7 @@ struct SettingsView: View {
                 Toggle("Let the model see Freefall", isOn: $state.letModelSeeFreefall)
                 Text("Off: the buddy, pills and popover are hidden from screen capture.").font(T.callout).foregroundStyle(P.ink2)
                 Toggle("Hide password managers", isOn: $state.hidePasswordManagers)
-                Text("On: the visible part of 1Password, Bitwarden, KeePassXC, Dashlane, LastPass, Proton Pass, Keychain Access, Passwords and password prompt windows is black in every frame. Browser extension popups are not covered.")
+                Text("On: the visible part of 1Password, Bitwarden, KeePassXC, KeePassium, Strongbox, MacPass, Dashlane, LastPass, Proton Pass, Keychain Access, Passwords and password prompt windows is black in every frame. Browser extension popups are not covered.")
                     .font(T.callout).foregroundStyle(P.ink2)
             }
             memorySection

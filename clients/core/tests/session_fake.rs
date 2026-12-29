@@ -7,7 +7,7 @@ use freefall_client_core::backend::{AxAction, Input};
 use freefall_client_core::fakes::{self, FakeHandles};
 use freefall_client_core::media;
 use freefall_client_core::plan::PlannedEvent;
-use freefall_client_core::privacy::{self, AxNode, CaptureScope, TargetBinding};
+use freefall_client_core::privacy::{self, AxNode, CaptureScope, TargetBinding, WindowInfo};
 use freefall_client_core::protocol::*;
 use freefall_client_core::safety::{ConfirmPolicy, Decision, UserEvent, UserEventKind};
 use freefall_client_core::transport::{Incoming, MemTransport, Transport, mem_pair};
@@ -48,6 +48,20 @@ impl Brain {
     }
     fn idle(&mut self) -> bool {
         self.0.recv(Duration::from_millis(20)).unwrap().is_none()
+    }
+    /// The next event within `wait`, decoded as [`Brain::next`] does.
+    fn within(&mut self, wait: Duration) -> Option<(String, Value)> {
+        Some(match self.0.recv(wait).unwrap()? {
+            Incoming::Text(t) => {
+                let v: Value = serde_json::from_str(&t).unwrap();
+                (v["type"].as_str().unwrap().to_string(), v["data"].clone())
+            }
+            Incoming::Binary(b) => {
+                let (kind, ts, seq, _) = media::decode(&b).unwrap();
+                ("media".into(), json!({"kind": kind as u8, "ts": ts, "seq": seq}))
+            }
+            Incoming::Closed => panic!("closed"),
+        })
     }
 }
 
@@ -284,6 +298,9 @@ fn confirmations_are_denied_and_queries_never_read_other_apps() {
         brain.expect("confirm.reply"),
         json!({"confirm_id": "k1", "approved": false})
     );
+    assert!(c.capture_once().unwrap());
+    brain.expect("media");
+    brain.expect("media.frame.meta");
     brain.say("ax.query", json!({"query_id": "q1"}));
     c.pump(T).unwrap();
     assert_eq!(
@@ -291,6 +308,55 @@ fn confirmations_are_denied_and_queries_never_read_other_apps() {
         json!({"query_id": "q1", "app": null, "elements": []})
     );
     assert!(h.ax_reads.borrow().is_empty());
+}
+
+#[test]
+fn private_query_maps_target_windows_from_the_last_frame() {
+    let (mut c, mut brain, h) = session(Mode::DryRun, true);
+    brain.say("ax.query", json!({"query_id": "before"}));
+    c.pump(T).unwrap();
+    assert_eq!(
+        brain.expect("ax.result"),
+        json!({"query_id": "before", "app": "FixtureApp", "elements": []})
+    );
+
+    let visible = |owner, rect| WindowInfo {
+        owner,
+        rect,
+        on_screen: true,
+    };
+    *h.windows.borrow_mut() = vec![
+        visible(APP, [-20.0, 100.0, 120.0, 50.0]),
+        visible(APP, [552.0, 230.0, 80.0, 54.0]),
+        visible(TargetBinding { pid: 7, start_time: 1 }, [200.0, 120.0, 80.0, 80.0]),
+        visible(TargetBinding { start_time: 2, ..APP }, [320.0, 120.0, 80.0, 80.0]),
+    ];
+    assert!(c.capture_once().unwrap());
+    brain.expect("media");
+    let meta = brain.expect("media.frame.meta");
+    assert_eq!(meta["windows"], 2);
+    assert_eq!(meta["region"], json!([0.0, 92.0, 640.0, 200.0]));
+    brain.expect("ax.elements");
+
+    // A refused capture and a subsequent move cannot change the frame already sent.
+    h.windows.borrow_mut().clear();
+    assert!(!c.capture_once().unwrap());
+    assert!(brain.expect("client.state")["frames_held"].is_string());
+    *h.windows.borrow_mut() = vec![visible(APP, [100.0, 100.0, 800.0, 500.0])];
+    brain.say("ax.query", json!({"query_id": "q1", "app": "Other"}));
+    c.pump(T).unwrap();
+    let res = brain.expect("ax.result");
+    assert_eq!(res["frame"], json!([1280, 800]));
+    assert_eq!(res["windows"], json!([[0, 32, 200, 200], [1104, 552, 160, 216]]));
+
+    assert!(c.capture_once().unwrap());
+    assert!(brain.expect("client.state").get("frames_held").is_none());
+    brain.expect("media");
+    brain.expect("media.frame.meta");
+    assert_eq!(brain.expect("ax.elements")["unchanged"], true);
+    brain.say("ax.query", json!({"query_id": "q2"}));
+    c.pump(T).unwrap();
+    assert_eq!(brain.expect("ax.result")["windows"], json!([[12, 12, 1255, 776]]));
 }
 
 #[test]
@@ -903,12 +969,38 @@ fn open_is_planned_in_dry_run_and_never_leaves_the_target() {
     let (mut c, mut brain, h) = session(Mode::Background, true);
     let r = command(&mut brain, &mut c, open("Notepad", "background"));
     assert_eq!(r[0]["error"], json!("off_target_app"));
+    // The shared app itself is open while its bound process runs (real-set run:
+    // the refusal sent the planner around an app that was already there).
     let r = command(&mut brain, &mut c, open("fixtureapp.exe", "background"));
+    assert_eq!(r[0]["ok"], json!(true), "{r:?}");
+    assert_eq!(r[0]["observed"], json!({"via": "already-open"}));
+    // Once it exits, the open says so instead.
+    h.alive.borrow_mut().clear();
+    let r = command(&mut brain, &mut c, open("FixtureApp", "background"));
     assert_eq!(
         r[0]["error"],
-        json!("background_focus: opening an app takes the foreground; use Drive mode")
+        json!("target_exited: target exited or its pid was reused")
     );
     assert!(h.posted.borrow().is_empty());
+    // A live process with no window on screen (a closed Store app kept
+    // suspended) is not open either.
+    let quiet = TargetBinding {
+        pid: 99,
+        start_time: 99,
+    };
+    let (mut c, mut brain, h) = session_with(Mode::Background, true, |cfg| {
+        cfg.scope = CaptureScope::Private {
+            display: 1,
+            binding: quiet,
+            name: "FixtureApp".into(),
+        }
+    });
+    h.alive.borrow_mut().insert(99, 99);
+    let r = command(&mut brain, &mut c, open("FixtureApp", "background"));
+    assert_eq!(
+        r[0]["error"],
+        json!("target_not_shown: the shared app has no window on screen")
+    );
 }
 
 #[test]
@@ -1675,4 +1767,129 @@ fn pointer_lines_on_an_expired_frame_fail_closed() {
         json!([{"cmd_id": "ok", "line": "move 10 20", "frame_seq": 17, "mode": "background"}]),
     );
     assert_eq!(r[0]["ok"], json!(true), "{r:?}");
+}
+
+/// A Private-mode target whose one window the user can minimize (or move to
+/// another desktop): the window list then shows it as not on screen, as the
+/// Linux and Windows backends do.
+fn hideable_session() -> (Client<MemTransport>, Brain, std::rc::Rc<std::cell::Cell<bool>>) {
+    use freefall_client_core::backend::{Capture, Frame};
+    use freefall_client_core::privacy::{CapturePlan, WindowInfo};
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    struct Hideable {
+        inner: fakes::FakeCapture,
+        away: Rc<Cell<bool>>,
+    }
+
+    impl Capture for Hideable {
+        fn displays(&self) -> Vec<DisplayInfo> {
+            self.inner.displays()
+        }
+        fn display_bounds(&self, display: u32) -> Option<[f64; 4]> {
+            self.inner.display_bounds(display)
+        }
+        fn windows(&self) -> Vec<WindowInfo> {
+            vec![WindowInfo {
+                owner: APP,
+                rect: [100.0, 100.0, 800.0, 500.0],
+                on_screen: !self.away.get(),
+            }]
+        }
+        fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Frame, String> {
+            self.inner.grab(display, plan)
+        }
+    }
+
+    let away = Rc::new(Cell::new(false));
+    let (client_end, brain_end) = mem_pair();
+    let mut brain = Brain(brain_end);
+    brain.say("session.created", json!({"session": "s_1", "brain": "test"}));
+    let (mut backends, _h) = fakes::backends(Some(APP));
+    backends.capture = Box::new(Hideable {
+        inner: fakes::FakeCapture {
+            owner: Some(APP),
+            ..Default::default()
+        },
+        away: away.clone(),
+    });
+    let mut cfg = ClientConfig::new("freefall-linux/0.1");
+    cfg.mode = Mode::Background;
+    cfg.platform = Some("linux".into());
+    cfg.scope = CaptureScope::Private {
+        display: 1,
+        binding: APP,
+        name: "FixtureApp".into(),
+    };
+    let mut c = Client::new(cfg, client_end, backends);
+    c.start(T).unwrap();
+    brain.expect("session.create");
+    (c, brain, away)
+}
+
+/// Everything the client sent until it went quiet, binary frames as "media".
+fn drain(brain: &mut Brain) -> Vec<(String, Value)> {
+    std::iter::from_fn(|| brain.within(Duration::from_millis(50))).collect()
+}
+
+#[test]
+fn a_hidden_target_window_is_reported_as_a_frame_hold_until_it_is_back() {
+    // Public #3401 (Xvfb + openbox, the GTK fixture shared with --private):
+    // the user minimizes the window, the client stops sending frames and
+    // used to say nothing, so the brain went on with the last picture as if
+    // it were current. The client now says it holds frames, on the first
+    // capture that finds no window: the brain's settle waits 1.5 s after an
+    // action, and the next turn must already know the picture is old.
+    let (mut c, mut brain, away) = hideable_session();
+    assert!(c.capture_once().unwrap());
+    let first = drain(&mut brain);
+    assert_eq!(first[0].0, "media");
+    assert!(
+        first
+            .iter()
+            .all(|(k, d)| k != "client.state" || d.get("frames_held").is_none())
+    );
+
+    away.set(true); // minimized, or moved to another desktop
+    assert!(!c.capture_once().unwrap());
+    let held = drain(&mut brain);
+    assert_eq!(held.len(), 1, "{held:?}");
+    let (kind, state) = &held[0];
+    assert_eq!(kind, "client.state");
+    assert_eq!(state["frames_held"], "the window is minimized or on another desktop");
+    assert!(state["frames_held_since"].as_f64().is_some(), "{state}");
+    // Validated against the brain's own schema (unknown fields rejected).
+    let _: freefall_client_core::protocol::brain::ClientState = serde_json::from_value(state.clone()).unwrap();
+
+    // Still away: no frame and no repeat of the report.
+    assert!(!c.capture_once().unwrap());
+    assert!(drain(&mut brain).is_empty());
+
+    // Back: the hold is cleared before the next frame goes out.
+    away.set(false);
+    assert!(c.capture_once().unwrap());
+    let back = drain(&mut brain);
+    assert_eq!(back[0].0, "client.state", "{back:?}");
+    assert!(back[0].1.get("frames_held").is_none(), "{back:?}");
+    assert!(back[0].1.get("frames_held_since").is_none(), "{back:?}");
+    assert_eq!(back[1].0, "media", "{back:?}");
+    // Later reports (focus) never carry an old hold.
+    assert!(
+        back.iter()
+            .all(|(k, d)| k != "client.state" || d.get("frames_held").is_none())
+    );
+}
+
+#[test]
+fn a_target_hidden_from_the_first_capture_is_reported_too() {
+    let (mut c, mut brain, away) = hideable_session();
+    away.set(true);
+    assert!(!c.capture_once().unwrap());
+    let held = drain(&mut brain);
+    assert_eq!(held.len(), 1, "{held:?}");
+    assert_eq!(
+        held[0].1["frames_held"],
+        "the window is minimized or on another desktop"
+    );
 }

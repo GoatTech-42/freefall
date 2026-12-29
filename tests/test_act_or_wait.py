@@ -21,7 +21,7 @@ from freefall.clock import SessionClock
 
 from freefall.decide.fake import FakeDecider
 from freefall.types import Frame
-from test_brain import make
+from test_brain import _screen_moves_after_each_action, make
 
 W, H = 1280, 800
 # A wait line the executor runs in full ends on an asyncio sleep, which runs
@@ -362,7 +362,7 @@ def test_a_wait_line_on_a_still_screen_lasts_its_ms_as_before():
     for changes in (0, 1):
         brain, _, _, _ = make('wait 500\ndone "waited"\n', app_response_timeout_s=0.1)
         result, took = run_with_changes(brain, changes)
-        assert result.status == "done" and took >= 0.5
+        assert result.status == "done" and took >= 0.5 - STEP_S
         assert brain.last_wait.reason == "cap"
 
 
@@ -370,7 +370,7 @@ def test_a_wait_line_holds_while_the_judge_says_loading():
     brain, _, _, _ = make('wait 900\ndone "waited"\n', app_response_timeout_s=0.1)
     brain.wait_judge = Always(loading=0.9)
     result, took = run_with_changes(brain, 2)
-    assert result.status == "done" and took >= 0.9
+    assert result.status == "done" and took >= 0.9 - STEP_S
     assert brain.last_wait.reason == "cap" and "loading" in brain.last_wait.waits
 
 
@@ -495,6 +495,7 @@ def test_a_not_ready_screen_drops_the_held_turn_and_plans_it_again(monkeypatch):
     decider = NotReadyTwice()
     script = ["click 10 10\n", "click 20 20\n", "click 30 30\n", "click 40 40\n", 'done "ok"\n']
     brain, provider, backend, _ = make(script, decider=decider, app_response_timeout_s=0.1, max_turns=5, dry_run=False)
+    _screen_moves_after_each_action(brain)  # the click started loading the page (public #1297: done needs a change)
     brain.cfg.early_done_threshold = 0.85
     brain.cfg.verify_done = False
     result = asyncio.run(brain.run("open the page"))

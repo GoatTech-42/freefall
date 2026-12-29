@@ -53,7 +53,7 @@
   <h3>Screen frames</h3>
   <p>JPEG images of the screen, downscaled (long edge at most 1280 px) and timestamped. The app streams them to the brain on your Mac while it is connected (up to 4 a second while the screen changes, at least one a second otherwise); the brain passes the newest one to a model once per planning turn, and to the Live model about once a second while you talk. Which area depends on the capture setting (Settings &gt; Privacy):</p>
   <ul>
-    <li><b>Whole screen</b> (the default): every window on the display you are using, minus Freefall's own windows unless you allow the model to see them. The first time it runs, one screen says so before any frame is sent: &ldquo;Freefall sends your screen, your voice and the text of the app you are using to &lt;provider&gt;, while it is running.&rdquo; You accept it once. While connected, the menu bar shows what goes where (&ldquo;Screen &rarr; OpenAI&rdquo; while it works, &ldquo;Shared with OpenAI when you ask&rdquo; while idle).</li>
+    <li><b>Whole screen</b> (the default): every window on the display you are using, minus Freefall's own windows unless you allow the model to see them. The first time it runs, one screen says so before any frame is sent: &ldquo;Freefall sends your screen, plus the text and controls of the app you ask Freefall to use, even when another window covers it, and your voice, to &lt;provider&gt;, while it is running.&rdquo; You accept it once. While connected, the menu bar shows what goes where (&ldquo;Screen &rarr; OpenAI&rdquo; while it works, &ldquo;Shared with OpenAI when you ask&rdquo; while idle).</li>
     <li><b>Private mode</b> (the app setting, or <code>--target-app NAME --capture app</code> on the headless client): only that app's windows are captured, everything else is black or cropped away. If the app has no window on screen, nothing is captured; it never falls back to the whole display.</li>
   </ul>
   <p>From the command line you can also hide any app from capture with <code>--exclude-app &lt;bundle id&gt;</code>.</p>
@@ -63,6 +63,7 @@
 
   <h3>Accessibility text</h3>
   <p>When a target app is set, Freefall reads that app's accessibility tree into a numbered list of on-screen elements (role, name, a short value, position) so the model can press a button by number instead of guessing pixels. Only that app's process is read, password fields are never listed, and elements outside the captured frame are dropped, so nothing the screenshot does not show reaches a model this way. In Live mode, the <code>find</code> tool reads the target app (or, with no target, the frontmost app) to match the thing you described.</p>
+  <p>Per-step verify reads the controls of the shared app after each action to check it worked. It may quote a field value back to the model, scrubbed, and never from a password or secret field.</p>
 
   <h2>Per role</h2>
   <p>Freefall uses up to six model roles. Each one is a separate setting, so each can be a different provider or a local model.</p>

@@ -65,6 +65,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     func applicationDidFinishLaunching(_ n: Notification) {
+        // No Accessibility read before Freefall asked on a fresh install (AccessibilityCheck):
+        // on macOS 26 the read itself opens a hidden alert that blocks Screen Recording.
+        let store = AppState.store
+        AXPermission.mayCheck = {
+            AccessibilityCheck.mayRead(asked: store.bool(forKey: AccessibilityCheck.askedKey), onboarded: store.bool(forKey: "onboarded"))
+        }
         // Apps a crashed or killed run asked for their accessibility tree go back first.
         try? FileManager.default.createDirectory(at: UpdateController.profile, withIntermediateDirectories: true)
         SecureFieldMask.manualStateFile = UpdateController.profile.appendingPathComponent("manual-accessibility.json")
@@ -118,6 +124,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             self?.popover.performClose(nil)
             self?.commandPanel?.close()
         }
+        state.openCommandBox = { [weak self] in self?.openCommandBox() }
         state.shortcutsChanged = { [weak self] in self?.registerShortcuts() }
         registerShortcuts()
         state.recordStatus()  // what `freefall-client doctor` reports for this app, not for a terminal
@@ -132,7 +139,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             state.pickFirstModel { [weak self] in
                 guard let self else { return }
                 if self.state.modelOffer != nil, self.state.chatgptSignIn == .unchecked { self.state.checkChatGPTPlan() }
-                self.state.connect()
+                // An install that never picked a mode: the one-time Drive step
+                // first; its answer (or closing it) connects.
+                if self.state.offersDriveStep { self.show("drive") } else { self.state.connect() }
             }
         }
     }
@@ -436,18 +445,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             return
         }
         let w = AppWindows.make(name, state: state) { [weak self] in
-            self?.windows[name]?.close()
-            if name != "disclosure" { self?.state.connect() }  // accepting connects by itself
+            guard let self else { return }
+            self.windows[name]?.close()
+            // Setup done on an install that never picked a mode: the one-time
+            // Drive step before tasks start.
+            if name == "onboarding", self.state.offersDriveStep { self.show("drive"); return }
+            // The Drive step connects from its close (below), answered or not.
+            if name != "disclosure" && name != "drive" { self.state.connect() }  // accepting connects by itself
+        }
+        if name == "drive" {
+            // Every close (a button, or the close button unanswered: Background,
+            // no Drive consent, not asked again) connects once, if nothing did.
+            _ = NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: w, queue: .main) {
+                [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.state.driveStepClosed()
+                    if self.state.connectsAfterDriveStep { self.state.connect() }
+                }
+            }
         }
         w.isReleasedWhenClosed = false
         w.center()
         windows[name] = w
+        if name == "drive" {
+            // The one-time Drive step must be seen: macOS 14 cooperative
+            // activation leaves a new window behind the app in front (seen on
+            // a test Mac with TextEdit and Finder in front), so it floats
+            // above other windows until it is answered or closed.
+            w.level = .floating
+        }
         w.makeKeyAndOrderFront(nil)
         NSApp.activate()  // macOS 14 cooperative activation
+        if name == "drive" { w.orderFrontRegardless() }
     }
 }
 
 enum AppWindows {
+    /// The setup window, found by OnboardingView to come back over System Settings.
+    static let onboardingID = NSUserInterfaceItemIdentifier("onboarding")
+
     static func make(_ name: String, state: AppState, onboardingDone: @escaping () -> Void = {}) -> NSWindow {
         let view: AnyView
         var style: NSWindow.StyleMask = [.titled, .closable, .miniaturizable]
@@ -473,6 +510,9 @@ enum AppWindows {
         case "disclosure":
             view = AnyView(DisclosureView(state: state, done: onboardingDone))
             title = "What Freefall sends"
+        case "drive":
+            view = AnyView(DriveStepView(state: state, done: onboardingDone))
+            title = "Drive"
         default:
             view = AnyView(PopoverView(state: state).background(.regularMaterial))
         }
@@ -481,6 +521,7 @@ enum AppWindows {
         w.styleMask = style
         w.title = title
         if name == "onboarding" {
+            w.identifier = onboardingID
             w.titlebarAppearsTransparent = true
             w.titleVisibility = .hidden
         }

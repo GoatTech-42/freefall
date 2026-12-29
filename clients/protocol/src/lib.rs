@@ -300,6 +300,14 @@ pub struct ClientState {
     /// a value, never another app's. Absent: nothing focused, or unknown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ax_focus: Option<brain::AxFocus>,
+    /// While the client sends no frames because the Private-mode target has
+    /// no window on screen (minimized, on another desktop): the reason, and
+    /// since when (session clock). Absent once frames flow again; every
+    /// report carries it, since one without it ends the brain's hold.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frames_held: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frames_held_since: Option<f64>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
@@ -336,6 +344,14 @@ pub struct AxElements {
     pub table: String,
     pub frame_seq: u32,
     pub frame: [u32; 2],
+    /// The app the table lists, when the whole screen is shared; left out
+    /// by a client bound to one target app.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app: Option<String>,
+    /// Whole-screen tables: the `n` of the task target app's elements under
+    /// another app's window (never a click's target).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub covered: Option<Vec<u32>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub elements: Option<Vec<AxElement>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -346,6 +362,10 @@ pub struct AxElements {
     /// (`privacy::gate_table`), never a target. Sent with `elements`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offscreen: Option<Vec<AxElement>>,
+    /// When the read behind `elements` finished (session clock, as a
+    /// frame's `captured`). Sent with `elements`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_t: Option<f64>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -353,6 +373,9 @@ pub struct AxResult {
     pub query_id: String,
     pub app: Option<String>,
     pub elements: Vec<AxElement>,
+    /// Private capture mask, one `[x, y, width, height]` per target window in frame pixels.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub windows: Option<Vec<[u32; 4]>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub frame: Option<[u32; 2]>,
 }
@@ -375,11 +398,22 @@ pub struct SessionCreated {
     /// Speech-to-text runs on this computer. Absent from older brains.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub voice_local: Option<bool>,
+    /// Outside Live, no frame or app text leaves the brain's computer: its
+    /// planner, safety check and pointer run there. Absent from older brains;
+    /// anything but `true` counts as "may leave" (a garbled value too).
+    #[serde(default, deserialize_with = "lenient_bool", skip_serializing_if = "Option::is_none")]
+    pub screen_local: Option<bool>,
     /// The brain's answer to the owner proof: HMAC-SHA256(token,
     /// "freefall owner brain\n" + nonce). Absent when no proof was asked or
     /// the brain holds no token.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_proof: Option<String>,
+}
+
+/// A boolean that never fails the message: `true` and `false` as sent, any
+/// other value (a string, a number, null) as absent.
+fn lenient_bool<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    Ok(Value::deserialize(d)?.as_bool())
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -470,7 +504,8 @@ pub struct TaskUpdated {
     pub task_id: Value,
     pub state: String,
     pub title: String,
-    /// "user" (typed or spoken in the app) or "model" (added by the model).
+    /// "user" for a task the user started, "model" for one the model added.
+    /// Missing from older brains.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<String>,
 }
@@ -656,6 +691,24 @@ mod tests {
                 assert!(!serde_json::to_string(&c.cmds[1]).unwrap().contains("activate"));
             }
             other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn screen_local_is_true_only_when_the_brain_says_true() {
+        let created = |extra: &str| -> SessionCreated {
+            let text = format!(r#"{{"type":"session.created","data":{{"session":"s","brain":"b"{extra}}}}}"#);
+            match BrainEvent::parse(&text).unwrap() {
+                BrainEvent::SessionCreated(c) => c,
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(created(r#","screen_local":true"#).screen_local, Some(true));
+        assert_eq!(created(r#","screen_local":false"#).screen_local, Some(false));
+        assert_eq!(created("").screen_local, None, "an older brain");
+        for garbled in [r#""true""#, "1", "null", "{}"] {
+            let c = created(&format!(r#","screen_local":{garbled}"#));
+            assert_eq!(c.screen_local, None, "{garbled}");
         }
     }
 }

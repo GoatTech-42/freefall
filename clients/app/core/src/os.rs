@@ -51,8 +51,12 @@ impl BackendFactory for FakeFactory {
         "fake"
     }
     fn build(&self, _mode: Mode, private: Option<&str>) -> Result<Prepared, String> {
+        let (backends, h) = fakes::backends(private.map(|_| FAKE_TARGET));
+        // Typed text shows on the next frame, as on a real screen: the brain
+        // does not take an action that changed nothing as done.
+        *h.shows_input.borrow_mut() = true;
         Ok(Prepared {
-            backends: fakes::backends(private.map(|_| FAKE_TARGET)).0,
+            backends,
             hooks: RunHooks::fake(),
         })
     }

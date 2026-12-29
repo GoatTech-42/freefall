@@ -93,7 +93,17 @@ EVERY_DECIDER = sorted(set(DECIDERS.values()))
 
 def test_every_decider_kind_is_covered():
     # A decider added later must be added here too (and checked below).
-    assert EVERY_DECIDER == ["fake", "gemini_decisions", "jev", "local", "nemotron", "openai_decisions", "structured"]
+    assert EVERY_DECIDER == [
+        "fake",
+        "gemini_decisions",
+        "jev",
+        "liquid",
+        "local",
+        "nemotron",
+        "openai_decisions",
+        "split",
+        "structured",
+    ]
 
 
 @asynccontextmanager
@@ -178,14 +188,15 @@ def test_direct_pixel_click_without_a_table_asks_when_scored_offline(kind, monke
     asyncio.run(run())
 
 
-def test_direct_pixel_click_without_a_table_keeps_a_vision_deciders_score(monkeypatch):
-    # A decider that sees the frame scores the click itself, as on the task
-    # path: at 0 it runs; at the threshold it asks.
+def test_direct_pixel_click_without_a_table_asks_with_a_vision_decider_too(monkeypatch):
+    # The whole screen is shared and nothing names the point: it asks even
+    # when a decider that sees the frame scored it 0 (loop.UNNAMED_POINT).
     _use(monkeypatch, FakeDecider({"risk": 0.0}))
 
     async def run():
         async with drive() as (ws, s):
-            await _runs(ws, s, "click 19 68")
+            await _asks(ws, s, "click 19 68")
+            await _runs(ws, s, "scroll 19 68 0 100")  # lines that fire nowhere run as before
 
     asyncio.run(run())
 

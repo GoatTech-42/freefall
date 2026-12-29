@@ -131,7 +131,7 @@ fn dry_run_demo_with_the_real_brain_posts_nothing() {
     let t = WsTransport::connect(&b.url, Duration::from_secs(5)).unwrap();
     let mut c = Client::new(ClientConfig::new("freefall-test/0.1"), t, backends);
     let created = c.start(Duration::from_secs(5)).unwrap();
-    assert_eq!(created.brain, "freefall/0.2");
+    assert_eq!(created.brain, concat!("freefall/", env!("CARGO_PKG_VERSION")));
     run_demo(&mut c);
     let lines: Vec<&str> = c.results.iter().map(|r| r.cmd_id.as_str()).collect();
     assert!(c.results.len() >= 4, "{lines:?}");
@@ -336,6 +336,9 @@ fn private_background_script_with_the_real_brain_stays_on_the_target() {
         return;
     };
     let (backends, h) = fakes::backends(Some(APP));
+    // The typed phrase shows on the next frames: the brain refuses a done
+    // after a `type` that changed nothing on screen (public #214).
+    *h.shows_input.borrow_mut() = true;
     h.tree.borrow_mut().push(AxNode {
         role: "button".into(),
         title: Some("Search".into()),

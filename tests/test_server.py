@@ -2,8 +2,10 @@
 
 import asyncio
 import json
+import tomllib
 from contextlib import asynccontextmanager
 from io import BytesIO
+from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
@@ -13,6 +15,7 @@ from mcp.shared.memory import create_connected_server_and_client_session
 from brain_host import as_brain_host
 from ws_test_server import APP_OWNER_TOKEN, owner_fields, socket_dir, ws_connection
 
+from freefall import __version__
 from freefall.config import Config
 from freefall.mcp import build
 from freefall.decide.fake import FakeDecider
@@ -70,7 +73,8 @@ async def client(mode="dry-run", **create):
                 modes=["dry-run", "background", "drive"],
                 **create,
             )
-            await until(ws, "session.created", brain="freefall/0.2")
+            created = await until(ws, "session.created")
+            assert created["brain"] == f"freefall/{__version__}", created
             await until(ws, "computer.label.updated", label="Listening")
             await ws.send(frame())
             await send(ws, "media.frame.meta", seq=17, display=7)
@@ -87,6 +91,24 @@ async def ack(ws, c, ok=True):
     )
 
 
+def test_session_created_names_the_installed_brain_version():
+    """Public #3440: the greeting said freefall/0.2 whatever brain ran, so a
+    stale brain after an update looked like the new one. It names the
+    version in pyproject.toml, the one freefall --version prints."""
+    project = tomllib.loads((Path(__file__).resolve().parents[1] / "pyproject.toml").read_text(encoding="utf-8"))
+
+    async def run():
+        hub = Hub(Config(provider="fake", decider="fake", stt="fake:search"))
+        with socket_dir() as tmp:
+            async with ws_connection(hub.websocket, tmp + "/ws") as ws:
+                await send(ws, "session.create", mode="dry-run", modes=["dry-run"])
+                return await until(ws, "session.created")
+
+    created = asyncio.run(run())
+    assert created["brain"] == "freefall/" + project["project"]["version"], created
+
+
+@pytest.mark.usefixtures("unnamed_points_run")
 def test_streaming_and_audio(monkeypatch):
     ready = asyncio.Event()
 
@@ -206,7 +228,8 @@ def test_drive_consent_omitted_from_planner_hints():
         async with client() as (ws, s):
             await send(ws, "client.state", drive_consent=False, frontmost_app="Notes")
             await asyncio.sleep(0.05)
-            hints = "\n".join(s.brain(planning=False).hints)
+            b = s.brain(planning=False)
+            hints = "\n".join([*b.hints, *b.state_hints()])  # the client state line is read each turn
             assert "drive_consent" not in hints
             assert "Notes" in hints
 
@@ -648,6 +671,22 @@ def test_confirmation_approval_and_task_events(monkeypatch):
     asyncio.run(run())
 
 
+def test_each_task_event_is_one_brain_log_line_without_its_title(capsys):
+    # The next run can prove which task went done: id, state and origin per
+    # task.updated, never the title (the user's own words).
+    async def run():
+        async with client() as (ws, s):
+            task = s.tasks.add("private words")
+            await send(ws, "task.dismiss", task_id=task.id)
+            await until(ws, "task.updated", state="stopped")
+            return task.id
+
+    tid = asyncio.run(run())
+    err = capsys.readouterr().err
+    assert f"task {tid} stopped origin=model\n" in err
+    assert "private words" not in err
+
+
 def test_malformed_media_does_not_end_session():
     async def run():
         async with client() as (ws, s):
@@ -941,7 +980,7 @@ def test_serve_disables_keepalive_pings_on_loopback(monkeypatch):
                 proxy=None,
             ) as ws:
                 await send(ws, "session.create", mode="dry-run", modes=["dry-run"])
-                await until(ws, "session.created", brain="freefall/0.2")
+                await until(ws, "session.created", brain=f"freefall/{__version__}")
                 await until(ws, "computer.label.updated", label="Listening")
                 await ws.send(frame())
                 await send(ws, "media.frame.meta", seq=17, display=7)
@@ -1005,7 +1044,7 @@ def test_serve_keeps_keepalive_pings_off_loopback(monkeypatch, host, loopback):
     async def run(directory):
         monkeypatch.setattr(server, "socket_path", lambda port: Path(directory) / "t.sock")
         monkeypatch.setattr(server, "listen", stub_listen)
-        monkeypatch.setattr(server.asyncio, "start_unix_server", noop_start, raising=False)
+        monkeypatch.setattr(server, "_start_unix_control", noop_start)
         monkeypatch.setattr(server, "_start_windows_control", noop_start)
         ready = asyncio.Event()
         task = asyncio.create_task(server.serve(host, 0, Config(), on_listening=ready.set, allow_remote=True))
@@ -1106,5 +1145,36 @@ def test_handshake_timeout_and_index_error_still_close_1008(monkeypatch, error):
                 assert ws.close_code == 1008
                 assert ws.close_reason == "invalid session.create or missing consent"
         assert not hub.sessions
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("source", "typed"),
+    [({}, True), ({"spoken": True}, False), ({"replay": True}, False)],
+    ids=["text box", "speech", "history replay"],
+)
+def test_only_the_text_box_marks_its_task_typed(source, typed, monkeypatch):
+    # Grounding cuts off long typed tasks only (#1953): the brain must know
+    # whether the app's text came from the text box. A History replay may
+    # repeat a spoken title, so it is not marked typed.
+    made = []
+    original = Session.brain
+
+    def record(self, *args, **kwargs):
+        b = original(self, *args, **kwargs)
+        made.append(b)
+        return b
+
+    monkeypatch.setattr(Session, "brain", record)
+
+    async def run():
+        async with client() as (ws, s):
+            await send(ws, "input.text.append", text="open this", **source)
+            async with asyncio.timeout(3):
+                while s.job is None:
+                    await asyncio.sleep(0.01)
+            assert made and made[-1].typed_task is typed
+            await s.stop()
 
     asyncio.run(run())

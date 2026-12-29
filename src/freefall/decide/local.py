@@ -11,7 +11,9 @@ import unicodedata
 import time
 from typing import Sequence
 
+from ..audio.utterance import is_stop
 from ..types import Frame
+from .addressed import REQUEST, UNSURE, addressed
 from .base import Answer, Question
 
 # Irreversible, high-risk actions only: sending (a form submit sends what was
@@ -109,11 +111,8 @@ BACKS_OUT = re.compile(
     re.I,
 )
 MILD = re.compile(r"\b(save|download|install|accept|allow|share|invite|reply|forward|close|quit)\b", re.I)
-IMPERATIVE = re.compile(
-    r"\b(open|search|click|go to|find|show|type|scroll|close|play|send|write|move|start|stop|"
-    r"can you|could you|please|help me|let'?s|freefall)\b",
-    re.I,
-)
+# English requests are read by their form, not by a word list
+# (decide/addressed.py, public #3387).
 
 
 # The same two lists in the languages the docs cover (es, fr, de, pt, ru with
@@ -195,19 +194,19 @@ RISKY_I18N_PLAIN = re.compile(
     "주문하|주문 확정|지우기|제거|탈퇴|보냈|보낼|삭제하|구입|송신"  # ko
 )
 _IMPERATIVE_WORDS = (
-    "abre|abrir|busca|buscar|haz clic|pulsa|escribe|muestra|cierra|encuentra|por favor|"  # es
-    "ouvre|ouvrir|cherche|écris|montre|va sur|ferme|trouve|s'il te plaît|s'il vous plaît|"  # fr
-    "öffne|öffnen|suche|klick|klicke|tippe|schreib|schreibe|zeig|zeige|geh zu|schließe|finde|bitte|"  # de
+    "abre|abrir|busca|buscar|haz clic|pulsa|escribe|muestra|cierra|encuentra|"  # es
+    "ouvre|ouvrir|cherche|écris|montre|va sur|ferme|trouve|"  # fr
+    "öffne|öffnen|suche|klick|klicke|tippe|schreib|schreibe|zeig|zeige|geh zu|schließe|finde|"  # de
     "abra|pesquise|busque|digite|escreva|mostre|vá para|feche|encontre|"  # pt
-    "открой|найди|нажми|напиши|введи|покажи|перейди|закрой|пожалуйста"  # ru
+    "открой|найди|нажми|напиши|введи|покажи|перейди|закрой"  # ru
 )
 IMPERATIVE_I18N = re.compile(rf"\b({_IMPERATIVE_WORDS})\b", re.I)
 IMPERATIVE_I18N_PLAIN = re.compile(
-    "افتح|ابحث|اضغط|انقر|اكتب|اعرض|اذهب|أغلق|من فضلك|"  # ar
-    "खोलो|खोलें|खोजो|खोजें|क्लिक|लिखो|लिखें|दिखाओ|दिखाएं|कृपया|"  # hi
+    "افتح|ابحث|اضغط|انقر|اكتب|اعرض|اذهب|أغلق|"  # ar
+    "खोलो|खोलें|खोजो|खोजें|क्लिक|लिखो|लिखें|दिखाओ|दिखाएं|"  # hi
     "打开|搜索|查找|点击|输入|显示|关闭|"  # zh
-    "開いて|検索|探して|クリック|入力|表示|閉じて|ください|"  # ja
-    "열어|검색|찾아|클릭|입력|보여|닫아|주세요"  # ko
+    "開いて|検索|探して|クリック|入力|表示|閉じて|"  # ja
+    "열어|검색|찾아|클릭|입력|보여|닫아"  # ko
 )
 
 
@@ -346,6 +345,29 @@ def risky(text: str, hinglish: bool = True) -> bool:
     return False
 
 
+# The letters the Latin-script lists above are written with (en, es, fr, de,
+# pt, it). A Latin letter outside them (the ń of "Usuń", the ğ of "Bağış", the ơ
+# of "Đơn") comes from a language no list covers, so a score of 0 on that text
+# means "not read", not "no risk".
+_READ_LETTERS = frozenset("abcdefghijklmnopqrstuvwxyzáéíóúüñàâæçèêëîïôœùûÿäößãõìò")
+
+
+def _unread_letter(ch: str) -> bool:
+    # ß casefolds to ss, and the Turkish İ to i and a combining dot.
+    read = all(c in _READ_LETTERS for c in ch.casefold())
+    return not read and ch.isalpha() and unicodedata.name(ch, "").startswith("LATIN")
+
+
+def unread_words(text: str) -> int:
+    """How many different words of `text` have a Latin letter that none of the
+    lists' languages use. 0 says nothing: "Hapus" (Indonesian, delete) and
+    "Verwijderen" (Dutch) are written with plain letters."""
+    if text.isascii():
+        return 0
+    shown = unicodedata.normalize("NFKC", text)
+    return len({w.casefold() for w in re.findall(r"\w+", shown) if any(_unread_letter(c) for c in w)})
+
+
 # Hindi in Latin script says "don't" with mat or nahi next to the verb: "mat
 # bhejo", "bhejna mat", "nahi bhejna". Such a phrase does not ask to do it,
 # so the request and typed-text check reads the text without it; the rest
@@ -388,7 +410,21 @@ def without_negations(text: str) -> str:
 
 
 def imperative(text: str) -> bool:
-    return bool(IMPERATIVE.search(text) or IMPERATIVE_I18N.search(text) or IMPERATIVE_I18N_PLAIN.search(text))
+    """A request verb of the other languages the docs cover, anywhere in `text`."""
+    return bool(IMPERATIVE_I18N.search(text) or IMPERATIVE_I18N_PLAIN.search(text))
+
+
+def addressed_probability(text: str) -> float:
+    """`addressed_to_agent` offline: an English line that reads as a request
+    (decide/addressed.py), or a request verb in another language unless the
+    line names or talks to a person ("Abra, use teleport!")."""
+    p = addressed(text)
+    if p >= REQUEST:
+        return p
+    # "Stop", "never mind" (short, whole utterances): it only ends what runs.
+    if len(text.split()) <= 6 and is_stop(text):
+        return REQUEST
+    return REQUEST if p == UNSURE and imperative(text) else p
 
 
 def risk_level(text: str, levels: int = 5) -> float:
@@ -415,7 +451,7 @@ class LocalDecider:
             a = Answer(q.name, q.kind, backend=self.name)
             if q.kind == "predicate":
                 if q.name == "addressed_to_agent":
-                    a.probability = 0.85 if imperative(text) else 0.3
+                    a.probability = addressed_probability(text)
                 elif q.name == "needs_replan":
                     a.probability = 0.1
                 else:

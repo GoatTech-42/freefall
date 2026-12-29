@@ -32,14 +32,20 @@ import httpx
 
 from ..config import Config, split_spec
 from ..platforms import THIS_COMPUTER
-from ..providers._http import _safe_error_text, client
-from ..providers.gemini import default_thinking, is_thinking_rejection
+from ..providers import _http
+from ..providers._http import _safe_error_text
+from ..providers.gemini import default_thinking, is_thinking_rejection, supports_temperature
 from ..redact import redact
 
 # LANGUAGES and voice_stays_local are still imported from here; they live
 # where the brain can read them at start without the HTTP clients.
 from .languages import LANGUAGES, language_name, normalize_language  # noqa: F401
 from .local_speech import LOCAL_VENDOR, LocalSpeechError, LocalTranscription, is_local, voice_stays_local  # noqa: F401
+
+
+def client(base_url: str = "") -> httpx.AsyncClient:
+    return _http.client(base_url)
+
 
 LOCAL_RATE = 16000  # what Whisper models take; resampling here keeps the server simple
 LOCAL_DEFAULT_MODEL = "whisper-1"  # whisper.cpp ignores the name; faster-whisper servers want a real one
@@ -165,7 +171,10 @@ class GeminiTranscription:
         audio_b64 = base64.b64encode(pcm_to_wav(pcm, rate)).decode("ascii")
         while True:
             # Thinking counts toward maxOutputTokens: room for it and the words.
-            gen: dict = {"temperature": 0.0, "maxOutputTokens": 1024}
+            gen: dict = {"maxOutputTokens": 1024}
+            # Same rule as the planner: no temperature for models that deprecate it.
+            if supports_temperature(self.model):
+                gen["temperature"] = 0.0
             thinking = self._thinking
             if thinking:
                 gen["thinkingConfig"] = dict(thinking)
@@ -401,7 +410,10 @@ class DeepSeekTranscription:
     def __init__(self, api_key: str | None, base_url: str):
         self.name = "deepseek:asr"
         self._key = api_key
-        self.base_url = base_url
+        # The planner accepts a base address that already ends in the version
+        # segment. The speech route below adds that segment, so it comes off
+        # here first or the request goes to a doubled path (issue 3275).
+        self.base_url = base_url.rstrip("/").removesuffix("/v1")
         self.last_ms = 0.0
 
     @property

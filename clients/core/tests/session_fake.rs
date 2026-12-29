@@ -2140,7 +2140,7 @@ fn an_event_the_client_cannot_read_is_dropped_and_not_quoted() {
 fn a_failed_control_read_keeps_the_run_and_clears_the_old_table() {
     let (mut c, mut brain, h) = session(Mode::DryRun, true);
     let field = AxNode {
-        role: "edit".into(),
+        role: "field".into(),
         focused: true,
         ..button("Name", [40, 50, 100, 40], true)
     };

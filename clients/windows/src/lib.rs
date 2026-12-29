@@ -28,6 +28,7 @@ pub mod frame;
 pub mod hooks;
 pub mod keys;
 pub mod launch;
+pub mod secrets;
 pub mod surface;
 pub mod tray;
 pub mod uia;

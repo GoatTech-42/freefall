@@ -259,7 +259,7 @@ pub enum Refusal {
 
 pub const CROP_PADDING_PT: f64 = 8.0;
 
-fn intersect(a: [f64; 4], b: [f64; 4]) -> Option<[f64; 4]> {
+pub fn intersect(a: [f64; 4], b: [f64; 4]) -> Option<[f64; 4]> {
     let x1 = a[0].max(b[0]);
     let y1 = a[1].max(b[1]);
     let x2 = (a[0] + a[2]).min(b[0] + b[2]);

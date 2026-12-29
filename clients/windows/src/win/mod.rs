@@ -10,7 +10,7 @@ pub mod jpeg;
 pub mod monitor;
 pub mod open;
 pub mod probe;
-
+pub mod secrets;
 use freefall_client_core::backend::Backends;
 use freefall_client_core::privacy::TargetBinding;
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoIncrementMTAUsage, CoInitializeEx};

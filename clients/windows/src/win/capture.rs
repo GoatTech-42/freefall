@@ -40,6 +40,7 @@ use windows::core::{BOOL, IInspectable, Interface};
 
 use super::jpeg::Jpeg;
 use super::probe;
+use super::secrets::Secrets;
 use crate::frame::{self, Bgra};
 use crate::winlist;
 
@@ -337,6 +338,8 @@ pub struct WinCapture {
     streams: HashMap<isize, Stream>,
     /// Private mode: the bound app instance. None: full screen only.
     target: Option<TargetBinding>,
+    /// Where password fields are, read before and after every grab.
+    secrets: Secrets,
 }
 
 impl WinCapture {
@@ -363,6 +366,7 @@ impl WinCapture {
             monitors,
             streams: HashMap::new(),
             target,
+            secrets: Secrets::new(),
         })
     }
 
@@ -507,15 +511,20 @@ impl Capture for WinCapture {
     fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Frame, String> {
         let Some(keep) = &plan.keep else {
             // Full screen: the monitor, cropped to the plan's region.
+            let mut secret = self.secrets.read(None);
             let (img, rect) = self.monitor_stream(display)?;
             let mut img = frame::crop(img, [rect[0] as f64, rect[1] as f64], plan.region)?;
-            let hide = plan.hidden_after_grab(|| probe::password_manager_windows_for(plan.target_pid));
-            black_out(&mut img.data, img.width, img.height, 4, plan.region, &hide);
+            secret.extend(self.secrets.read(None));
+            secret.extend(plan.hidden_after_grab(|| probe::password_manager_windows_for(plan.target_pid)));
+            black_out(&mut img.data, img.width, img.height, 4, plan.region, &secret);
             return self.encode(img, None);
         };
         // Private mode: only the bound instance's own windows, each from its
         // own capture item. Anything missing fails closed.
         let target = self.target.ok_or("capture: Private mode without a bound target")?;
+        // Password fields, before the pixels and again after them: a page can
+        // scroll in between, and both places are covered.
+        let mut secret = self.secrets.read(Some(target.pid));
         let windows = probe::windows();
         // File Explorer: its folder windows, not the desktop and taskbars it
         // also owns (public #3285), as UI Automation reads it.
@@ -592,8 +601,9 @@ impl Capture for WinCapture {
         // A refused window is painted black in its place in the paint order,
         // so the windows under it never show where it really sits.
         let mut img = frame::composite_windows(plan.region, &wanted, &read);
-        let hide = plan.hidden_after_grab(|| probe::password_manager_windows_for(plan.target_pid));
-        black_out(&mut img.data, img.width, img.height, 4, plan.region, &hide);
+        secret.extend(self.secrets.read(Some(target.pid)));
+        secret.extend(plan.hidden_after_grab(|| probe::password_manager_windows_for(plan.target_pid)));
+        black_out(&mut img.data, img.width, img.height, 4, plan.region, &secret);
         self.encode(img, Some(target))
     }
 

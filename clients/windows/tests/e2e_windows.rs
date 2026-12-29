@@ -449,6 +449,25 @@ fn fixture_target(fx: &Fixture) -> TargetBinding {
     target
 }
 
+/// The fixture's password box is black in the picture, and the plain field
+/// above it is not.
+#[test]
+fn a_password_field_is_black_in_the_picture() {
+    if !enabled() {
+        return;
+    }
+    win::init().unwrap();
+    let fx = fixture();
+    let target = fixture_target(&fx);
+    let (_, [left, top, ..]) = fixture_window(target);
+    let mut capture = win::capture::WinCapture::new(Some(target)).unwrap();
+    let p = private_picture(&mut capture, target);
+    // JPEG keeps black only nearly black.
+    let dark = |x: i32, y: i32| p.at(left + x, top + y).iter().all(|c| *c < 40);
+    assert!(dark(250, 66), "the password box: {:?}", p.at(left + 250, top + 66));
+    assert!(!dark(250, 26), "the name box: {:?}", p.at(left + 250, top + 26));
+}
+
 /// Windows only sends a frame when the window changed, and a capture's
 /// buffers keep the size it started with. A window made larger must still be
 /// captured whole at once, not cut off at its old size until it next redraws.

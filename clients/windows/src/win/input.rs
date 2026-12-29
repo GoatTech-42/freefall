@@ -202,8 +202,22 @@ fn edit_style(h: HWND) -> u32 {
 }
 
 /// `ES_PASSWORD` on an edit of any class (`Edit`, WinForms, VCL, RichEdit).
-fn is_password_style(h: HWND) -> bool {
-    is_text_control(h) && (edit_style(h) & winlist::ES_PASSWORD) != 0
+pub(super) fn is_password_style(h: HWND) -> bool {
+    // The style first: it is the quicker question, asked of every child window.
+    edit_style(h) & winlist::ES_PASSWORD != 0 && is_text_control(h)
+}
+
+/// A boolean `true` for UI Automation. It owns nothing, so it needs no clear.
+pub(super) fn variant_true() -> VARIANT {
+    VARIANT {
+        Anonymous: VARIANT_0 {
+            Anonymous: ManuallyDrop::new(VARIANT_0_0 {
+                vt: VT_BOOL,
+                Anonymous: VARIANT_0_0_0 { boolVal: VARIANT_TRUE },
+                ..Default::default()
+            }),
+        },
+    }
 }
 
 /// Whether UI Automation reports a password field at `h` or anywhere inside
@@ -213,17 +227,8 @@ fn uia_holds_password(uia: Option<&IUIAutomation>, h: HWND) -> bool {
     let Some(uia) = uia else {
         return true;
     };
-    let truth = VARIANT {
-        Anonymous: VARIANT_0 {
-            Anonymous: ManuallyDrop::new(VARIANT_0_0 {
-                vt: VT_BOOL,
-                Anonymous: VARIANT_0_0_0 { boolVal: VARIANT_TRUE },
-                ..Default::default()
-            }),
-        },
-    };
-    // SAFETY: read-only UIA queries on a window of the target; a VT_BOOL
-    // VARIANT owns nothing, so it needs no clear.
+    let truth = variant_true();
+    // SAFETY: read-only UIA queries on a window of the target.
     unsafe {
         let Ok(el) = uia.ElementFromHandle(h) else {
             return true;

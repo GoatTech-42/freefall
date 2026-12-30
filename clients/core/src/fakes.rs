@@ -212,11 +212,16 @@ pub struct FakeInput {
     /// Every release, with what it let go of.
     pub released: Rc<RefCell<Vec<Vec<String>>>>,
     pub fail_after: Rc<RefCell<Option<usize>>>,
+    /// Every `Input::allow_secure`, one per post.
+    pub allowed_secure: Rc<RefCell<Vec<bool>>>,
 }
 
 impl Input for FakeInput {
     fn name(&self) -> &'static str {
         "fake"
+    }
+    fn allow_secure(&mut self, yes: bool) {
+        self.allowed_secure.borrow_mut().push(yes);
     }
     fn post(
         &mut self,
@@ -306,6 +311,7 @@ pub struct FakeHandles {
     pub unplugged: Rc<RefCell<bool>>,
     pub unplugs_during_grab: Rc<RefCell<bool>>,
     pub ax_cut_short: Rc<RefCell<bool>>,
+    pub allowed_secure: Rc<RefCell<Vec<bool>>>,
 }
 
 /// Fake backends. `target` makes the fake capture report frames from that
@@ -352,6 +358,7 @@ pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
         notes: capture.notes.clone(),
         unplugs_during_grab: capture.unplugs_during_grab.clone(),
         ax_cut_short: ax.cut_short.clone(),
+        allowed_secure: input.allowed_secure.clone(),
     };
     (
         Backends {

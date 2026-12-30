@@ -380,6 +380,69 @@ fn a_countdown_a_clock_or_a_calculator_display_is_the_same_dialog() {
     }
 }
 
+/// `dialog` with a Cancel button (#2) and, when `running`, a progress bar.
+fn progress_dialog(title: &str, texts: &[&str], running: bool) -> Vec<AxNode> {
+    let mut out = dialog(title, texts);
+    out[0].children.push(button("Cancel", [200, 300, 60, 20]));
+    if running {
+        out[0].children.push(node("progress", "", [100, 270, 300, 10], vec![]));
+    }
+    out
+}
+
+#[test]
+fn a_dialog_whose_text_runs_on_still_takes_its_buttons() {
+    // With a progress bar the text names the file or the step it is at.
+    for (was, is) in [
+        ("Copying holiday.jpg", "Copying report.docx"),
+        ("Unpacking files", "Registering components"),
+        ("About 312 items remaining", "About 298 items remaining"),
+    ] {
+        let mut rig = Rig::showing(Mode::Background, progress_dialog("5% complete", &[was], true));
+        *rig.h.tree.borrow_mut() = progress_dialog("62% complete", &[is], true);
+        assert_eq!(rig.run("press #1"), "ok", "{was:?} to {is:?}");
+        assert_eq!(rig.run("press #2"), "ok", "Cancel, {was:?} to {is:?}");
+    }
+    // A count without one, and Cancel whatever the text says.
+    let mut rig = Rig::showing(
+        Mode::Background,
+        progress_dialog("Moving", &["312 items remaining"], false),
+    );
+    *rig.h.tree.borrow_mut() = progress_dialog("Moving", &["298 items remaining"], false);
+    assert_eq!(rig.run("press #1"), "ok");
+    *rig.h.tree.borrow_mut() = progress_dialog("Moving", &["holiday.jpg"], false);
+    assert_eq!(rig.run("press #2"), "ok");
+    assert_eq!(rig.run("press #1"), STALE, "OK may answer something else now");
+}
+
+#[test]
+fn a_running_dialog_that_asks_or_offers_something_else_is_another_one() {
+    let was = || progress_dialog("Moving", &["holiday.jpg"], true);
+    let mut asks = progress_dialog("Moving", &["Delete 3 files?"], true);
+    for (why, is) in [
+        ("it asks", asks.clone()),
+        ("another title", progress_dialog("Erase disk", &["holiday.jpg"], true)),
+        ("another button", {
+            let mut d = was();
+            d[0].children.push(button("Replace", [300, 300, 60, 20]));
+            d
+        }),
+        ("done", progress_dialog("Moving", &["Restart to finish"], false)),
+    ] {
+        let mut rig = Rig::showing(Mode::Background, was());
+        *rig.h.tree.borrow_mut() = is;
+        assert_eq!(rig.run("press #1"), STALE, "{why}");
+    }
+    // A number in a question counts, with a progress bar and without.
+    let mut rig = Rig::showing(Mode::Background, asks.clone());
+    asks[0].children[0].title = Some("Delete 300 files?".into());
+    *rig.h.tree.borrow_mut() = asks;
+    assert_eq!(rig.run("press #1"), STALE);
+    let mut rig = Rig::showing(Mode::Background, dialog("Files", &["Report 12 will be deleted"]));
+    *rig.h.tree.borrow_mut() = dialog("Files", &["Report 13 will be deleted"]);
+    assert_eq!(rig.run("press #1"), STALE);
+}
+
 #[test]
 fn two_controls_that_look_the_same_in_one_place_are_not_guessed_between() {
     let go = || button("Go", [10, 10, 60, 20]);
@@ -467,6 +530,26 @@ fn keys_planned_on_one_field_do_not_go_to_another() {
     // A field with no name is told by its place.
     let mut rig = Rig::showing(Mode::Background, vec![focused(field("", "", a)), field("", "", b)]);
     *rig.h.tree.borrow_mut() = vec![field("", "", a), focused(field("", "", b))];
+    assert_eq!(rig.run(r#"type "hi""#), STALE);
+}
+
+#[test]
+fn a_field_without_a_name_is_not_told_by_the_page_title_around_it() {
+    let (a, b) = ([10, 10, 200, 20], [10, 40, 200, 20]);
+    let page = |title: &str, at| {
+        vec![node(
+            "document",
+            title,
+            [0, 0, 600, 400],
+            vec![focused(field("", "", at))],
+        )]
+    };
+    let mut rig = Rig::showing(Mode::Background, page("Chat", a));
+    *rig.h.tree.borrow_mut() = page("Bob says hi", a);
+    assert_eq!(rig.run(r#"type "hi""#), "ok", "the title alternates");
+    // Another place under the same title is another field.
+    let mut rig = Rig::showing(Mode::Background, page("Chat", a));
+    *rig.h.tree.borrow_mut() = page("Chat", b);
     assert_eq!(rig.run(r#"type "hi""#), STALE);
 }
 

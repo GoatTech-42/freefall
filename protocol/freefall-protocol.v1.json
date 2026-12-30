@@ -366,6 +366,7 @@
         "query_id": {"type": "string"},
         "app": {"type": ["string", "null"]},
         "elements": {"type": "array", "items": {"$ref": "#/$defs/AXElement"}},
+        "truncated": {"type": "boolean", "description": "The read failed or left something out: a control that is not in elements is unknown, not absent."},
         "windows": {"type": "array", "description": "The app's normal-layer windows.", "items": {"$ref": "#/$defs/Rect"}},
         "covers": {"type": "array", "description": "Every window that can put something in front of the app: its windows on every layer (alerts, sheets, panels) and system permission, password and save prompts; not the menu bar, the clock, the Dock, notifications or the client's own windows. The replan check skips a change outside them only when this is sent.", "items": {"$ref": "#/$defs/Rect"}},
         "frame": {"$ref": "#/$defs/Size"},

@@ -6,7 +6,7 @@
 use std::borrow::Cow;
 
 use freefall_client_core::backend::AxAction;
-use freefall_client_core::privacy::{AxNode, SECURE_BACKGROUND_FOCUS, SECURE_ROLE, TargetBinding};
+use freefall_client_core::privacy::{AxNode, PROGRESS_ROLE, SECURE_BACKGROUND_FOCUS, SECURE_ROLE, TargetBinding};
 use freefall_client_core::protocol::AxElement;
 
 /// How long UI Automation waits for the app each time it asks it something
@@ -19,6 +19,10 @@ pub const TIMED_OUT: i32 = 0x8013_1505_u32 as i32;
 /// so nothing may do it a second time without looking first.
 pub const NO_ANSWER: &str = "app_not_responding: the app did not answer in time, so this may or may not have \
 worked; look at a new screenshot before doing it again";
+
+/// The app did not answer a question that was asked before anything was done.
+pub const NOTHING_DONE: &str = "app_not_responding: the app did not answer in time, so nothing was done; look at a new \
+screenshot";
 
 /// How this client's UI Automation object is set up (`win::ax::automation`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,6 +55,7 @@ pub mod control {
     pub const SPINNER: i32 = 50016;
     pub const TAB_ITEM: i32 = 50019;
     pub const TEXT: i32 = 50020;
+    pub const PROGRESS_BAR: i32 = 50012;
     pub const TREE_ITEM: i32 = 50024;
     pub const DATA_ITEM: i32 = 50029;
     pub const DOCUMENT: i32 = 50030;
@@ -76,6 +81,7 @@ pub fn role(control_type: i32) -> &'static str {
         TEXT => "text",
         IMAGE => "image",
         WINDOW => "window",
+        PROGRESS_BAR => PROGRESS_ROLE,
         _ => "group",
     }
 }
@@ -327,6 +333,27 @@ pub fn unread_window(top_window: isize, process_id: u32, rect: [i64; 4]) -> UiaE
     }
 }
 
+/// Whether a window whose read failed with `code` still counts
+/// ([`unread_window`]): the app did not answer in time, or the window is there
+/// all the same. Only one that closed between the list and the read is left out.
+pub fn counts_as_unread(code: i32, is_there: bool) -> bool {
+    code == TIMED_OUT || is_there
+}
+
+/// The element UI Automation found under a point. None: it found nothing. An
+/// error (`code`, HRESULT) is not that: what is there is not known, so
+/// nothing is posted to it either.
+pub fn at_point<T>(found: Result<T, (i32, String)>) -> Result<Option<T>, String> {
+    match found {
+        Ok(e) => Ok(Some(e)),
+        Err((code, _)) if code >= 0 => Ok(None), // no error, no element
+        Err((TIMED_OUT, _)) => Err(NOTHING_DONE.into()),
+        Err((_, why)) => Err(format!(
+            "bad_command: nothing was done, the control at that point cannot be read ({why})"
+        )),
+    }
+}
+
 /// Bounds of one read, so a huge app cannot stall the session: it ends once
 /// MAX_NODES elements are kept, or MAX_SEEN were looked at (kept or not).
 pub const MAX_NODES: usize = 3000;
@@ -338,12 +365,19 @@ pub const MAX_DEPTH: usize = 40;
 pub struct Budget {
     pub kept: usize,
     pub seen: usize,
+    /// Something lies deeper than MAX_DEPTH: the read went on without it.
+    pub deeper: bool,
 }
 
 impl Budget {
     /// The read is over, whatever is left: after it, the list is not complete.
     pub fn spent(&self) -> bool {
         self.kept >= MAX_NODES || self.seen >= MAX_SEEN
+    }
+
+    /// The read left something out.
+    pub fn cut_short(&self) -> bool {
+        self.spent() || self.deeper
     }
 }
 
@@ -448,6 +482,8 @@ pub fn read_subtree<E: Cached>(
             }
             children.extend(read_subtree(&c, under, depth + 1, view, budget, read));
         }
+    } else if depth >= MAX_DEPTH && e.children().next().is_some() {
+        budget.deeper = true;
     }
     if !listed && !first_read && children.is_empty() {
         return None;
@@ -725,6 +761,7 @@ pub fn plan_act(e: &UiaElement, action: &AxAction, current: Option<&str>, backgr
 #[cfg(test)]
 mod tests {
     use super::*;
+    use freefall_client_core::backend::may_have_worked;
     use freefall_client_core::privacy::element_table;
 
     #[test]
@@ -843,6 +880,42 @@ mod tests {
         assert!(background.timeout_ms <= 2_000 && drive.timeout_ms <= 2_000);
         assert!(!background.focus_first && drive.focus_first);
         assert!(NO_ANSWER.starts_with("app_not_responding: "));
+    }
+
+    #[test]
+    fn what_may_have_happened_all_the_same_counts_as_done() {
+        // The task window and the session's own record go on from it.
+        assert!(may_have_worked(NO_ANSWER));
+        assert!(may_have_worked(&took_text("", "report", "rep").unwrap_err()));
+        for nothing in [
+            NOTHING_DONE,
+            "stale_target",
+            "element_disabled",
+            crate::winlist::MAY_BE_PASSWORD,
+        ] {
+            assert!(!may_have_worked(nothing), "{nothing}");
+        }
+    }
+
+    #[test]
+    fn a_window_that_cannot_be_read_counts_while_it_is_there() {
+        const E_FAIL: i32 = 0x8000_4005_u32 as i32;
+        assert!(counts_as_unread(TIMED_OUT, false));
+        assert!(counts_as_unread(E_FAIL, true), "its password field was not seen");
+        assert!(!counts_as_unread(E_FAIL, false), "it closed");
+    }
+
+    #[test]
+    fn a_point_that_cannot_be_read_is_not_an_empty_one() {
+        const E_FAIL: i32 = 0x8000_4005_u32 as i32;
+        assert_eq!(at_point(Ok(1)), Ok(Some(1)));
+        assert_eq!(at_point::<i32>(Err((0, String::new()))), Ok(None));
+        assert_eq!(
+            at_point::<i32>(Err((TIMED_OUT, String::new()))),
+            Err(NOTHING_DONE.into())
+        );
+        let why = at_point::<i32>(Err((E_FAIL, "failed".into()))).unwrap_err();
+        assert!(why.starts_with("bad_command: nothing was done"), "{why}");
     }
 
     #[test]
@@ -1514,7 +1587,14 @@ mod tests {
                 "button Send"
             ]
         );
-        assert_eq!(budget, Budget { kept: 8, seen: 12 });
+        assert_eq!(
+            budget,
+            Budget {
+                kept: 8,
+                seen: 12,
+                deeper: false
+            }
+        );
     }
 
     #[test]
@@ -1552,7 +1632,14 @@ mod tests {
         );
         assert!(rows.iter().any(|r| r == "button OK"), "{rows:?}");
         // The 7980 elements out of view were looked at, and none was kept.
-        assert_eq!(budget, Budget { kept: 23, seen: 8003 });
+        assert_eq!(
+            budget,
+            Budget {
+                kept: 23,
+                seen: 8003,
+                deeper: false
+            }
+        );
     }
 
     #[test]
@@ -1601,7 +1688,14 @@ mod tests {
         assert_eq!(kept(&page.children[0]), [("Old news", true), ("Pinned bar", false)]);
         assert_eq!(kept(&page.children[0].children[1]), [("Home", false)]);
         assert_eq!(listed(&e, [1280, 800]), ["document Example", "link Home"]);
-        assert_eq!(budget, Budget { kept: 4, seen: 8 });
+        assert_eq!(
+            budget,
+            Budget {
+                kept: 4,
+                seen: 8,
+                deeper: false
+            }
+        );
     }
 
     #[test]
@@ -1661,7 +1755,14 @@ mod tests {
                 "checkbox Dark mode"
             ]
         );
-        assert_eq!(budget, Budget { kept: 8, seen: 12 });
+        assert_eq!(
+            budget,
+            Budget {
+                kept: 8,
+                seen: 12,
+                deeper: false
+            }
+        );
     }
 
     #[test]
@@ -1681,7 +1782,14 @@ mod tests {
         };
         let (e, budget, _) = read_fake(&window);
         assert_eq!(listed(&e, [400, 300]), ["button Cannot say", "button Shown"]);
-        assert_eq!(budget, Budget { kept: 3, seen: 4 });
+        assert_eq!(
+            budget,
+            Budget {
+                kept: 3,
+                seen: 4,
+                deeper: false
+            }
+        );
         // With nothing in view under it, a root is kept alone: also a root
         // with no box (it bounds nothing, so a line under it is what is dropped).
         for (window, button) in [([0, 0, 400, 300], [10, -40, 80, 30]), ([0, 0, 0, 0], [10, 0, 80, 1])] {
@@ -1689,7 +1797,14 @@ mod tests {
             let (e, budget, _) = read_fake(&out(fake(control::WINDOW, "Window", window, vec![away])));
             assert_eq!(kept(&e), [("Scrolled away", true)], "for the gate only");
             assert!(listed(&e, [400, 300]).is_empty());
-            assert_eq!(budget, Budget { kept: 1, seen: 2 });
+            assert_eq!(
+                budget,
+                Budget {
+                    kept: 1,
+                    seen: 2,
+                    deeper: false
+                }
+            );
         }
     }
 
@@ -1738,7 +1853,8 @@ mod tests {
             budget,
             Budget {
                 kept: MAX_NODES,
-                seen: MAX_NODES
+                seen: MAX_NODES,
+                deeper: false
             }
         );
         // With one slot left, a hidden parent does not use it (it is kept,
@@ -1771,7 +1887,8 @@ mod tests {
             budget,
             Budget {
                 kept: 1,
-                seen: MAX_SEEN
+                seen: MAX_SEEN,
+                deeper: false
             }
         );
         // Deeper than MAX_DEPTH: cut there, as before.
@@ -1779,7 +1896,16 @@ mod tests {
         for _ in 0..MAX_DEPTH + 5 {
             deep = fake(GROUP, "Group", [0, 0, 10, 10], vec![deep]);
         }
-        assert_eq!(read_fake(&deep).1.kept, MAX_DEPTH + 1);
+        let budget = read_fake(&deep).1;
+        assert_eq!(budget.kept, MAX_DEPTH + 1);
+        // And the list says so: a password field may be down there.
+        assert!(budget.cut_short() && !budget.spent());
+        let mut whole = fake(GROUP, "Deepest", [0, 0, 10, 10], vec![]);
+        for _ in 0..MAX_DEPTH {
+            whole = fake(GROUP, "Group", [0, 0, 10, 10], vec![whole]);
+        }
+        let budget = read_fake(&whole).1;
+        assert_eq!((budget.kept, budget.cut_short()), (MAX_DEPTH + 1, false));
     }
 
     #[test]

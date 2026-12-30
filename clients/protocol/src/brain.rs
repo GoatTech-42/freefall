@@ -309,6 +309,10 @@ pub struct AxResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app: Option<String>,
     pub elements: Vec<AxElement>,
+    /// The read failed or left something out: a control that is not in
+    /// `elements` is unknown, not absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncated: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub windows: Option<Vec<[i64; 4]>>,
     /// Every window that can put something in front of the app (its windows

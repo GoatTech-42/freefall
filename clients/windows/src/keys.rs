@@ -239,6 +239,39 @@ pub fn pace_typing(events: &[PlannedEvent]) -> (Vec<PlannedEvent>, Vec<bool>) {
     (out, gap)
 }
 
+const MOVES_ON: [char; 3] = ['\n', '\r', '\t'];
+
+/// For each pause between typed characters (`pace_typing`), in order: whether
+/// the character before it is a Return or Tab, which may have moved the
+/// keyboard to another field.
+pub fn pauses_after_a_move(events: &[PlannedEvent]) -> Vec<bool> {
+    let (paced, gaps) = pace_typing(events);
+    let moved = |e: &PlannedEvent| matches!(e, PlannedEvent::Unicode { text } if text.starts_with(MOVES_ON));
+    let after = paced.iter().zip(gaps.iter().skip(1));
+    after.filter(|(_, gap)| **gap).map(|(e, _)| moved(e)).collect()
+}
+
+/// The batch types, or presses Return or Space: what goes into the field with
+/// the keyboard, or submits it.
+pub fn enters(events: &[PlannedEvent]) -> bool {
+    events.iter().any(|e| match e {
+        PlannedEvent::Unicode { text } => !text.is_empty(),
+        PlannedEvent::KeyDown { key } => matches!(virtual_key(key), Ok(Vk::Code(VK_RETURN | 0x20))),
+        _ => false,
+    })
+}
+
+/// The last key of the batch is a Return or Tab.
+pub fn ends_with_a_move(events: &[PlannedEvent]) -> bool {
+    let last = events.iter().rev().find_map(|e| match e {
+        PlannedEvent::Unicode { text } => text.chars().last().map(|c| MOVES_ON.contains(&c)),
+        PlannedEvent::KeyDown { key } => Some(matches!(virtual_key(key), Ok(Vk::Code(VK_RETURN | VK_TAB)))),
+        PlannedEvent::MouseDown { .. } => Some(false),
+        _ => None,
+    });
+    last == Some(true)
+}
+
 /// The Start-key chords as virtual keys, sorted: win, win+s and ctrl+esc
 /// (the brain's `APP_SEARCH_COMBOS` for Windows).
 const START_CHORDS: [&[u16]; 3] = [&[0x5B], &[0x53, 0x5B], &[0x1B, 0xA2]];
@@ -830,6 +863,27 @@ pub fn records_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_return_or_tab_is_known_to_drive_as_a_move() {
+        let text = |t: &str| PlannedEvent::Unicode { text: t.into() };
+        let press = |k: &str| {
+            [
+                PlannedEvent::KeyDown { key: k.into() },
+                PlannedEvent::KeyUp { key: k.into() },
+            ]
+        };
+        // One pause per character after the first: the one before "s" follows the Return.
+        assert_eq!(pauses_after_a_move(&[text("a\r\nse")]), [false, true, false]);
+        assert_eq!(pauses_after_a_move(&[text("ab"), text("c\td")]), [false, false, true]);
+        assert!(pauses_after_a_move(&press("return")).is_empty());
+        assert!(
+            ends_with_a_move(&[text("ada\n")]) && ends_with_a_move(&press("tab")) && ends_with_a_move(&press("enter"))
+        );
+        assert!(!ends_with_a_move(&[text("ada")]) && !ends_with_a_move(&press("down")) && !ends_with_a_move(&[]));
+        assert!(enters(&[text("a")]) && enters(&press("return")) && enters(&press("space")));
+        assert!(!enters(&press("tab")) && !enters(&press("a")) && !enters(&[]));
+    }
 
     #[test]
     fn named_letters_function_and_layout_keys() {

@@ -222,6 +222,7 @@ fn client_payloads_fit_the_spec() {
             query_id: "q".into(),
             app: Some("FixtureApp".into()),
             elements: els,
+            truncated: Some(true),
             windows: Some(vec![[0, 0, 10, 10]]),
             frame: Some([10, 10]),
         },

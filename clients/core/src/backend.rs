@@ -70,6 +70,19 @@ pub enum AxAction {
     Insert(String),
 }
 
+/// Whether an action or a post that failed with `error` may have happened, or
+/// happened in part: the app did not answer in time, or took some of the text.
+pub fn may_have_worked(error: &str) -> bool {
+    (error.starts_with("app_not_responding: ") && !error.contains("nothing was done"))
+        || [
+            "type_not_delivered: only a part",
+            "type_not_delivered: the box took only",
+            "type_not_delivered: the target control's text",
+        ]
+        .iter()
+        .any(|part| error.starts_with(part))
+}
+
 pub trait Accessibility {
     /// The bound target's accessibility tree, rects in pixels of the frame
     /// that shows `region` at `frame` size. Reads only that process.
@@ -104,6 +117,11 @@ pub trait Input {
     fn take_typed_check(&mut self) -> Option<TypedCheck> {
         None
     }
+    /// Whether the user said yes to the line `post` sends next, told before
+    /// every post. Without it a backend sends no key into what may be a
+    /// password field, also one a Return or Tab in the line moved on to, which
+    /// the session's own check before the line cannot see.
+    fn allow_secure(&mut self, _yes: bool) {}
     /// Post events. Background mode delivers to `target` only (no pointer
     /// takeover); drive mode posts system input. Returns `observed.via`.
     fn post(

@@ -12,7 +12,7 @@
 use freefall_client_core::backend::TypedCheck;
 use freefall_client_core::lines::Button;
 use freefall_client_core::plan::PlannedEvent;
-use freefall_client_core::privacy::TargetBinding;
+use freefall_client_core::privacy::{SECURE_FIELD, TargetBinding};
 use freefall_client_core::safety::{Decision, InputArbiter, UserEvent, UserEventKind};
 
 use crate::keys::{self, Vk};
@@ -263,6 +263,71 @@ pub fn part_typed(typed: bool, why: String) -> String {
     why
 }
 
+/// Why a line stopped at a field it moved on to by itself.
+pub const NEXT_MAY_BE_PASSWORD: &str = "the rest would go into what is or may be a password field";
+
+/// Characters, Return and Space: what goes into a field or submits it, as the
+/// session's own check before a line has it.
+pub fn enters(m: &Msg) -> bool {
+    match m {
+        Msg::Char { .. } => true,
+        Msg::Key { msg, vk } => *msg == WM_KEYDOWN && matches!(*vk, keys::VK_RETURN | 0x20),
+        _ => false,
+    }
+}
+
+/// The session asks once, before the line, whether its keys go into a password
+/// field. A Return or Tab since then, in this line or as the end of the last
+/// one, may have moved the keyboard into one: looked at again before the next
+/// key that would go into it. Not when the line has the user's yes.
+#[derive(Debug, Clone, Copy)]
+pub struct SecureCheck {
+    yes: bool,
+    moved: bool,
+    passed: bool,
+}
+
+impl SecureCheck {
+    /// `moved`: the last line ended with a Return or Tab.
+    pub fn new(yes: bool, moved: bool) -> Self {
+        SecureCheck {
+            yes,
+            moved,
+            passed: false,
+        }
+    }
+
+    /// The app took a Return or Tab of this line.
+    pub fn moved_on(&mut self) {
+        (self.moved, self.passed) = (true, false);
+    }
+
+    /// Before a key that `enters`. `own`: the window that gets it is or may be
+    /// a password field itself. `inside`, asked only after a move: the control
+    /// with the keyboard in it is or may be one. A page holds one somewhere
+    /// often, so before a move the session's own look at the focus stands.
+    /// `typed`: some of the line's text is out.
+    pub fn check(
+        &mut self,
+        typed: bool,
+        own: impl FnOnce() -> bool,
+        inside: impl FnOnce() -> bool,
+    ) -> Result<(), String> {
+        if self.yes || self.passed {
+            return Ok(());
+        }
+        if own() || (self.moved && inside()) {
+            return Err(if typed {
+                part_typed(true, NEXT_MAY_BE_PASSWORD.into())
+            } else {
+                SECURE_FIELD.into()
+            });
+        }
+        self.passed = true;
+        Ok(())
+    }
+}
+
 /// The keyboard is in a window of the app Freefall did not act in.
 pub const OTHER_WINDOW: &str = "other_window: the keyboard is in another window of this app";
 
@@ -288,8 +353,10 @@ const SILENT_MS: u64 = 2_000;
 /// character goes out: posted characters wait in one queue, but an app that is
 /// still opening the next field or window gives them to the old one. It has
 /// when it answers at once twice in a row. `left` is what the line may still
-/// wait for a busy app. `stopped`: the user pressed Esc twice.
+/// wait for a busy app. `typed`: some of the line's text is out, which its
+/// error then says (`part_typed`). `stopped`: the user pressed Esc twice.
 pub fn wait_taken(
+    typed: bool,
     left: &mut u64,
     ask: &mut dyn FnMut() -> Answer,
     stopped: &mut dyn FnMut() -> bool,
@@ -300,7 +367,7 @@ pub fn wait_taken(
         sleep(TAKE_MS);
         let mut took = TAKE_MS;
         if stopped() {
-            return Err("interrupted: Esc twice while typing".into());
+            return Err(part_typed(typed, "interrupted: Esc twice while typing".into()));
         }
         match ask() {
             Answer::AtOnce => at_once += 1,
@@ -316,7 +383,8 @@ pub fn wait_taken(
             return Ok(());
         }
         if silent >= SILENT_MS {
-            return Err("app_not_responding: the app does not answer, so the rest was not typed".into());
+            let why = "app_not_responding: the app does not answer, so the rest was not typed";
+            return Err(part_typed(typed, why.into()));
         }
     }
     Ok(())
@@ -785,6 +853,7 @@ mod tests {
     fn waiting(answers: &[Answer], left: u64, stop_at: usize) -> (Result<(), String>, usize, u64) {
         let (mut asked, mut looked, mut left) = (0, 0, left);
         let r = wait_taken(
+            false,
             &mut left,
             &mut || {
                 asked += 1;
@@ -822,6 +891,98 @@ mod tests {
         // Esc twice ends the line, and a line waits only so long in all.
         assert!(waiting(&[Late], line, 1).0.unwrap_err().starts_with("interrupted"));
         assert_eq!(waiting(&[Silent], 0, 99), (Ok(()), 0, 0));
+    }
+
+    #[test]
+    fn a_line_that_stops_waiting_says_that_some_of_it_is_typed() {
+        // "app_not_responding ... not typed" alone has the brain type all of it again.
+        for (answer, stop_at) in [(Answer::Silent, 99), (Answer::Late, 1)] {
+            let mut looked = 0;
+            let mut stopped = || {
+                looked += 1;
+                looked > stop_at
+            };
+            let why = wait_taken(
+                true,
+                &mut BUSY_LINE_MS.clone(),
+                &mut || answer,
+                &mut stopped,
+                &mut |_| {},
+            );
+            assert!(
+                why.unwrap_err()
+                    .starts_with("type_not_delivered: only a part of the text was typed (")
+            );
+        }
+    }
+
+    /// Posts `events` with the check before each key: what went out, and how
+    /// the line ended. The keyboard is in a password field after `fields`
+    /// moves.
+    fn posting(events: &[PlannedEvent], mut check: SecureCheck, fields: usize) -> (String, Result<(), String>) {
+        let (mut out, mut moves) = (String::new(), 0);
+        let mut waits = false;
+        for m in messages(events).unwrap() {
+            if enters(&m) {
+                if std::mem::take(&mut waits) {
+                    check.moved_on();
+                }
+                if let Err(e) = check.check(!out.is_empty(), || false, || moves >= fields) {
+                    return (out, Err(e));
+                }
+            }
+            match m {
+                Msg::Char { unit } => out.push(unit as u8 as char),
+                Msg::Key { msg: WM_KEYDOWN, vk } if moves_on(vk) => {
+                    out.push('|');
+                    moves += 1;
+                    waits = true;
+                }
+                _ => {}
+            }
+        }
+        (out, Ok(()))
+    }
+
+    #[test]
+    fn text_past_a_return_never_goes_into_a_password_field_without_a_yes() {
+        let line = |text: &str| [PlannedEvent::Unicode { text: text.into() }];
+        let (out, r) = posting(&line("ada\nsecret"), SecureCheck::new(false, false), 1);
+        assert_eq!(out, "ada|", "nothing of the second line");
+        assert_eq!(r, Err(part_typed(true, NEXT_MAY_BE_PASSWORD.into())));
+        let (out, r) = posting(&line("ada\nsecret"), SecureCheck::new(true, false), 1);
+        assert_eq!((out.as_str(), r), ("ada|secret", Ok(())), "with the yes");
+        let (out, r) = posting(&line("one\ntwo\nthree"), SecureCheck::new(false, false), 9);
+        assert_eq!((out.as_str(), r), ("one|two|three", Ok(())), "an ordinary text");
+        // Two lines: press return, then type. Nothing is out, so the brain asks.
+        let (out, r) = posting(&line("secret"), SecureCheck::new(false, true), 0);
+        assert_eq!((out.as_str(), r), ("", Err(SECURE_FIELD.into())));
+        // No move since the session looked: a page that holds one is no reason.
+        let (_, r) = posting(&line("ada"), SecureCheck::new(false, false), 0);
+        assert_eq!(r, Ok(()));
+        // The window itself is one: always.
+        let mut check = SecureCheck::new(false, false);
+        assert_eq!(check.check(false, || true, || false), Err(SECURE_FIELD.into()));
+    }
+
+    #[test]
+    fn return_and_space_are_looked_at_as_text_is() {
+        let key = |key: &str| {
+            messages(&[
+                PlannedEvent::KeyDown { key: key.into() },
+                PlannedEvent::KeyUp { key: key.into() },
+            ])
+            .unwrap()
+        };
+        for (name, want) in [
+            ("return", true),
+            ("space", true),
+            ("tab", false),
+            ("escape", false),
+            ("down", false),
+        ] {
+            assert_eq!(key(name).iter().any(enters), want, "{name}");
+        }
     }
 
     #[test]

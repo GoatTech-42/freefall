@@ -15,7 +15,7 @@
 
 use std::collections::HashMap;
 
-use freefall_client_core::privacy::{AxNode, ProcessProbe, SECURE_ROLE, TargetBinding};
+use freefall_client_core::privacy::{AxNode, PROGRESS_ROLE, ProcessProbe, SECURE_ROLE, TargetBinding};
 
 /// AT-SPI role name (Accessible.GetRoleName) to a normalized role. The second
 /// value is true for protected text, listed by role and frame only.
@@ -37,6 +37,7 @@ pub fn role(name: &str) -> (&'static str, bool) {
         "label" | "static" | "paragraph" | "heading" | "caption" => ("text", false),
         "image" | "icon" => ("image", false),
         "frame" | "window" | "dialog" => ("window", false),
+        "progress bar" => (PROGRESS_ROLE, false),
         _ => ("group", false),
     }
 }

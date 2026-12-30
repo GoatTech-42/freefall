@@ -20,7 +20,7 @@ use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::Variant::{VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_BOOL};
 use windows::Win32::UI::Accessibility::{
     IUIAutomation, IUIAutomationElement, IUIAutomationTextPattern, IUIAutomationValuePattern, TreeScope_Subtree,
-    UIA_IsPasswordPropertyId, UIA_TextPatternId, UIA_ValuePatternId,
+    UIA_HasKeyboardFocusPropertyId, UIA_IsPasswordPropertyId, UIA_TextPatternId, UIA_ValuePatternId,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyboardLayout, HKL, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, IsWindowEnabled,
@@ -71,6 +71,10 @@ pub struct WinInput {
     /// The window that took a Return or Tab as the last key of a line: the
     /// next line's keys wait until it is done with it.
     moved_on: Option<isize>,
+    /// The last drive batch ended with a Return or Tab: focus may still move.
+    drive_moved: bool,
+    /// The user said yes to the next line (`Input::allow_secure`).
+    allow_secure: bool,
     /// Whether the last drive post may still bring a window forward (#939).
     moving: keys::Moving,
     held: Held,
@@ -228,16 +232,21 @@ fn uia_holds_password(uia: Option<&IUIAutomation>, h: HWND) -> bool {
     let Some(uia) = uia else {
         return true;
     };
-    let truth = variant_true();
-    // SAFETY: read-only UIA queries on a window of the target.
+    // SAFETY: a read-only UIA query on a window of the target.
+    match unsafe { uia.ElementFromHandle(h) } {
+        Ok(el) => holds_password(uia, &el),
+        Err(_) => true,
+    }
+}
+
+/// `el` is a password field, or one is inside it; true when that cannot be read.
+fn holds_password(uia: &IUIAutomation, el: &IUIAutomationElement) -> bool {
+    // SAFETY: read-only UIA queries on an element of the target.
     unsafe {
-        let Ok(el) = uia.ElementFromHandle(h) else {
-            return true;
-        };
         if el.CurrentIsPassword().map(|b| b.as_bool()).unwrap_or(true) {
             return true;
         }
-        let Ok(cond) = uia.CreatePropertyCondition(UIA_IsPasswordPropertyId, &truth) else {
+        let Ok(cond) = uia.CreatePropertyCondition(UIA_IsPasswordPropertyId, &variant_true()) else {
             return true;
         };
         match el.FindFirst(TreeScope_Subtree, &cond) {
@@ -246,6 +255,59 @@ fn uia_holds_password(uia: Option<&IUIAutomation>, h: HWND) -> bool {
             Err(e) => e.code().is_err(),
         }
     }
+}
+
+/// The window itself is a password field, or that cannot be read.
+fn is_password_window(uia: Option<&IUIAutomation>, h: HWND) -> bool {
+    // SAFETY: read-only UIA queries on a window of the target.
+    is_password_style(h)
+        || uia
+            .and_then(|uia| unsafe { uia.ElementFromHandle(h).ok()?.CurrentIsPassword().ok() })
+            .is_none_or(|b| b.as_bool())
+}
+
+/// The control with the keyboard in `h` is or may be a password field: the one
+/// UI Automation says has it, else anything in `h`. Fails closed.
+fn focus_may_be_password(uia: Option<&IUIAutomation>, h: HWND) -> bool {
+    let Some(uia) = uia else {
+        return true;
+    };
+    // SAFETY: read-only UIA queries on a window of the target.
+    unsafe {
+        let Ok(window) = uia.ElementFromHandle(h) else {
+            return true;
+        };
+        let Ok(cond) = uia.CreatePropertyCondition(UIA_HasKeyboardFocusPropertyId, &variant_true()) else {
+            return true;
+        };
+        match window.FindFirst(TreeScope_Subtree, &cond) {
+            Ok(el) => is_password_or_inside(uia, &el),
+            Err(e) if e.code().is_err() => true,
+            Err(_) => holds_password(uia, &window), // it names none
+        }
+    }
+}
+
+/// Drive: the control with the keyboard is or may be a password field.
+fn real_focus_may_be_password(uia: Option<&IUIAutomation>) -> bool {
+    let Some(uia) = uia else {
+        return true;
+    };
+    // SAFETY: a read-only UIA query.
+    match unsafe { uia.GetFocusedElement() } {
+        Ok(el) => is_password_or_inside(uia, &el),
+        Err(e) => e.code().is_err(), // no error: nothing has it
+    }
+}
+
+/// `el` is a password field, is in one or holds one, or that cannot be read. A
+/// page that only says it has the keyboard itself may have it in any field.
+fn is_password_or_inside(uia: &IUIAutomation, el: &IUIAutomationElement) -> bool {
+    // SAFETY: a read-only UIA query on a live element.
+    let Ok(pid) = (unsafe { el.CurrentProcessId() }) else {
+        return true;
+    };
+    is_password_or_under(uia, el, pid as u32) || holds_password(uia, el)
 }
 
 /// Password, or possibly password, by style or by UI Automation.
@@ -580,9 +642,10 @@ fn ask(h: isize) -> Answer {
 }
 
 /// Wait until `h` has taken the Return or Tab posted to it.
-fn wait_taken(h: isize, left: &mut u64) -> Result<(), String> {
+fn wait_taken(h: isize, typed: bool, left: &mut u64) -> Result<(), String> {
     let (mut esc, start) = (background::EscTwice::new(), Instant::now());
     background::wait_taken(
+        typed,
         left,
         &mut || ask(h),
         // SAFETY: GetAsyncKeyState only reads key state.
@@ -669,7 +732,7 @@ impl WinInput {
             return Ok(None);
         };
         let Some(gesture) = gesture.filter(|_| !is_covered) else {
-            if !at_point::ignores_messages(&uia, h) {
+            if !at_point::ignores_messages(&uia, h)? {
                 return Ok(None);
             }
             return Err(if is_covered {
@@ -790,15 +853,18 @@ impl WinInput {
         let mut presses = 0usize;
         // What this line may still wait for a busy app.
         let mut left = background::BUSY_LINE_MS;
-        if takes_keys && let Some(h) = self.moved_on.take() {
-            wait_taken(h, &mut left)?;
+        let moved_on = if takes_keys { self.moved_on.take() } else { None };
+        if let Some(h) = moved_on {
+            wait_taken(h, false, &mut left)?;
         }
+        let mut secure = background::SecureCheck::new(self.allow_secure, moved_on.is_some());
 
         // A line whose read-back cannot start is unverified (public #3454),
         // except on a password field, which is never read.
         let mut typed_check = None;
         if has_unicode {
             let h = self.resolve_key_hwnd(uia, &mut to, target, text)?;
+            secure.check(false, || is_password_window(uia, h), || focus_may_be_password(uia, h))?;
             if expected.is_some() {
                 match self.begin_readback(h, target) {
                     Ok(rb) => readback = Some(rb),
@@ -822,11 +888,20 @@ impl WinInput {
                     }
                 )
             {
-                wait_taken(h, &mut left)?;
+                wait_taken(h, typed_any, &mut left)?;
                 self.moved_on = None;
+                secure.moved_on();
                 if to.has_focus {
                     to = KeysTo::default(); // it may have gone on to another field
                 }
+            }
+            if background::enters(&m) {
+                let h = self.resolve_key_hwnd(uia, &mut to, target, text).map_err(part_typed)?;
+                secure.check(
+                    typed_any,
+                    || is_password_window(uia, h),
+                    || focus_may_be_password(uia, h),
+                )?;
             }
             match m {
                 Msg::Mouse { msg, x, y, wparam } => {
@@ -889,7 +964,7 @@ impl WinInput {
                         Some(h) => probe::hwnd(h),
                         None => self.resolve_key_hwnd(uia, &mut to, target, text).map_err(part_typed)?,
                     };
-                    post_key(h, msg, vk)?;
+                    post_key(h, msg, vk).map_err(part_typed)?;
                     self.posted.note(msg, vk, h.0 as isize, target);
                     typed_any |= has_unicode;
                     if background::moves_on(vk) {
@@ -898,7 +973,7 @@ impl WinInput {
                 }
                 Msg::Char { unit } => {
                     let h = self.resolve_key_hwnd(uia, &mut to, target, text).map_err(part_typed)?;
-                    post(h, background::WM_CHAR, unit as usize, 1)?;
+                    post(h, background::WM_CHAR, unit as usize, 1).map_err(part_typed)?;
                     typed_any = true;
                 }
                 Msg::Sleep { ms } => std::thread::sleep(Duration::from_millis(ms)),
@@ -1059,15 +1134,44 @@ impl WinInput {
         let on_target = |w: isize| target.is_none_or(|t| takes_input(HWND(w as *mut _), t));
         let is_start =
             |w: isize| probe::image_path(probe::pid_of(probe::hwnd(w))).is_some_and(|p| keys::is_start_image(&p));
+        let moved = std::mem::take(&mut self.drive_moved);
         let mut watch = keys::TypingWatch::new(&user_input, &modifiers, &front, &on_target);
         if std::mem::take(&mut task(&self.task).moving) {
             self.moving.acted();
         }
-        if after_start || self.moving.before_text(events) {
+        let still_moving = after_start || self.moving.before_text(events);
+        if still_moving {
             watch = watch.after_a_move();
         }
         if after_start {
             watch = watch.after_start_key(&is_start);
+        }
+        // The session looked at the focus before a Return or Tab of the last
+        // line had moved it, or before one in this line does: looked at again.
+        let allowed = self.allow_secure;
+        let after_a_move = keys::pauses_after_a_move(events);
+        let moved_before = moved && keys::enters(events) && !allowed;
+        let uia = if moved_before || (!allowed && after_a_move.contains(&true)) {
+            self.uia().cloned()
+        } else {
+            None
+        };
+        let mut after_a_move = after_a_move.into_iter();
+        let mut left = background::BUSY_LINE_MS;
+        let mut look_again = |typed: bool| {
+            wait_taken(front(), typed, &mut left)?;
+            background::SecureCheck::new(allowed, true).check(
+                typed,
+                || false,
+                || real_focus_may_be_password(uia.as_ref()),
+            )
+        };
+        if moved_before {
+            look_again(false)?;
+            watch.check(&self.held)?; // the user may have done something meanwhile
+            if still_moving {
+                watch = watch.after_a_move();
+            }
         }
         self.swapped = keys::swap_for_batch(&self.held, events, self.swapped, || {
             // SAFETY: a plain system metric read.
@@ -1083,10 +1187,16 @@ impl WinInput {
             &mut |ms| std::thread::sleep(Duration::from_millis(ms)),
             &mut |ms, held| {
                 std::thread::sleep(Duration::from_millis(ms));
-                watch.check(held)
+                watch.check(held)?;
+                if after_a_move.next() == Some(true) && !allowed {
+                    look_again(true)?;
+                    watch.check(held)?;
+                }
+                Ok(())
             },
         );
         self.held_layout.after_batch(&self.held, layout);
+        self.drive_moved = keys::ends_with_a_move(events) || (moved && keys::only_pauses(events));
         self.moving.sent(events, driven.is_ok());
         driven?;
         if keys::is_start_key(events) {
@@ -1124,6 +1234,10 @@ impl Input for WinInput {
             Mode::Drive => self.drive(events, target),
             Mode::DryRun | Mode::Guide => Err("bad_command: nothing is posted in this mode".into()),
         }
+    }
+
+    fn allow_secure(&mut self, yes: bool) {
+        self.allow_secure = yes;
     }
 
     fn take_typed_check(&mut self) -> Option<TypedCheck> {

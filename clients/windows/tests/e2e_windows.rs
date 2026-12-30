@@ -457,6 +457,14 @@ fn fixture_target(fx: &Fixture) -> TargetBinding {
     target
 }
 
+/// The fixture as it is, and as Windows scales an app that knows no scaling.
+const SCALINGS: [&[&str]; 2] = [&[], &["--unaware"]];
+
+/// A place in the fixture's own layout (440 wide) on the screen.
+fn on_screen([left, top, right, _]: [i32; 4], x: i32, y: i32) -> (i32, i32) {
+    (left + x * (right - left) / 440, top + y * (right - left) / 440)
+}
+
 /// The fixture's password box is black in the picture, and the plain field
 /// above it is not.
 #[test]
@@ -465,15 +473,23 @@ fn a_password_field_is_black_in_the_picture() {
         return;
     }
     win::init().unwrap();
-    let fx = fixture();
-    let target = fixture_target(&fx);
-    let (_, [left, top, ..]) = fixture_window(target);
-    let mut capture = win::capture::WinCapture::new(Some(target)).unwrap();
-    let p = private_picture(&mut capture, target);
-    // JPEG keeps black only nearly black.
-    let dark = |x: i32, y: i32| p.at(left + x, top + y).iter().all(|c| *c < 40);
-    assert!(dark(250, 66), "the password box: {:?}", p.at(left + 250, top + 66));
-    assert!(!dark(250, 26), "the name box: {:?}", p.at(left + 250, top + 26));
+    for args in SCALINGS {
+        let fx = fixture_with(args);
+        let target = fixture_target(&fx);
+        let (_, shown) = fixture_window(target);
+        let mut capture = win::capture::WinCapture::new(Some(target)).unwrap();
+        let p = private_picture(&mut capture, target);
+        let at = |x, y| {
+            let (x, y) = on_screen(shown, x, y);
+            p.at(x, y)
+        };
+        // JPEG keeps black only nearly black.
+        let dark = |c: [u8; 3]| c.iter().all(|c| *c < 40);
+        for x in [110, 180, 250, 390] {
+            assert!(dark(at(x, 66)), "{args:?}: the password box at {x}: {:?}", at(x, 66));
+        }
+        assert!(!dark(at(250, 26)), "{args:?}: the name box: {:?}", at(250, 26));
+    }
 }
 
 /// The picture is black for a classic box without UI Automation too, so what
@@ -485,18 +501,21 @@ fn ui_automation_alone_finds_the_password_field() {
         return;
     }
     win::init().unwrap();
-    let fx = fixture();
-    let target = fixture_target(&fx);
-    let (hwnd, [left, top, ..]) = fixture_window(target);
-    let found = win::secrets::told_by_uia(hwnd).expect("the fixture answers");
-    let has = |x: i32, y: i32| {
-        let (x, y) = (f64::from(left + x), f64::from(top + y));
-        found
-            .iter()
-            .any(|r| x >= r[0] && x < r[0] + r[2] && y >= r[1] && y < r[1] + r[3])
-    };
-    assert!(has(250, 66), "{found:?}");
-    assert!(!has(250, 26), "{found:?}");
+    for args in SCALINGS {
+        let fx = fixture_with(args);
+        let target = fixture_target(&fx);
+        let (hwnd, shown) = fixture_window(target);
+        let found = win::secrets::told_by_uia(hwnd).expect("the fixture answers");
+        let has = |x: i32, y: i32| {
+            let (x, y) = on_screen(shown, x, y);
+            let (x, y) = (f64::from(x), f64::from(y));
+            found
+                .iter()
+                .any(|r| x >= r[0] && x < r[0] + r[2] && y >= r[1] && y < r[1] + r[3])
+        };
+        assert!(has(250, 66), "{args:?}: {found:?}");
+        assert!(!has(250, 26), "{args:?}: {found:?}");
+    }
 }
 
 /// What a menu or dialog without a capture item is drawn from.
@@ -1246,11 +1265,12 @@ fn background_typing_delivers_to_unfocused_child_controls_and_catches_drops() {
     assert_eq!(text_of(rich_rw), "Hello");
     assert_eq!(text_of(edit_ro), "fixed");
 
-    // A drag that goes down on the password field does not make it the key
-    // target (only click and double lines do, as the core's `clicked`):
-    // typing still goes to the field clicked last (public #1155 review).
+    // A drag is refused in Background, and one that would go down on the
+    // password field does not make it the key target: typing still goes to
+    // the field clicked last (public #1155 review).
     let (px, py) = center(edit_pw);
-    b.input
+    let err = b
+        .input
         .post(
             &[
                 PlannedEvent::MouseMove { x: px, y: py },
@@ -1261,7 +1281,8 @@ fn background_typing_delivers_to_unfocused_child_controls_and_catches_drops() {
             Mode::Background,
             Some(target),
         )
-        .unwrap();
+        .unwrap_err();
+    assert!(err.starts_with("background_drag: "), "{err}");
     clear_focus();
     b.input
         .post(

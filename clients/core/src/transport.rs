@@ -940,7 +940,10 @@ mod tests {
             let _ = wait.recv_timeout(Duration::from_secs(20));
         });
         let mut t = WsTransport::connect_with(&url, Duration::from_secs(5), Duration::from_millis(300)).unwrap();
-        t.send_binary(vec![0; 16 << 20]).unwrap();
+        for _ in 0..16 {
+            // Windows takes one write whole, however long, while its buffer has room.
+            t.send_binary(vec![0; 1 << 20]).unwrap();
+        }
         let end = Instant::now() + Duration::from_secs(15);
         let why = loop {
             match t.recv(Duration::from_millis(50)) {

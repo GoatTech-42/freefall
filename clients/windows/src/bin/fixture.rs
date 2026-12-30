@@ -4,7 +4,8 @@
 //! It prints `ready pid=N` once shown, `pressed name=TEXT` on every press of
 //! the button, and exits by itself after two minutes. `--dialog` also opens a
 //! plain window that belongs to it, and `--affinity=N` gives that one this
-//! `SetWindowDisplayAffinity`.
+//! `SetWindowDisplayAffinity`. Its sizes are real pixels at every display
+//! scale; with `--unaware` Windows scales it, as it does an old app.
 
 #[cfg(not(windows))]
 fn main() {
@@ -27,6 +28,7 @@ mod app {
     use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, WPARAM};
     use windows::Win32::Graphics::Gdi::{COLOR_WINDOW, CreateSolidBrush, HBRUSH};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
     use windows::Win32::UI::WindowsAndMessaging::{
         BN_CLICKED, BS_PUSHBUTTON, CreateWindowExW, DefWindowProcW, DispatchMessageW, ES_AUTOHSCROLL, ES_PASSWORD,
         GetDlgItem, GetMessageW, GetWindowTextW, HMENU, IDC_ARROW, KillTimer, LoadCursorW, MSG, PostQuitMessage,
@@ -112,6 +114,9 @@ mod app {
     pub fn run() -> windows::core::Result<()> {
         // SAFETY: a plain Win32 window on this thread with its message loop.
         unsafe {
+            if !std::env::args().any(|a| a == "--unaware") {
+                SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)?;
+            }
             let instance = GetModuleHandleW(None)?;
             let class = w!("FreefallFixture");
             let wc = WNDCLASSW {

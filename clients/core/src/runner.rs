@@ -461,6 +461,9 @@ pub struct RunHooks {
     pub control: Option<Control>,
     /// Launches apps, folders and URLs for `open` lines in Drive mode.
     pub opener: Option<crate::session::Opener>,
+    /// A self-hosted vendor and the address the launcher gave its own brain
+    /// for it. The brain got it in its own environment, not in this one.
+    pub base_url: Option<(&'static str, String)>,
 }
 
 impl RunHooks {
@@ -476,6 +479,7 @@ impl RunHooks {
             speaker: None,
             control: None,
             opener: None,
+            base_url: None,
         }
     }
 }
@@ -608,8 +612,13 @@ pub fn run_with_ui(
     } else {
         output(format!("{NOT_VERIFIED} at {}", a.brain));
     }
+    let given = hooks.base_url.take();
+    let base_url = |vendor: &str| match &given {
+        Some((name, url)) if *name == vendor => Some(url.clone()),
+        _ => disclosure::env_base_url(vendor),
+    };
     // A brain on another machine gets every frame: named, never "this computer".
-    output(disclosure::line_for(&created, &disclosure::env_base_url, &a.brain));
+    output(disclosure::line_for(&created, &base_url, &a.brain));
     // No request, no frame: a bare launch (the Linux menu entry, the Windows
     // Start menu check) only checks the connection and sends no frame. The
     // binaries give such a run the fake backends, so no screen backend (on
@@ -630,7 +639,7 @@ pub fn run_with_ui(
     if let Some(gate) = &mut hooks.consent {
         // A brain on another machine receives the screen itself, and its
         // servers are not on this computer whatever it reports.
-        let recipients = disclosure::recipients_for(&created, &disclosure::env_base_url, &a.brain);
+        let recipients = disclosure::recipients_for(&created, &base_url, &a.brain);
         // Keep reading the socket while the user reads the question: the
         // brain's keepalive closed a session left unread for about 40 s
         // (public #2555). Nothing read here is acted on before the yes.
@@ -1719,6 +1728,38 @@ mod tests {
         assert_eq!(err, "no screen sent: you did not accept");
         assert_eq!(brain.join().unwrap().frames, 0);
         assert!(asked.borrow()[0].contains("OpenAI is new"), "{:?}", asked.borrow());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_yes_for_one_own_server_is_not_a_yes_for_the_next() {
+        let path = consent_file("own-server");
+        let run = |address: &str, screen_local: bool, answers: &[Option<&str>]| {
+            let (url, brain) = stub_brain(serde_json::json!({
+                "session": "s_1", "brain": "freefall/0.2", "provider": "openai-compatible:qwen3-vl",
+                "decider": "local", "stt": "off", "voice_local": false, "screen_local": screen_local
+            }));
+            let a = parse_args(&s(&["--brain", &url, "--text", "hi", "--seconds", "5"])).unwrap();
+            let (mut hooks, asked) = real_hooks(&path, answers);
+            hooks.base_url = Some(("openai-compatible", address.into()));
+            let done = run_with_output("test", &a, fakes::backends(None).0, hooks, |_| {});
+            brain.join().unwrap();
+            let asked = asked.borrow().clone();
+            (done.is_ok(), asked)
+        };
+        let (ran, asked) = run("https://a.example/v1", false, &[Some("\n")]);
+        assert!(ran && asked[0].contains("server at a.example"), "{asked:?}");
+        assert_eq!(
+            run("https://a.example/v1", false, &[]),
+            (true, vec![]),
+            "accepted before"
+        );
+        let (ran, asked) = run("https://b.example/v1", false, &[Some("n\n")]);
+        assert!(!ran && asked[0].contains("at b.example is new"), "{asked:?}");
+        // Nobody receives anything: nothing to ask.
+        assert_eq!(run("http://localhost:8000/v1", true, &[]), (true, vec![]));
+        // The brain says otherwise: it may read another address.
+        assert_eq!(run("http://localhost:8000/v1", false, &[Some("n\n")]).1.len(), 1);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 

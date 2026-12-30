@@ -591,7 +591,7 @@ fn ensure_brain_now(app: &App, start: bool) -> BrainStatus {
     if !start {
         let status = brain.status();
         app.bridge.set_owner(brain.owner());
-        app.mic_check.brain(brain.owner(), None);
+        app.mic_check.brain(brain.owner());
         return status;
     }
     let exe = std::env::current_exe().unwrap_or_default();
@@ -621,7 +621,9 @@ fn ensure_brain_now(app: &App, start: bool) -> BrainStatus {
     // Sessions present this brain's owner proof; Drive needs it.
     app.bridge.set_owner(brain.owner());
     app.bridge.set_brain_url(brain.url());
-    app.mic_check.brain(brain.owner(), Some(brain.url()));
+    app.bridge.set_server(settings.own_server());
+    app.mic_check.brain(brain.owner());
+    app.mic_check.brain_at(brain.url(), settings.own_server());
     if let Some(note) = brain.moved_note() {
         app.log.line(&format!("brain: {note}"));
     }

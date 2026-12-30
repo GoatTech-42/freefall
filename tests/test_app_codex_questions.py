@@ -1,12 +1,13 @@
 """clients/app/core/src/codex.py: what the desktop app asks about the Codex CLI."""
 
-import http.server
 import importlib.util
 import json
 import threading
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 
 import pytest
+from loopback_http import LoopbackHTTPServer
 
 from freefall.providers import chatgpt
 
@@ -71,7 +72,7 @@ def test_the_list_is_asked_without_a_turn_and_the_app_server_is_closed(ask, monk
 
 
 def test_ollamas_models_are_asked_only_on_this_computer(ask, monkeypatch, capsys):
-    class Tags(http.server.BaseHTTPRequestHandler):
+    class Tags(BaseHTTPRequestHandler):
         def do_GET(self):
             asked.append(self.path)
             self.send_response(200)
@@ -82,7 +83,7 @@ def test_ollamas_models_are_asked_only_on_this_computer(ask, monkeypatch, capsys
             pass
 
     asked = []
-    server = http.server.HTTPServer(("127.0.0.1", 0), Tags)
+    server = LoopbackHTTPServer(("127.0.0.1", 0), Tags)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
         monkeypatch.setenv("FREEFALL_OLLAMA_BASE_URL", f"http://127.0.0.1:{server.server_port}/v1")

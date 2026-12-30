@@ -14,13 +14,13 @@ mod extra;
 mod system;
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use freefall_app_core::brain::{self, BrainManager, BrainStatus};
 use freefall_app_core::bridge::{AppError, Bridge, BridgeConfig, EventSink, MODES, TASK_SECONDS, TaskInfo, TaskState};
 use freefall_app_core::history::History;
-use freefall_app_core::hotkey::HotkeySupport;
+use freefall_app_core::hotkey::{HotkeySupport, Recorder};
 use freefall_app_core::i18n::{self, Lang};
 use freefall_app_core::keys::KeyStore;
 use freefall_app_core::log::{self, Log};
@@ -30,8 +30,9 @@ use freefall_app_core::onboarding::Flow;
 use freefall_app_core::os::AppEntry;
 use freefall_app_core::os::{self, BackendFactory, FakeFactory, OsFactory};
 use freefall_app_core::overlay::OverlayModel;
-use freefall_app_core::settings::{SettingsStore, Speech};
+use freefall_app_core::settings::{SettingsStore, Speech, UNREAD_COPY};
 use freefall_app_core::speech::{self, Voice};
+use freefall_app_core::stop::{self, Stops};
 use freefall_app_core::voice::Ptt;
 use freefall_client_core::protocol::DEFAULT_BRAIN_URL;
 use freefall_client_core::ui::CompanionState;
@@ -72,13 +73,18 @@ pub(crate) struct App {
     starting: AtomicUsize,
     /// The brain in use is one the user started: it has its own keys.
     foreign_brain: AtomicBool,
-    /// Raised by Stop: a request that still waits for the brain is dropped.
-    cancelled: AtomicU64,
+    stops: Stops,
+    /// Requests that wait for the brain: Stop drops them too.
+    waiting: AtomicUsize,
+    /// A new shortcut is being recorded in Settings.
+    pub(crate) recorder: Recorder,
+    /// One registration of the shortcuts at a time.
+    pub(crate) registering: Mutex<()>,
     /// One settings change at a time: each one reads, merges and writes.
     pub(crate) changing: Mutex<()>,
     /// A task runs: Freefall's windows are out of every screen capture.
     unseen: AtomicBool,
-    /// Stop in the tray menu, usable only while a task runs.
+    /// Stop in the tray menu, usable only while there is something to stop.
     stop_item: OnceLock<MenuItem<tauri::Wry>>,
     /// The confirm pill is open, and the window it took the keyboard from.
     pill: Mutex<Option<Option<isize>>>,
@@ -103,7 +109,48 @@ impl Drop for Starting {
     }
 }
 
+/// A request that waits for the brain, until this is dropped.
+struct Waiting(AppHandle);
+
+impl Waiting {
+    fn new(handle: &AppHandle) -> Self {
+        handle.state::<Arc<App>>().waiting.fetch_add(1, Ordering::SeqCst);
+        stop_offered(handle);
+        Waiting(handle.clone())
+    }
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        self.0.state::<Arc<App>>().waiting.fetch_sub(1, Ordering::SeqCst);
+        stop_offered(&self.0);
+    }
+}
+
+/// Stop is there for a waiting request and for a running task: in the tray
+/// menu, and its shortcut even while another one is recorded.
+fn stop_offered(app: &AppHandle) {
+    let state = app.state::<Arc<App>>();
+    if state.recorder.on() {
+        // Registering waits for the main thread, which may be this one.
+        let (handle, state) = (app.clone(), state.inner().clone());
+        std::thread::spawn(move || extra::register_talk(&handle, &state));
+    }
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let state = handle.state::<Arc<App>>();
+        if let Some(stop) = state.stop_item.get() {
+            let _ = stop.set_enabled(state.stoppable());
+        }
+    });
+}
+
 impl App {
+    /// Something runs, or waits for the brain.
+    pub(crate) fn stoppable(&self) -> bool {
+        self.unseen.load(Ordering::SeqCst) || self.waiting.load(Ordering::SeqCst) > 0
+    }
+
     /// The chosen model has what it needs: its key (saved here, or in the
     /// environment the brain inherits), or it needs none. A brain the user
     /// started brings its own keys, so nothing here can say it has none.
@@ -258,11 +305,9 @@ fn task_runs(app: &AppHandle, running: bool) -> bool {
     if state.unseen.swap(running, Ordering::SeqCst) == running {
         return false;
     }
+    stop_offered(app);
     let handle = app.clone();
     on_main(app, move || {
-        if let Some(stop) = handle.state::<Arc<App>>().stop_item.get() {
-            let _ = stop.set_enabled(running);
-        }
         for label in [POPOVER, OVERLAY, PILL] {
             if let Some(w) = handle.get_webview_window(label) {
                 let _ = w.set_content_protected(running);
@@ -408,24 +453,23 @@ fn boot(app: State<'_, Arc<App>>, locale: Option<String>) -> Boot {
 const ASK_WAIT: std::time::Duration = std::time::Duration::from_secs(75);
 
 #[tauri::command]
-async fn ask(app: State<'_, Arc<App>>, text: String, mode: String, app_name: Option<String>) -> Result<u64, AppError> {
+async fn ask(
+    handle: AppHandle,
+    app: State<'_, Arc<App>>,
+    text: String,
+    mode: String,
+    app_name: Option<String>,
+) -> Result<u64, AppError> {
     let app = app.inner().clone();
+    let since = app.stops.count();
     tauri::async_runtime::spawn_blocking(move || {
         if let Some(e) = app.refusal(&mode, app_name.as_deref()) {
             return Err(e);
         }
         // A saved key or a new model restarts the brain: the request waits for it instead of failing.
-        let end = std::time::Instant::now() + ASK_WAIT;
-        let asked = app.cancelled.load(Ordering::SeqCst);
-        while app.brain_starting() && !app.bridge.busy() && std::time::Instant::now() < end {
-            if app.cancelled.load(Ordering::SeqCst) != asked {
-                return Err(AppError {
-                    code: "cancelled",
-                    detail: None,
-                });
-            }
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
+        let starting = || app.brain_starting() && !app.bridge.busy();
+        let _waiting = starting().then(|| Waiting::new(&handle));
+        app.stops.hold(since, &starting, ASK_WAIT)?;
         // Read again: the settings may have changed while it waited.
         if let Some(e) = app.refusal(&mode, app_name.as_deref()) {
             return Err(e);
@@ -433,7 +477,7 @@ async fn ask(app: State<'_, Arc<App>>, text: String, mode: String, app_name: Opt
         // The Demo model never acts; this also keeps the talk key and the box alike.
         let mode = freefall_app_core::models::effective_mode(&app.settings.get().provider, &mode).to_string();
         app.voice.stop();
-        app.bridge.ask(&text, &mode, app_name.as_deref())
+        app.stops.start(since, &app.bridge, &text, &mode, app_name.as_deref())
     })
     .await
     .map_err(|_| AppError {
@@ -469,23 +513,21 @@ fn overlay_model(app: State<'_, Arc<App>>) -> OverlayModel {
 
 #[tauri::command]
 fn stop_task(app: State<'_, Arc<App>>, id: u64) -> bool {
-    app.voice.stop();
-    app.ptt.abort();
-    app.bridge.stop(id)
+    let ran = app.bridge.stop(id);
+    stop::quiet(&app.voice, &app.ptt, Some(id));
+    ran
 }
 
-/// The same stop for whatever runs now, from outside the window.
+/// The same stop for whatever runs or waits now, from outside the window.
 pub(crate) fn stop_now(handle: &AppHandle) {
     let app = handle.state::<Arc<App>>();
-    app.voice.stop();
-    app.ptt.abort();
-    app.bridge.stop_running();
+    app.stops.everything(&app.bridge, &app.voice, &app.ptt);
 }
 
 /// Stop pressed while the request still waits for the brain (it has no id yet).
 #[tauri::command]
 fn ask_cancel(app: State<'_, Arc<App>>) {
-    app.cancelled.fetch_add(1, Ordering::SeqCst);
+    app.stops.waiting();
 }
 
 #[tauri::command]
@@ -591,7 +633,7 @@ fn ensure_brain_now(app: &App, start: bool) -> BrainStatus {
     if !start {
         let status = brain.status();
         app.bridge.set_owner(brain.owner());
-        app.mic_check.brain(brain.owner(), None);
+        app.mic_check.brain(brain.owner());
         return status;
     }
     let exe = std::env::current_exe().unwrap_or_default();
@@ -621,7 +663,9 @@ fn ensure_brain_now(app: &App, start: bool) -> BrainStatus {
     // Sessions present this brain's owner proof; Drive needs it.
     app.bridge.set_owner(brain.owner());
     app.bridge.set_brain_url(brain.url());
-    app.mic_check.brain(brain.owner(), Some(brain.url()));
+    app.bridge.set_server(settings.own_server());
+    app.mic_check.brain(brain.owner());
+    app.mic_check.brain_at(brain.url(), settings.own_server());
     if let Some(note) = brain.moved_note() {
         app.log.line(&format!("brain: {note}"));
     }
@@ -760,6 +804,7 @@ fn main() {
             extra::server_set,
             extra::history_remove,
             extra::list_displays,
+            extra::shortcut_recording,
             extra::onboarding
         ])
         .setup(move |tauri_app| {
@@ -785,6 +830,12 @@ fn main() {
                 _ => Log::default(),
             };
             log.line(&format!("Freefall {} starts", env!("CARGO_PKG_VERSION")));
+            if !settings.lost().is_empty() {
+                log.line(&format!(
+                    "settings: could not use {}; the file as it was is {UNREAD_COPY}",
+                    settings.lost().join(", ")
+                ));
+            }
             let (microphone, speaker): (Box<dyn mic::Microphone>, Box<dyn speech::Speaker>) = if fake {
                 (
                     Box::new(mic::ToneMic::default()),
@@ -850,7 +901,10 @@ fn main() {
                 flow: Mutex::new(None),
                 starting: AtomicUsize::new(0),
                 foreign_brain: AtomicBool::new(false),
-                cancelled: AtomicU64::new(0),
+                stops: Stops::default(),
+                waiting: AtomicUsize::new(0),
+                recorder: Recorder::default(),
+                registering: Mutex::new(()),
                 changing: Mutex::new(()),
                 unseen: AtomicBool::new(false),
                 stop_item: OnceLock::new(),
@@ -907,11 +961,13 @@ fn main() {
                 let blur_handle = handle.clone();
                 w.on_window_event(move |e| match e {
                     WindowEvent::Focused(false) if cfg!(windows) => {
+                        extra::recording_over(&blur_handle);
                         if let Some(a) = blur_handle.try_state::<Arc<App>>() {
                             *a.blurred.lock().unwrap() = Some(std::time::Instant::now());
                         }
                     }
                     WindowEvent::Focused(false) => {
+                        extra::recording_over(&blur_handle);
                         // The first-run guide stays open while it is being used.
                         let onboarded = blur_handle
                             .try_state::<Arc<App>>()

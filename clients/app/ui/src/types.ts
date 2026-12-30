@@ -155,6 +155,8 @@ export interface SettingsView {
   /** There is a log folder to open. */
   logs: boolean
   /** Why an extra shortcut does not work now. */
+  /** Not everything in the settings file could be read at the start. */
+  settings_lost: boolean
   shortcut_errors: { open?: string; stop?: string }
   /** A key is saved for the user's own server. */
   server_key: boolean

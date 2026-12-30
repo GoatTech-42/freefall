@@ -46,7 +46,7 @@ const global = computed(() => props.view.hotkey.state === 'global' && !!props.vi
 const hint = computed(() => {
   const h = props.view.hotkey
   if (h.state === 'wayland') return t('talk.wayland')
-  return h.state === 'failed' ? format('talk.failed', { detail: h.detail }) : ''
+  return h.state === 'failed' ? t('talk.failed') : ''
 })
 
 /** Background mode acts inside one app: it must be chosen before anything starts. */

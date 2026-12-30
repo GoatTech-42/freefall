@@ -25,13 +25,15 @@ clients/app/
   started is never stopped.
 - Bridge: runs `freefall-client-core`'s session against the brain with the OS backend (`freefall-linux`
   or `freefall-windows`, cfg-gated) or the fakes (`--fake`). One task at a time. Stop injects Esc twice into
-  the session's user-input monitor, so held input is released as the client already does. Stop also drops a
-  request that still waits for the brain to start (`ask_cancel`).
+  the session's user-input monitor, so held input is released as the client already does. Stop, in the window, the
+  tray menu or its shortcut, also drops a request that still waits for the brain to start, and never waits for the
+  speaker or the microphone.
 - Keys: `keyring` crate (Keychain, Credential Manager, Secret Service), service `ai.freefall.app`,
   account = the env var name, as the macOS app. A key is written from the UI and never sent back; the
   only reader builds the brain's environment (plus `FREEFALL_APP_KEYS` with names only). Values print as
-  `<redacted>` and are never logged. Keys of other services that the app itself was started with are left out of the
-  brain's environment, unless its config file names them.
+  `<redacted>` and are never logged. The app's own environment goes along to the brain, minus a list of well-known
+  secrets of other services (`FOREIGN_SECRETS`: GitHub, AWS, npm, Hugging Face and the like). Any other name passes,
+  and so does one that the brain's config file names.
 - Log: `freefall.log` in the app's local data folder, two files of 512 KB at most: times and errors, never what was
   typed, said or asked. Settings, General, More opens the folder.
 - A task ends after 1 hour (`TASK_SECONDS`).
@@ -94,7 +96,8 @@ headless binaries set none of it and behave as before.
   know where they are.
 - Settings, Privacy, More: apps the model never sees. Their windows are black in every picture, as those of password
   managers are, and such an app can not be shared on its own.
-- The overlay, the pill and the popover are left out of screen pictures only while a task runs.
+- The overlay, the pill and the popover are left out of screen pictures only while a task runs, on Windows and
+  macOS. Linux has no such switch: there Freefall's own windows are in the pictures when they are on the screen.
 - Not done: companion that follows the pointer, drawings on another display for a task in one app, HiDPI scaling
   of drawings beyond the core's points, `draw.event`.
 
@@ -105,13 +108,15 @@ headless binaries set none of it and behave as before.
   with `tauri-plugin-global-shortcut` (press and release); no webview can register or listen to shortcuts.
   Where nothing can turn speech into text (`Settings::speech`: no local model or server, no OpenAI key, no DeepSeek
   planner), the microphone leads to that setting and the shortcut says so, before anything is recorded.
-  Recorder in Settings; the backend validates it (one key, at least one modifier, no system combinations).
+  Recorder in Settings; the backend validates it (one key, at least one modifier, no system combinations). While
+  a new one is recorded the shortcuts in use are off, except Stop when there is something to stop; they are back
+  when it ends, when the window loses the focus or hides, and 3 seconds after the page last said it records.
 - Wayland: no global shortcut. The UI says so and the microphone in the box is the way to talk. The GlobalShortcuts
   portal is not used yet.
 - Microphone behind a `Microphone` trait: a fake, a synthetic tone (`--fake`), `pw-record`/`arecord` on
   Linux (already 24 kHz mono PCM16), cpal (WASAPI) on Windows. It is opened on press and closed on release, and
   let go after 60 s if the release is lost. It is also open while its level shows in Settings, Voice, and
-  during the test there, which does nothing on the screen. Settings names the microphone to use; one that is not
+  during the test there, which does nothing on the screen; one that is unplugged is closed after a second. Settings names the microphone to use; one that is not
   connected is an error, never another one. Audio goes out as `audio_in` media frames (header `>BdI`, PCM16
   little endian, 40 ms chunks) and `input.audio.end`, as `Audio.swift` and the brain's `media()` expect. The
   brain transcribes it, names the task, and runs it; "No speech heard" and busy errors end the voice task.
@@ -139,6 +144,8 @@ headless binaries set none of it and behave as before.
 - Ready page: what this computer still needs, and a first dry run, offered only when a model can answer.
 - Permissions per OS: Linux checks the display, the portal (Wayland), AT-SPI, a tray host and a recorder;
   Windows has nothing to grant except the microphone and says the elevated-window Esc limit.
+- Settings that cannot be used (a newer version's, or a damaged file) fall back one by one; the file as it was is
+  kept as `settings-unread.json`, and the home page says so.
 - Settings: models, voice, brain (start automatically, the display to share when there are several, shortcuts that open Freefall and stop the task), privacy (per-app notes through the brain's
   `notes --json`, clear history, What is sent), general (language override, theme, launch at login by XDG autostart
   entry or the per-user Run key, daily update check and Check now through `update check --json`, run the guide
@@ -212,7 +219,7 @@ has run on GitHub. Tauri's own bundler downloads its tools (WiX, NSIS, linuxdepl
 |---|---|
 | `freefall-client-core` incl. draw, UI events, confirmations, audio | ran and passed on Linux |
 | `freefall-app-core`: 90 unit tests, 11 integration tests against the real brain (fake model), a scripted brain and its own tools | ran and passed on Linux |
-| UI: Vitest (162 tests, both languages), `vue-tsc`, `vite build` | ran and passed |
+| UI: Vitest (170 tests, both languages), `vue-tsc`, `vite build` | ran and passed |
 | Drive: consent and owner proof against the real brain and a stand-in; X11 Drive e2e (XTest, GTK fixture, takeover, Esc twice) under Xvfb | ran and passed (`clients/linux/scripts/e2e.sh`) |
 | Packaging: deb and rpm built, deb extracted and run under Xvfb; SHA256SUMS; actionlint and workflow policy | ran |
 | Tauri shell on Linux under Xvfb (no window manager, no compositor): popover, IPC, CSP, capabilities, overlay, pill, onboarding walk-through with the Demo model, history, settings (before the redesign of the popover), speech-model list from the real brain, shortcut recorder, Talk button and Ctrl+Space (tone microphone) through the real brain to a finished task | ran; screenshots in the session notes |

@@ -32,6 +32,15 @@ const boot = (over = {}) => vi.fn(async () => ({ run: 7, lang: 'en', fake: false
 const entry = (o = {}) => ({ uid: '6-1', text: 'open mail', mode: 'guide', app: null, state: 'done', started_ms: Date.now(), lines: [], error: null, ...o })
 
 describe('App', () => {
+  it('says at the start that settings were lost, once', async () => {
+    await start({ settingsGet: vi.fn(async () => view({ settings_lost: true })) })
+    expect(w.get('[role="alert"]').text()).toContain('Look through Settings, also at the apps the model never sees')
+    await ask('open settings')
+    expect(w.find('[role="alert"]').exists()).toBe(false)
+    w.unmount()
+    await start()
+    expect(w.find('[role="alert"]').exists()).toBe(false)
+  })
   it('asks with the chosen mode and clears the box', async () => {
     const { api } = await start()
     await mode('guide')

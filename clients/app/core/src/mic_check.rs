@@ -16,13 +16,46 @@ use freefall_client_core::protocol::Mode;
 
 /// The level is read many times a second; without a reader the microphone closes.
 const UNREAD: Duration = Duration::from_secs(1);
+/// A microphone that gave sound and then nothing for this long is gone.
+const SILENT: Duration = Duration::from_secs(1);
+/// One that has just opened may take longer: a wireless headset changes its connection first.
+const OPENING: Duration = Duration::from_secs(5);
 /// Longest the brain may take to say what it heard.
 const ANSWER: Duration = Duration::from_secs(40);
+
+/// How loud a microphone is, and since when it says nothing. Silence is sound
+/// too: an open microphone always sends samples.
+#[derive(Default)]
+struct Level {
+    now: AtomicU32,
+    /// When it opened, then when the last samples came; None while it is closed.
+    heard: Mutex<Option<(Instant, Duration)>>,
+}
+
+impl Level {
+    fn set(&self, level: f32, patience: Duration) {
+        self.now.store(level.to_bits(), Ordering::SeqCst);
+        *self.heard.lock().unwrap() = Some((Instant::now(), patience));
+    }
+    fn close(&self) {
+        self.now.store(0, Ordering::SeqCst);
+        *self.heard.lock().unwrap() = None;
+    }
+    fn gone(&self) -> bool {
+        self.heard
+            .lock()
+            .unwrap()
+            .is_some_and(|(at, patience)| at.elapsed() > patience)
+    }
+    fn get(&self) -> f64 {
+        f32::from_bits(self.now.load(Ordering::SeqCst)).into()
+    }
+}
 
 /// A microphone that also says how loud it is.
 struct Metered {
     inner: Box<dyn Microphone>,
-    level: Arc<AtomicU32>,
+    level: Arc<Level>,
 }
 
 impl Microphone for Metered {
@@ -30,15 +63,18 @@ impl Microphone for Metered {
         self.inner.choose(device);
     }
     fn start(&mut self, mut sink: SampleSink) -> Result<(), String> {
+        self.level.set(0.0, OPENING);
         let level = self.level.clone();
-        self.inner.start(Box::new(move |samples| {
-            level.store((audio::level(samples) as f32).to_bits(), Ordering::SeqCst);
-            sink(samples);
-        }))
+        self.inner
+            .start(Box::new(move |samples| {
+                level.set(audio::level(samples) as f32, SILENT);
+                sink(samples);
+            }))
+            .inspect_err(|_| self.level.close())
     }
     fn stop(&mut self) {
         self.inner.stop();
-        self.level.store(0, Ordering::SeqCst);
+        self.level.close();
     }
     fn running(&self) -> bool {
         self.inner.running()
@@ -47,6 +83,8 @@ impl Microphone for Metered {
         self.inner.label()
     }
 }
+
+const GONE: &str = "the microphone sends nothing any more";
 
 struct Meter {
     mic: Metered,
@@ -82,9 +120,9 @@ impl BackendFactory for Hearing {
 pub struct MicCheck {
     bridge: Bridge,
     talk: Ptt,
-    talk_level: Arc<AtomicU32>,
+    talk_level: Arc<Level>,
     meter: Arc<Mutex<Meter>>,
-    meter_level: Arc<AtomicU32>,
+    meter_level: Arc<Level>,
 }
 
 impl MicCheck {
@@ -92,7 +130,7 @@ impl MicCheck {
     pub fn new(cfg: BridgeConfig, fake: bool, talk: Box<dyn Microphone>, meter: Box<dyn Microphone>) -> Self {
         let factory: Arc<dyn BackendFactory> = if fake { Arc::new(FakeFactory) } else { Arc::new(Hearing) };
         let bridge = Bridge::new(cfg, factory, Arc::new(NullSink));
-        let (talk_level, meter_level) = (Arc::<AtomicU32>::default(), Arc::<AtomicU32>::default());
+        let (talk_level, meter_level) = (Arc::<Level>::default(), Arc::<Level>::default());
         MicCheck {
             talk: Ptt::new(
                 bridge.clone(),
@@ -115,11 +153,14 @@ impl MicCheck {
     }
 
     /// The brain in use now, as the app's own tasks know it.
-    pub fn brain(&self, owner: Option<OwnerToken>, url: Option<&str>) {
+    pub fn brain(&self, owner: Option<OwnerToken>) {
         self.bridge.set_owner(owner);
-        if let Some(url) = url {
-            self.bridge.set_brain_url(url);
-        }
+    }
+
+    /// Where it is, and the user's own server it was started with.
+    pub fn brain_at(&self, url: &str, server: Option<&str>) {
+        self.bridge.set_brain_url(url);
+        self.bridge.set_server(server);
     }
 
     pub fn choose(&self, device: &str) {
@@ -133,9 +174,17 @@ impl MicCheck {
     /// itself soon after nobody asks any more.
     pub fn level(&self) -> Result<f64, String> {
         if self.talk.recording() {
-            return Ok(f32::from_bits(self.talk_level.load(Ordering::SeqCst)).into());
+            return if self.talk_level.gone() {
+                Err(GONE.into())
+            } else {
+                Ok(self.talk_level.get())
+            };
         }
         let mut m = self.meter.lock().unwrap();
+        if m.asked.is_some() && self.meter_level.gone() {
+            m.close();
+            return Err(GONE.into());
+        }
         if m.asked.is_none() {
             m.mic.start(Box::new(|_| {}))?;
             let meter = self.meter.clone();
@@ -152,7 +201,7 @@ impl MicCheck {
             });
         }
         m.asked = Some(Instant::now());
-        Ok(f32::from_bits(self.meter_level.load(Ordering::SeqCst)).into())
+        Ok(self.meter_level.get())
     }
 
     pub fn begin(&self) -> Result<(), AppError> {
@@ -239,6 +288,23 @@ mod tests {
         }
         assert!(!mic.running_now(), "closed by itself");
         assert_eq!(c.level(), Ok(0.0), "and it opens again");
+        assert_eq!(mic.opened(), 2);
+    }
+
+    #[test]
+    fn an_unplugged_microphone_is_closed_and_said_instead_of_freezing_the_level() {
+        let mic = FakeMic::default();
+        let c = check(&FakeMic::default(), &mic);
+        c.level().unwrap();
+        mic.feed(&[i16::MAX; 100]);
+        let (start, end) = (Instant::now(), Instant::now() + Duration::from_secs(20));
+        // Asked all the time, as the page does.
+        while c.level().is_ok() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(start.elapsed() >= SILENT && Instant::now() < end);
+        assert!(!mic.running_now(), "closed");
+        assert_eq!(c.level(), Ok(0.0), "and tried again");
         assert_eq!(mic.opened(), 2);
     }
 

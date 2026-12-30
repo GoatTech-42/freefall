@@ -2,6 +2,9 @@
 //! can register a global one at all. Registration itself is in the shell
 //! (Tauri's global-shortcut plugin); this part is pure and tested.
 
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
 use serde::Serialize;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -180,6 +183,45 @@ pub fn layouts_now() -> usize {
     }
 }
 
+/// The shortcuts that are registered now. While a new one is recorded the old
+/// ones are off, or their keys would act and never reach the recorder. Stop
+/// stays on as long as there is something to stop.
+pub fn live(recording: bool, stoppable: bool) -> &'static [&'static str] {
+    match (recording, stoppable) {
+        (false, _) => &["talk", "open", "stop"],
+        (true, true) => &["stop"],
+        (true, false) => &[],
+    }
+}
+
+/// Longest the shortcuts stay off without a word from the page that records:
+/// a page that is gone cannot say that it is done.
+pub const RECORDING_LEASE: Duration = Duration::from_secs(3);
+
+/// Whether a new shortcut is being recorded, and when the page last said so.
+#[derive(Default)]
+pub struct Recorder(Mutex<Option<Instant>>);
+
+impl Recorder {
+    pub fn on(&self) -> bool {
+        self.0.lock().unwrap().is_some()
+    }
+    /// The page records. True when that is new.
+    pub fn renew(&self, now: Instant) -> bool {
+        self.0.lock().unwrap().replace(now).is_none()
+    }
+    /// It is over. True when it was still on.
+    pub fn end(&self) -> bool {
+        self.0.lock().unwrap().take().is_some()
+    }
+    pub fn lapsed(&self, now: Instant) -> bool {
+        self.0
+            .lock()
+            .unwrap()
+            .is_some_and(|t| now.duration_since(t) > RECORDING_LEASE)
+    }
+}
+
 /// Can this session register a global shortcut?
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "state", rename_all = "kebab-case")]
@@ -256,6 +298,23 @@ mod tests {
         assert_eq!(layouts_from_xkb("rules: evdev\nlayout:     us,ru\nvariant:"), 2);
         assert_eq!(layouts_from_xkb("layout: us\n"), 1);
         assert_eq!(layouts_from_xkb(""), 1);
+    }
+
+    #[test]
+    fn recording_turns_the_shortcuts_off_but_never_a_needed_stop() {
+        assert_eq!(live(false, false), ["talk", "open", "stop"]);
+        assert!(live(true, false).is_empty());
+        assert_eq!(live(true, true), ["stop"]);
+    }
+
+    #[test]
+    fn a_page_that_is_gone_does_not_keep_the_shortcuts_off() {
+        let (r, start) = (Recorder::default(), Instant::now());
+        assert!(!r.on() && !r.lapsed(start));
+        assert!(r.renew(start) && !r.renew(start + Duration::from_secs(2)));
+        assert!(!r.lapsed(start + Duration::from_secs(4)), "it said so two seconds ago");
+        assert!(r.lapsed(start + Duration::from_secs(6)));
+        assert!(r.on() && r.end() && !r.end());
     }
 
     #[test]

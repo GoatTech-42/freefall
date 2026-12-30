@@ -13,7 +13,7 @@ import SwitchRow from './SwitchRow.vue'
 
 // Settings, Voice: the talk shortcut, who turns speech into text, spoken answers.
 const props = defineProps<{
-  api: Pick<Api, 'speechStatus' | 'speechInstall' | 'speechCancel' | 'speechRemove' | 'onSpeech' | 'keySet' | 'keyCheck' | 'openKeyPage' | 'settingsGet' | 'micList' | 'micLevel' | 'micTestBegin' | 'micTestEnd' | 'openMicSettings'>
+  api: Pick<Api, 'speechStatus' | 'speechInstall' | 'speechCancel' | 'speechRemove' | 'onSpeech' | 'keySet' | 'keyCheck' | 'openKeyPage' | 'settingsGet' | 'micList' | 'micLevel' | 'micTestBegin' | 'micTestEnd' | 'openMicSettings' | 'shortcutRecording'>
   view: SettingsView
 }>()
 const emit = defineEmits<{ set: [Record<string, unknown>]; changed: [SettingsView] }>()
@@ -30,8 +30,10 @@ async function saved() {
   document.querySelector<HTMLElement>('[data-testid="stt"]')?.focus()
 }
 const s = computed(() => props.view.settings)
+/** The model keeps everything here, the voice too: no key changes that. */
+const here = computed(() => s.value.provider === 'local' || (s.value.provider === 'server' && !props.view.recipients.length))
 // The next key combination becomes the talk shortcut; the backend checks it.
-const recording = useRecorder((combo) => emit('set', { talk_shortcut: combo }))
+const recording = useRecorder(props.api, (combo) => emit('set', { talk_shortcut: combo }))
 const speech = ref<SpeechStatus | null>(null)
 const progress = reactive<Record<string, number>>({})
 const problem = ref('')
@@ -123,7 +125,7 @@ onBeforeUnmount(() => {
       <button type="button" class="btn" data-testid="record" :aria-pressed="recording" @click="recording = !recording" @blur="recording = false">{{ t(recording ? 'voice.recording' : 'voice.record') }}</button>
       <button v-if="!recording && s.talk_shortcut !== view.default_talk" type="button" class="btn quiet" data-testid="talk-reset" @click="emit('set', { talk_shortcut: view.default_talk })">{{ t('voice.reset') }}</button>
     </div>
-    <p v-if="view.hotkey.state === 'failed'" class="err" role="alert">{{ format('talk.failed', { detail: view.hotkey.detail }) }}</p>
+    <p v-if="view.hotkey.state === 'failed'" class="err" role="alert">{{ t('shortcut.failed') }}</p>
     <p v-else-if="view.hotkey.state === 'wayland'" class="mute sm gap-ts">{{ t('talk.wayland') }}</p>
     <p v-if="view.layouts > 1" class="mute sm gap-ts">{{ t('voice.layouts') }}</p>
   </div>
@@ -132,8 +134,8 @@ onBeforeUnmount(() => {
     <span class="lb">{{ t('stt.title') }}</span>
     <SelectMenu data-testid="stt" :name="t('stt.title')" :options="sources" :model-value="source" @update:model-value="setSource" />
     <template v-if="view.speech.state === 'off'">
-      <p class="mute sm gap-ts" data-testid="stt-note">{{ t(s.provider === 'local' ? 'stt.off.local' : 'stt.off') }}</p>
-      <div v-if="openai && s.provider !== 'local'" class="panel card"><KeyField :api="api" :provider="openai" :saved="false" :button="t('key.save')" @saved="saved" /></div>
+      <p class="mute sm gap-ts" data-testid="stt-note">{{ t(here ? 'stt.off.local' : 'stt.off') }}</p>
+      <div v-if="openai && !here" class="panel card"><KeyField :api="api" :provider="openai" :saved="false" :button="t('key.save')" @saved="saved" /></div>
     </template>
     <p v-else class="mute sm gap-ts" data-testid="stt-note">{{ note }}</p>
   </div>

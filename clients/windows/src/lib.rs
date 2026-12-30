@@ -240,6 +240,7 @@ fn real(
         control: None,
         // open lines in Drive: the Windows shell.
         opener: Some(Box::new(win::open::open_line)),
+        base_url: None,
     };
     runner::run_with_output(CLIENT_NAME, a, backends, hooks, output)
 }

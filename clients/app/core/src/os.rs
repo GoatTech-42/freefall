@@ -197,6 +197,7 @@ impl BackendFactory for OsFactory {
                 speaker: None,
                 control: None,
                 opener: None,
+                base_url: None,
             },
         })
     }
@@ -277,6 +278,7 @@ impl BackendFactory for OsFactory {
                 speaker: None,
                 control: None,
                 opener: Some(Box::new(freefall_windows::win::open::open_line)),
+                base_url: None,
             },
         })
     }

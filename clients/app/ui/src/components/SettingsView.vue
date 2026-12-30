@@ -134,11 +134,11 @@ async function checkUpdate() {
         <MoreGroup v-if="view.hotkey.state !== 'wayland'" :active="!!(view.settings.open_shortcut || view.settings.stop_shortcut)">
           <div class="grp panel">
             <ShortcutField
-              data-testid="open-shortcut" :label="t('shortcut.open')" :hint="t('shortcut.open.hint')" :combo="view.settings.open_shortcut" :failed="view.shortcut_errors.open"
+              data-testid="open-shortcut" :api="api" :label="t('shortcut.open')" :hint="t('shortcut.open.hint')" :combo="view.settings.open_shortcut" :failed="view.shortcut_errors.open"
               @set="(v) => set({ open_shortcut: v })"
             />
             <ShortcutField
-              data-testid="stop-shortcut" :label="t('shortcut.stop')" :hint="t('shortcut.stop.hint')" :combo="view.settings.stop_shortcut" :failed="view.shortcut_errors.stop"
+              data-testid="stop-shortcut" :api="api" :label="t('shortcut.stop')" :hint="t('shortcut.stop.hint')" :combo="view.settings.stop_shortcut" :failed="view.shortcut_errors.stop"
               @set="(v) => set({ stop_shortcut: v })"
             />
           </div>

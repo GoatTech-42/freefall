@@ -8,6 +8,7 @@
 //!   only as environment.
 //! - [`log`]: a small log for problem reports, without anything the user typed or asked.
 //! - [`overlay`]: the companion overlay and confirm pill model.
+//! - [`stop`]: Stop, wherever it is pressed.
 //! - [`i18n`]: Dutch and English strings.
 
 pub mod audio;
@@ -32,6 +33,7 @@ pub mod permissions;
 pub mod ready;
 pub mod settings;
 pub mod speech;
+pub mod stop;
 pub mod voice;
 
 pub use freefall_client_core as client_core;

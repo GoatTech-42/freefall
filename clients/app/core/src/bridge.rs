@@ -48,7 +48,7 @@ pub struct AppError {
 }
 
 impl AppError {
-    fn new(code: &'static str) -> Self {
+    pub(crate) fn new(code: &'static str) -> Self {
         AppError { code, detail: None }
     }
     pub(crate) fn with(code: &'static str, detail: impl Into<String>) -> Self {
@@ -162,6 +162,8 @@ struct Shared {
     owner: Option<OwnerToken>,
     /// Where the brain really is when the launcher moved it off a busy port.
     brain_url: Option<String>,
+    /// The address of the user's own server the brain of this app was started with.
+    server: Option<String>,
     /// The display full screen tasks share, by its key. None: display 1.
     display: Option<String>,
     /// Where the display of the running full screen task begins: the drawings
@@ -194,6 +196,7 @@ impl Bridge {
                 drive_consent: false,
                 owner: None,
                 brain_url: None,
+                server: None,
                 display: None,
                 drawn_at: None,
             })),
@@ -236,6 +239,12 @@ impl Bridge {
 
     pub fn set_owner(&self, token: Option<OwnerToken>) {
         self.shared.lock().unwrap().owner = token;
+    }
+
+    /// The user's own server the brain of this app was started with: the live
+    /// consent question names its address.
+    pub fn set_server(&self, url: Option<&str>) {
+        self.shared.lock().unwrap().server = url.map(str::to_string);
     }
 
     pub fn overlay(&self) -> OverlayModel {
@@ -393,12 +402,20 @@ impl Bridge {
 
     /// Stop whatever runs now (the tray menu names no task).
     pub fn stop_running(&self) -> bool {
-        let running = self
-            .tasks()
-            .iter()
-            .find(|t| t.state == TaskState::Running)
-            .map(|t| t.id);
-        running.is_some_and(|id| self.stop(id))
+        self.running().is_some_and(|id| self.stop(id))
+    }
+
+    /// The task that runs now.
+    pub fn running(&self) -> Option<u64> {
+        let s = self.shared.lock().unwrap();
+        s.tasks.iter().find(|t| t.state == TaskState::Running).map(|t| t.id)
+    }
+
+    /// The running task was told to stop and has not ended yet, or just has.
+    #[cfg(test)]
+    pub(crate) fn stopping(&self) -> bool {
+        let s = self.shared.lock().unwrap();
+        s.stop.as_ref().is_none_or(|f| f.load(Ordering::SeqCst))
     }
 
     fn update(&self, id: u64, f: impl FnOnce(&mut TaskInfo)) {
@@ -451,18 +468,20 @@ impl Bridge {
         self.emit_overlay();
     }
 
+    /// Where the brain of this app sends to, when that is the user's own
+    /// server. Another brain was started with an address of its own.
+    fn server_given(&self) -> Option<(&'static str, String)> {
+        let s = self.shared.lock().unwrap();
+        s.owner.as_ref()?;
+        Some(("openai-compatible", s.server.clone()?))
+    }
+
     /// The consent question of a real run, shown on the confirm pill. Enter (a
     /// yes) comes back for Now, `n` for Cancel; no answer in two minutes, or a
     /// Stop, is no answer at all (the run then sends no frame). `idle` reads the
     /// brain socket, so the session outlives a slow answer (public #2555).
     fn ask_consent(&self, question: &str, idle: &mut dyn FnMut()) -> Option<String> {
-        let shown = question
-            .split(" No screen is sent before you accept.")
-            .next()
-            .unwrap_or(question)
-            .chars()
-            .take(400)
-            .collect::<String>();
+        let shown = pill_question(question);
         {
             let mut s = self.shared.lock().unwrap();
             s.answers.retain(|a| a.confirm_id != CONSENT_ID);
@@ -587,6 +606,7 @@ impl Bridge {
             .owner
             .as_ref()
             .map(|t| t.expose().to_string());
+        prepared.hooks.base_url = self.server_given();
         // Real runs: the client core asks who receives the screen before the first frame and
         // keeps the answer in ~/.freefall/client-consent.json, as the command-line clients do.
         // Here the question goes to the confirm pill and the answer comes back from it.
@@ -680,6 +700,17 @@ fn with_stop(mut inner: UserMonitor, stop: Arc<AtomicBool>) -> UserMonitor {
         }
         events
     })
+}
+
+/// The consent question as the pill shows it: who is new comes first, since a
+/// long list scrolls, and nobody on it is left out.
+fn pill_question(question: &str) -> String {
+    let end = question.rfind(" No screen is sent before you accept.");
+    let asked = &question[..end.unwrap_or(question.len())];
+    match asked.rfind(" The recipients changed since") {
+        Some(at) => format!("{} {}", asked[at..].trim(), &asked[..at]),
+        None => asked.to_string(),
+    }
 }
 
 /// How long the UI waits for a finished task in tests.
@@ -929,6 +960,39 @@ mod tests {
         assert_eq!(b.tasks()[0].note.as_deref(), Some("There are 12 files."));
         let sent = serde_json::to_value(rec.0.lock().unwrap().last().unwrap()).unwrap();
         assert_eq!(sent["note"], "There are 12 files.", "the window gets it");
+    }
+
+    #[test]
+    fn everyone_on_the_consent_question_is_named_and_who_is_new_comes_first() {
+        let names: Vec<String> = (0..30).map(|i| format!("the service number {i}")).collect();
+        let q = format!(
+            "Freefall sends your screen to {}, while this run lasts. The recipients changed since you last accepted: \
+             {} is new. No screen is sent before you accept. Press Enter to accept",
+            names.join(", "),
+            names[29]
+        );
+        let shown = pill_question(&q);
+        assert!(names.iter().all(|n| shown.contains(n)), "{shown}");
+        assert!(shown.starts_with("The recipients changed") && shown.find("number 29").unwrap() < 100);
+        assert!(shown.ends_with("while this run lasts."), "{shown}");
+        assert_eq!(
+            pill_question("Send it? No screen is sent before you accept. Enter"),
+            "Send it?"
+        );
+    }
+
+    #[test]
+    fn only_the_brain_of_this_app_was_given_the_own_server() {
+        let (b, _) = bridge("ws://127.0.0.1:1/v1/session");
+        b.set_server(Some("https://a.example/v1"));
+        assert_eq!(b.server_given(), None, "someone else's brain");
+        b.set_owner(Some(OwnerToken::from_string("t")));
+        assert_eq!(
+            b.server_given(),
+            Some(("openai-compatible", "https://a.example/v1".into()))
+        );
+        b.set_server(None);
+        assert_eq!(b.server_given(), None);
     }
 
     #[test]

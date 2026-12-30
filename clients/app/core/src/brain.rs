@@ -68,34 +68,57 @@ pub fn find_python(exe: &Path, resource_dir: Option<&Path>, get: &dyn Fn(&str) -
         .or_else(|| bundled_python(exe))
 }
 
-/// Secrets of services the brain never talks to, by the names their own tools
-/// give them. The brain reads pages and runs model output, so it does not hold
+/// Secrets the brain never uses, by the names the tools of those services
+/// give them: the well-known ones, not every one there is. The brain reads pages and runs model output, so it does not hold
 /// what it has no use for.
-const FOREIGN_SECRETS: [&str; 24] = [
+const FOREIGN_SECRETS: [&str; 47] = [
     "AWS_SECRET_ACCESS_KEY",
     "AWS_SESSION_TOKEN",
     "AZURE_CLIENT_SECRET",
     "BITBUCKET_TOKEN",
     "CARGO_REGISTRY_TOKEN",
+    "CLOUDFLARE_API_KEY",
     "CLOUDFLARE_API_TOKEN",
     "DATABASE_URL",
+    "DD_API_KEY",
     "DIGITALOCEAN_ACCESS_TOKEN",
+    "DISCORD_TOKEN",
     "DOCKER_PASSWORD",
+    "FLY_API_TOKEN",
+    "GH_ENTERPRISE_TOKEN",
     "GH_TOKEN",
+    "GITHUB_ENTERPRISE_TOKEN",
     "GITHUB_PAT",
     "GITHUB_TOKEN",
     "GITLAB_TOKEN",
     "HEROKU_API_KEY",
+    "HF_TOKEN",
+    "HUGGINGFACEHUB_API_TOKEN",
+    "HUGGING_FACE_HUB_TOKEN",
+    "JIRA_API_TOKEN",
+    "LINEAR_API_KEY",
+    "MONGODB_URI",
+    "MYSQL_PWD",
+    "NETLIFY_AUTH_TOKEN",
     "NODE_AUTH_TOKEN",
+    "NOTION_API_KEY",
     "NPM_TOKEN",
     "NUGET_API_KEY",
     "PGPASSWORD",
     "PYPI_TOKEN",
+    "REDIS_URL",
+    "SENDGRID_API_KEY",
     "SENTRY_AUTH_TOKEN",
     "SLACK_BOT_TOKEN",
     "SLACK_TOKEN",
     "STRIPE_SECRET_KEY",
+    "SUPABASE_ACCESS_TOKEN",
+    "SUPABASE_SERVICE_ROLE_KEY",
+    "TELEGRAM_BOT_TOKEN",
     "TWILIO_AUTH_TOKEN",
+    "TWINE_PASSWORD",
+    "VAULT_TOKEN",
+    "VERCEL_TOKEN",
 ];
 
 /// Start `cmd` without them. Everything else stays, provider keys the user set
@@ -704,7 +727,13 @@ mod tests {
             .get_envs()
             .map(|(k, v)| (k.to_str().unwrap(), v.is_some()))
             .collect();
-        for gone in ["AWS_SECRET_ACCESS_KEY", "GITHUB_TOKEN", "GH_TOKEN", "NPM_TOKEN"] {
+        for gone in [
+            "AWS_SECRET_ACCESS_KEY",
+            "GITHUB_TOKEN",
+            "GH_TOKEN",
+            "NPM_TOKEN",
+            "HF_TOKEN",
+        ] {
             assert!(env.contains(&(gone, false)), "{gone} is taken out");
         }
         assert!(env.contains(&("OPENAI_API_KEY", true)));
@@ -720,7 +749,6 @@ mod tests {
             "LIQUID_API_KEY",
             "DASHSCOPE_API_KEY",
             "FREEFALL_DEXTER_KEY",
-            "HF_TOKEN",
         ]) {
             assert!(!FOREIGN_SECRETS.contains(&used), "{used}");
         }

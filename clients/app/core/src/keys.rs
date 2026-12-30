@@ -148,10 +148,17 @@ impl KeyStore {
     /// The key of the user's own server, kept with its address in one entry: it
     /// can never go to another address, whatever the settings say later.
     pub fn set_server(&self, url: &str, key: &str) -> Result<(), String> {
-        if key.trim().is_empty() || key.trim().contains(char::is_whitespace) {
+        Self::check_server(key)?;
+        self.put(SERVER_KEY, &format!("{url} {}", key.trim()))
+    }
+
+    /// Whether [`KeyStore::set_server`] would take this key, before anything changes.
+    pub fn check_server(key: &str) -> Result<(), String> {
+        let key = key.trim();
+        if key.is_empty() || key.contains(|c: char| c.is_whitespace() || c.is_control()) {
             return Err("bad key".into());
         }
-        self.put(SERVER_KEY, &format!("{url} {}", key.trim()))
+        Ok(())
     }
 
     fn put(&self, name: &str, value: &str) -> Result<(), String> {

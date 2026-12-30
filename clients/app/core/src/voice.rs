@@ -89,8 +89,18 @@ impl Ptt {
 
     /// Stop recording without sending the end (the task is being stopped).
     pub fn abort(&self) {
+        self.abort_if(|_| true);
+    }
+
+    /// The same for one task only: a stop that comes late never ends the next recording.
+    pub fn abort_task(&self, task: u64) {
+        self.abort_if(|held| held == task);
+    }
+
+    fn abort_if(&self, this: impl Fn(u64) -> bool) {
         let mut held = self.held.lock().unwrap();
-        if held.take().is_some() {
+        if held.is_some_and(this) {
+            *held = None;
             self.mic.lock().unwrap().stop();
             self.chunker.lock().unwrap().flush();
         }

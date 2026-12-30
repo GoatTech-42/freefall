@@ -34,6 +34,7 @@ fn main() {
         "permissions_check",
         "chatgpt_check",
         "onboarding",
+        "shortcut_recording",
         "list_displays",
         "history_remove",
         "server_set",

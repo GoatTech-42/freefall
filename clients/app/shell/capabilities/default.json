@@ -39,6 +39,7 @@
     "allow-permissions-check",
     "allow-chatgpt-check",
     "allow-onboarding",
+    "allow-shortcut-recording",
     "allow-list-displays",
     "allow-history-remove",
     "allow-server-set",

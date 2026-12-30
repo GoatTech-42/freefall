@@ -5,6 +5,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 use freefall_app_core::brain;
 use freefall_app_core::brain_cli::{BrainCli, InstallLine, KeyVerdict, SpeechStatus};
@@ -51,8 +52,8 @@ pub struct SettingsView {
     server_key: bool,
     /// Not everything in the settings file could be used at the start.
     settings_lost: bool,
-
 }
+
 pub fn view(app: &App) -> SettingsView {
     let s = app.settings.get();
     let layouts = hotkey::layouts_now();
@@ -79,8 +80,8 @@ pub fn view(app: &App) -> SettingsView {
         logs: app.log.dir().is_some(),
         server_key: app.keys.has(models::SERVER_KEY).unwrap_or(false),
         settings_lost: !app.settings.lost().is_empty(),
-    }
         settings: s,
+    }
 }
 
 #[tauri::command(async)]
@@ -158,6 +159,8 @@ pub async fn list_displays(app: State<'_, Arc<App>>) -> Result<Vec<freefall_app_
 fn apply_change(handle: &AppHandle, app: &Arc<App>, before: &Settings, after: &Settings) {
     let shortcuts = |s: &Settings| [&s.talk_shortcut, &s.open_shortcut, &s.stop_shortcut].map(String::clone);
     if shortcuts(before) != shortcuts(after) {
+        // The new one was recorded.
+        app.recorder.end();
         register_talk(handle, app);
     }
     if !after.voice_on {
@@ -262,18 +265,23 @@ pub fn press(app: &App) -> Result<(), AppError> {
     app.ptt.press(&mode, private.as_deref())
 }
 
-/// (Re)register the talk shortcut for this session. Wayland has no global
-/// shortcuts; the state says so and the UI offers the Talk button.
+/// (Re)register the shortcuts of this session: those that count now
+/// (`hotkey::live`). Wayland has no global ones; the state says so and the UI
+/// offers the Talk button. Not on the main thread once the app runs: it waits for it.
 pub fn register_talk(handle: &AppHandle, app: &Arc<App>) {
+    let _one = app.registering.lock().unwrap();
     let support = hotkey::support(&|k| std::env::var(k).ok());
     let gs = handle.global_shortcut();
     let _ = gs.unregister_all();
-    app.shortcut_errors.lock().unwrap().clear();
     if support != HotkeySupport::Global {
         *app.hotkey.lock().unwrap() = support;
         return;
     }
-    register_extra(handle, app);
+    let live = hotkey::live(app.recorder.on(), app.stoppable());
+    register_extra(handle, app, live);
+    if !live.contains(&"talk") {
+        return;
+    }
     let text = app.settings.get().talk_shortcut;
     let Some(sc) = Shortcut::parse(&text) else {
         *app.hotkey.lock().unwrap() = HotkeySupport::Failed {
@@ -302,7 +310,10 @@ pub fn register_talk(handle: &AppHandle, app: &Arc<App>) {
     });
     *app.hotkey.lock().unwrap() = match result {
         Ok(()) => HotkeySupport::Global,
-        Err(e) => HotkeySupport::Failed { detail: e.to_string() },
+        Err(e) => {
+            app.log.line(&format!("the talk shortcut does not work: {e}"));
+            HotkeySupport::Failed { detail: e.to_string() }
+        }
     };
 }
 
@@ -310,13 +321,17 @@ pub fn register_talk(handle: &AppHandle, app: &Arc<App>) {
 type Pressed = fn(&AppHandle);
 
 /// The shortcuts that show the window and that stop the task, when they are set.
-fn register_extra(handle: &AppHandle, app: &Arc<App>) {
+fn register_extra(handle: &AppHandle, app: &Arc<App>, live: &[&str]) {
     let s = app.settings.get();
     let extra: [(&'static str, String, Pressed); 2] = [
         ("open", s.open_shortcut, crate::show_popover),
         ("stop", s.stop_shortcut, crate::stop_now),
     ];
     for (name, text, act) in extra {
+        if !live.contains(&name) {
+            continue;
+        }
+        app.shortcut_errors.lock().unwrap().remove(name);
         let Some(sc) = Shortcut::parse(&text) else { continue };
         let result = handle
             .global_shortcut()
@@ -328,9 +343,53 @@ fn register_extra(handle: &AppHandle, app: &Arc<App>) {
                 }
             });
         if let Err(e) = result {
+            app.log.line(&format!("the {name} shortcut does not work: {e}"));
             app.shortcut_errors.lock().unwrap().insert(name, e.to_string());
         }
     }
+}
+
+/// Settings records a new shortcut (`on`, said again every second) or is done.
+#[tauri::command(async)]
+pub fn shortcut_recording(handle: AppHandle, app: State<'_, Arc<App>>, on: bool) {
+    if !on {
+        if app.recorder.end() {
+            register_talk(&handle, &app);
+        }
+        return;
+    }
+    if !app.recorder.renew(Instant::now()) {
+        return;
+    }
+    // Its release would not be heard any more.
+    app.ptt.release();
+    register_talk(&handle, &app);
+    std::thread::spawn(move || {
+        let app = handle.state::<Arc<App>>();
+        let seen = || {
+            handle
+                .get_webview_window(POPOVER)
+                .is_some_and(|w| w.is_visible().unwrap_or(false))
+        };
+        while app.recorder.on() {
+            if (app.recorder.lapsed(Instant::now()) || !seen()) && app.recorder.end() {
+                register_talk(&handle, &app);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+    });
+}
+
+/// The window is no longer in front, so nothing is recorded in it.
+pub fn recording_over(handle: &AppHandle) {
+    let handle = handle.clone();
+    std::thread::spawn(move || {
+        if let Some(app) = handle.try_state::<Arc<App>>()
+            && app.recorder.end()
+        {
+            register_talk(&handle, &app);
+        }
+    });
 }
 
 fn cli(_app: &App) -> Result<BrainCli, String> {

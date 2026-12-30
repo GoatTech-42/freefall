@@ -196,9 +196,9 @@ mod tests {
             "cmd 1.0  type \"hunter2\"",
             "ValueError: hunter2",
             "Traceback (most recent call last):",
-            "  File \"C:\\Users\\Jane\\brain\\Lib\\site-packages\\freefall\\brain\\loop.py\", line 812, in run",
+            "  File \"D:\\Jane\\brain\\Lib\\site-packages\\freefall\\brain\\loop.py\", line 812, in run",
             "    send(\"hunter2\")",
-            "  File \"/home/jane/x/asyncio/runners.py\", line 7, in run",
+            "  File \"/srv/jane/x/asyncio/runners.py\", line 7, in run",
             "freefall.errors.BadLine: could not type hunter2",
             "say: hunter2",
         ] {

@@ -214,7 +214,7 @@ mod tests {
 
     #[test]
     fn neither_a_folder_nor_a_process_number_leaves_this_computer() {
-        let mine = r"C:\Users\Ada Lovelace\tools\notepad.exe";
+        let mine = r"D:\Ada Lovelace\tools\notepad.exe";
         assert_eq!(shared_as(mine, Some(mine)), "notepad");
         assert_eq!(shared_as(mine, None), "notepad");
         assert_eq!(shared_as("pid:42", Some(mine)), "notepad");

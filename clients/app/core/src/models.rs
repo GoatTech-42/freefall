@@ -269,7 +269,7 @@ mod tests {
             "ai.example.com",
             "ftp://a.b",
             "https://",
-            "https://user:pw@a.b",
+            "https://user:pw@example.com",
             "https://a.b/v1?key=x",
             "https://a.b/#x",
             "https://a b",

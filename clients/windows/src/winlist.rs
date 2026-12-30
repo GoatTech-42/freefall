@@ -7,7 +7,9 @@
 //! wait on its handle times out (win/probe.rs), never from its exit time.
 
 use crate::names::{self, Asked};
-use freefall_client_core::privacy::{TargetBinding, WindowInfo, is_password_manager, visible_vaults_for};
+use freefall_client_core::privacy::{
+    TargetBinding, WindowInfo, any_never_shown, is_password_manager, visible_vaults_for,
+};
 
 /// A FILETIME (100 ns ticks since 1601) as one number: the process creation
 /// time that pins a pid to one process instance.
@@ -199,7 +201,12 @@ pub fn password_manager_rects_for(
         raws,
         |w| {
             let (pid, _) = owner(w);
-            w.on_screen() && is_password_manager(&exe(pid).unwrap_or_default(), &title(w.hwnd))
+            w.on_screen()
+                && match exe(pid) {
+                    Some(exe) => is_password_manager(&exe, &title(w.hwnd)),
+                    // It may be one of the apps the user never shows.
+                    None => any_never_shown(),
+                }
         },
         |w| w.on_screen() && !w.see_through && !w.excluded_from_capture,
         |w| target_pid.is_some_and(|pid| owner(w).0 == pid),
@@ -693,6 +700,18 @@ mod tests {
             password_manager_rects(&raws, &exe, &title),
             vec![[0.0, 0.0, 400.0, 300.0], [0.0, 400.0, 300.0, 200.0]]
         );
+    }
+
+    #[test]
+    fn a_window_of_an_unknown_program_is_hidden_once_there_are_apps_never_to_show() {
+        let raws = vec![raw(1, 10, [0, 0, 400, 300]), raw(2, 11, [500, 0, 900, 300])];
+        let exe = |pid: u32| (pid == 10).then(|| r"C:\fixture\FixtureApp.exe".to_string());
+        let title = |_| String::from("FixtureApp");
+        assert!(password_manager_rects(&raws, &exe, &title).is_empty());
+        freefall_client_core::privacy::set_never_shown(&["diary".into()]);
+        let hidden = password_manager_rects(&raws, &exe, &title);
+        freefall_client_core::privacy::set_never_shown(&[]);
+        assert_eq!(hidden, vec![[500.0, 0.0, 400.0, 300.0]]);
     }
 
     #[test]

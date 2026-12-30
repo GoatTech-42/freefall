@@ -30,7 +30,7 @@ use freefall_app_core::onboarding::Flow;
 use freefall_app_core::os::AppEntry;
 use freefall_app_core::os::{self, BackendFactory, FakeFactory, OsFactory};
 use freefall_app_core::overlay::OverlayModel;
-use freefall_app_core::settings::{SettingsStore, Speech};
+use freefall_app_core::settings::{SettingsStore, Speech, UNREAD_COPY};
 use freefall_app_core::speech::{self, Voice};
 use freefall_app_core::voice::Ptt;
 use freefall_client_core::protocol::DEFAULT_BRAIN_URL;
@@ -830,6 +830,12 @@ fn main() {
             );
             system::show_theme(&handle, &settings.get());
             let device = settings.get().microphone;
+            if !settings.lost().is_empty() {
+                log.line(&format!(
+                    "settings: could not use {}; the file as it was is {UNREAD_COPY}",
+                    settings.lost().join(", ")
+                ));
+            }
             ptt.choose(&device);
             mic_check.choose(&device);
             let state = Arc::new(App {

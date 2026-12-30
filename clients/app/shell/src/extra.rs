@@ -49,8 +49,10 @@ pub struct SettingsView {
     logs: bool,
     /// A key is saved for the user's own server.
     server_key: bool,
-}
+    /// Not everything in the settings file could be used at the start.
+    settings_lost: bool,
 
+}
 pub fn view(app: &App) -> SettingsView {
     let s = app.settings.get();
     let layouts = hotkey::layouts_now();
@@ -76,8 +78,9 @@ pub fn view(app: &App) -> SettingsView {
         recording: app.ptt.recording(),
         logs: app.log.dir().is_some(),
         server_key: app.keys.has(models::SERVER_KEY).unwrap_or(false),
-        settings: s,
+        settings_lost: !app.settings.lost().is_empty(),
     }
+        settings: s,
 }
 
 #[tauri::command(async)]
@@ -112,8 +115,7 @@ pub fn settings_set(handle: AppHandle, app: State<'_, Arc<App>>, patch: Value) -
     Ok(view(&app))
 }
 
-/// Use the user's own server: its address, model and, when typed, its key. A
-/// new address first removes the key of the one before.
+/// Use the user's own server: its address, model and, when typed, its key.
 #[tauri::command(async)]
 pub fn server_set(
     handle: AppHandle,
@@ -122,24 +124,13 @@ pub fn server_set(
     model: String,
     key: String,
 ) -> Result<SettingsView, String> {
-    let url = models::server_url(&url)?;
     let _one = app.changing.lock().unwrap();
     let before = app.settings.get();
-    let mut next = Settings {
-        provider: models::OWN_SERVER.into(),
-        model: model.trim().into(),
-        server_url: url.clone(),
-        ..before.clone()
-    };
-    next.validate().map_err(|_| "bad_model")?;
-    if before.server_url != url {
-        app.keys.remove(models::SERVER_KEY)?;
-    }
-    if !key.trim().is_empty() {
-        app.keys.set_server(&url, &key).map_err(|e| format!("bad_key: {e}"))?;
-    }
-    let after = app.settings.update(|s| *s = next)?;
-    if !key.trim().is_empty() && before.server_url == url && before.brain_args().ok() == after.brain_args().ok() {
+    let after = app.settings.use_server(&app.keys, &url, &model, &key)?;
+    if !key.trim().is_empty()
+        && before.server_url == after.server_url
+        && before.brain_args().ok() == after.brain_args().ok()
+    {
         // Only the key is new; the brain reads it at its start.
         crate::restart_brain(&handle, &app);
     }

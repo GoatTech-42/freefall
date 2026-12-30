@@ -6,8 +6,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 
 use crate::hotkey::Shortcut;
+use crate::keys::KeyStore;
 use crate::models;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -258,6 +260,61 @@ impl Settings {
 pub struct SettingsStore {
     path: Option<PathBuf>,
     value: Arc<Mutex<Settings>>,
+    /// What the file held and could not be used, by name.
+    lost: Arc<Vec<String>>,
+}
+
+/// The settings of a file, and the names of those it holds but that mean
+/// nothing here: they fall back to the default, the others stay.
+fn read(file: &[u8]) -> (Settings, Vec<String>) {
+    // Windows editors may put this mark in front.
+    let file = file.strip_prefix(b"\xef\xbb\xbf").unwrap_or(file);
+    let Ok(Value::Object(saved)) = serde_json::from_slice(file) else {
+        return (Settings::default(), vec!["everything".into()]);
+    };
+    let valid = |m: &Map<String, Value>| {
+        let mut s: Settings = serde_json::from_value(Value::Object(m.clone())).ok()?;
+        s.validate().ok().map(|()| s)
+    };
+    if let Some(s) = valid(&saved) {
+        return (s, Vec::new());
+    }
+    let mut kept = Map::new();
+    let mut left: Vec<(String, Value)> = saved.into_iter().collect();
+    // Again until nothing more fits: some need another one first (a server its address).
+    loop {
+        let before = left.len();
+        left.retain(|(k, v)| {
+            kept.insert(k.clone(), v.clone());
+            let bad = valid(&kept).is_none();
+            if bad {
+                kept.remove(k);
+            }
+            bad
+        });
+        if left.len() == before {
+            break;
+        }
+    }
+    for (k, v) in &left {
+        // One bad entry does not empty a list: the apps never to show are in one.
+        let Value::Array(entries) = v else { continue };
+        let mut good = Vec::new();
+        for e in entries {
+            good.push(e.clone());
+            kept.insert(k.clone(), Value::Array(good.clone()));
+            if valid(&kept).is_none() {
+                good.pop();
+            }
+        }
+        kept.insert(k.clone(), Value::Array(good));
+    }
+    // A model belongs to its provider.
+    if left.iter().any(|(k, _)| k == "provider") {
+        kept.remove("model");
+    }
+    let names = left.into_iter().map(|(k, _)| k).collect();
+    (valid(&kept).unwrap_or_default(), names)
 }
 
 impl SettingsStore {
@@ -266,23 +323,35 @@ impl SettingsStore {
         SettingsStore {
             path: None,
             value: Arc::default(),
+            lost: Arc::default(),
         }
     }
 
-    /// `dir/settings.json`; a missing or unreadable file gives the defaults.
+    /// `dir/settings.json`; a missing file gives the defaults. What cannot be
+    /// used in it does too, and then the file is kept as [`UNREAD_COPY`].
     pub fn open(dir: &Path) -> Self {
         let path = dir.join("settings.json");
-        let mut s: Settings = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or_default();
-        if s.validate().is_err() {
-            s = Settings::default();
-        }
+        let (s, lost) = match std::fs::read(&path) {
+            Ok(file) => {
+                let (s, lost) = read(&file);
+                if !lost.is_empty() {
+                    let _ = write_private(&dir.join(UNREAD_COPY), &file);
+                }
+                (s, lost)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Default::default(),
+            Err(_) => (Settings::default(), vec!["everything".into()]),
+        };
         SettingsStore {
             path: Some(path),
             value: Arc::new(Mutex::new(s)),
+            lost: Arc::new(lost),
         }
+    }
+
+    /// The settings that could not be read at the start of this run.
+    pub fn lost(&self) -> &[String] {
+        &self.lost
     }
 
     pub fn get(&self) -> Settings {
@@ -295,13 +364,55 @@ impl SettingsStore {
         let mut next = guard.clone();
         f(&mut next);
         next.validate()?;
+        // Only a new choice: one saved before keeps working.
+        if next.talk_shortcut != guard.talk_shortcut
+            && Shortcut::parse(&next.talk_shortcut).is_some_and(|s| s.conflict().is_some())
+        {
+            return Err("shortcut_reserved".into());
+        }
         if let Some(path) = &self.path {
             write_private(path, &serde_json::to_vec_pretty(&next).map_err(|e| e.to_string())?)?;
         }
         *guard = next.clone();
         Ok(next)
     }
+
+    /// Use the user's own server from now on. Everything typed is checked
+    /// before anything changes, and the key of the address before goes only
+    /// once the new one is saved.
+    pub fn use_server(&self, keys: &KeyStore, url: &str, model: &str, key: &str) -> Result<Settings, String> {
+        let url = models::server_url(url)?;
+        let key = key.trim();
+        if !key.is_empty() {
+            KeyStore::check_server(key).map_err(|e| format!("bad_key: {e}"))?;
+        }
+        let before = self.get();
+        let mut next = Settings {
+            provider: models::OWN_SERVER.into(),
+            model: model.trim().into(),
+            server_url: url.clone(),
+            ..before.clone()
+        };
+        next.validate().map_err(|_| "bad_model")?;
+        let after = self.update(|s| *s = next)?;
+        let kept = if !key.is_empty() {
+            keys.set_server(&url, key).map_err(|e| format!("bad_key: {e}"))
+        } else if before.server_url != url {
+            keys.remove(models::SERVER_KEY)
+        } else {
+            Ok(())
+        };
+        if let Err(why) = kept {
+            // The key and its address change together or not at all.
+            self.update(|s| *s = before)?;
+            return Err(why);
+        }
+        Ok(after)
+    }
 }
+
+/// The settings file as it was, when not all of it could be used.
+pub const UNREAD_COPY: &str = "settings-unread.json";
 
 /// Write `bytes` to `path` through a temp file, owner-only on Unix.
 pub fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -449,8 +560,86 @@ mod tests {
             r#"{"provider":"openai","model":"--evil flag"}"#,
         )
         .unwrap();
-        assert_eq!(SettingsStore::open(&d).get(), Settings::default());
+        let s = SettingsStore::open(&d).get();
+        assert_eq!((s.provider.as_str(), s.model.as_str()), ("openai", ""));
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn one_unknown_value_costs_only_itself_and_the_file_is_kept() {
+        let d = dir("salvage");
+        std::fs::create_dir_all(&d).unwrap();
+        let file = d.join("settings.json");
+        let open = |text: &str| {
+            std::fs::write(&file, text).unwrap();
+            let store = SettingsStore::open(&d);
+            (store.get(), store.lost().to_vec())
+        };
+        let text = r#"{"theme":"sepia","provider":"server","model":"qwen3-vl","server_url":"https://a.example/v1",
+            "hidden_apps":["diary"," ","bank"],"voice_rate":"fast","open_shortcut":"ctrl+space","talk_shortcut":"ctrl+alt+t"}"#;
+        let (s, mut lost) = open(text);
+        lost.sort();
+        assert_eq!(lost, ["hidden_apps", "theme", "voice_rate"]);
+        assert_eq!(s.hidden_apps, ["diary", "bank"], "the good entries stay");
+        assert_eq!(
+            (s.own_server(), s.model.as_str()),
+            (Some("https://a.example/v1"), "qwen3-vl")
+        );
+        assert_eq!(
+            (s.open_shortcut.as_str(), s.talk_shortcut.as_str()),
+            ("ctrl+space", "ctrl+alt+t")
+        );
+        assert_eq!((s.theme.as_str(), s.voice_rate), ("", 0.5));
+        assert_eq!(std::fs::read_to_string(d.join(UNREAD_COPY)).unwrap(), text);
+        // A provider this version does not know takes its model along.
+        let (s, lost) = open(r#"{"provider":"newer","model":"m-1","drive_consent":true}"#);
+        assert_eq!(
+            (s.provider.as_str(), s.model.as_str(), s.drive_consent),
+            ("demo", "", true)
+        );
+        assert_eq!(lost, ["provider"]);
+        assert_eq!(open("{not json").1, ["everything"]);
+        assert_eq!(std::fs::read_to_string(d.join(UNREAD_COPY)).unwrap(), "{not json");
+        let (s, lost) = open("\u{feff}{\"theme\":\"dark\"}");
+        assert_eq!((s.theme.as_str(), lost.len()), ("dark", 0));
+        std::fs::remove_dir_all(&d).unwrap();
+        assert!(SettingsStore::open(&d).lost().is_empty(), "no file yet is no loss");
+    }
+
+    #[test]
+    fn a_new_talk_shortcut_is_not_one_the_system_uses_and_a_saved_one_stays() {
+        let d = dir("talk");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("settings.json"), r#"{"talk_shortcut":"ctrl+s"}"#).unwrap();
+        let store = SettingsStore::open(&d);
+        assert_eq!(store.get().talk_shortcut, "ctrl+s");
+        assert!(store.update(|s| s.voice_on = true).is_ok(), "other changes still save");
+        let no = store.update(|s| s.talk_shortcut = "ctrl+c".into());
+        assert_eq!(no.unwrap_err(), "shortcut_reserved");
+        assert!(store.update(|s| s.talk_shortcut = "ctrl+alt+t".into()).is_ok());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_mistyped_key_for_a_new_server_changes_nothing() {
+        let (store, keys) = (SettingsStore::memory(), KeyStore::memory());
+        store
+            .use_server(&keys, "https://a.example/v1", "m", "<OLD_KEY>")
+            .unwrap();
+        let before = store.get();
+        for (url, model, key) in [
+            ("https://b.example/v1", "m", "two words"),
+            ("https://b.example/v1", "", "<NEW_KEY>"),
+            ("nonsense", "m", ""),
+        ] {
+            assert!(store.use_server(&keys, url, model, key).is_err(), "{url} {model}");
+            assert_eq!(store.get(), before);
+            assert!(keys.has(models::SERVER_KEY).unwrap(), "the old key is still there");
+        }
+        store.use_server(&keys, "https://a.example/v1", "m2", "").unwrap();
+        assert!(keys.has(models::SERVER_KEY).unwrap(), "the same address keeps its key");
+        store.use_server(&keys, "https://b.example/v1", "m", "").unwrap();
+        assert!(!keys.has(models::SERVER_KEY).unwrap());
     }
 
     #[test]

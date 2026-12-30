@@ -19,7 +19,7 @@ export const providers = [
 export const view = (over: Partial<SettingsView> = {}, s: Partial<Settings> = {}): SettingsView => ({
   settings: settings(s), recipients: ['OpenAI'], consent_covered: true, model_ready: true, key_state: 'saved', own_brain: false, speech: { state: 'service', name: 'OpenAI' }, hotkey: { state: 'global' }, talk_display: 'Ctrl+Space',
   layouts: 1, default_talk: 'ctrl+space', voice_local: false, providers, speech_models: ['parakeet:v3', 'whisper:small'],
-  stt_languages: ['', 'en', 'nl'], mic: 'fake', recording: false, logs: true, server_key: false, shortcut_errors: {}, ...over,
+  stt_languages: ['', 'en', 'nl'], mic: 'fake', recording: false, logs: true, server_key: false, settings_lost: false, shortcut_errors: {}, ...over,
 })
 
 export const step = (name: string, over: Record<string, unknown> = {}) => ({
@@ -49,6 +49,7 @@ export function mockApi(over: Record<string, unknown> = {}) {
     settingsGet: vi.fn(async () => view()),
     settingsSet: vi.fn(async (patch: Record<string, unknown>) => view({}, patch as Partial<Settings>)),
     serverSet: vi.fn(async (server_url: string, model: string) => view({}, { provider: 'server', server_url, model })),
+    shortcutRecording: vi.fn(async () => {}),
     acceptConsent: vi.fn(async () => view()),
     setContext: vi.fn(async () => {}),
     pttPress: vi.fn(async () => {}),

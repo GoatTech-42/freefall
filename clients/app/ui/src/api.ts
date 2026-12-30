@@ -29,6 +29,8 @@ export const api = {
   settingsGet: () => invoke<SettingsView>('settings_get'),
   settingsSet: (patch: Record<string, unknown>) => invoke<SettingsView>('settings_set', { patch }),
   serverSet: (url: string, model: string, key: string) => invoke<SettingsView>('server_set', { url, model, key }),
+  /** Settings records a new shortcut: true again every second until it is done. */
+  shortcutRecording: (on: boolean) => invoke<void>('shortcut_recording', { on }),
   acceptConsent: () => invoke<SettingsView>('accept_consent'),
   setContext: (mode: string, appName: string | null) => invoke<void>('set_context', { mode, appName }),
   pttPress: () => invoke<void>('ptt_press'),

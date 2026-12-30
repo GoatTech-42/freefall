@@ -298,6 +298,8 @@ onMounted(async () => {
   await loadSettings(6)
   onboarding.value = !!view.value && !view.value.settings.onboarded
   loaded.value = true
+  await nextTick()
+  if (view.value?.settings_lost) error.value = { key: 'error.settings_lost', detail: null }
   void daily()
   hourly = window.setInterval(daily, 3600_000)
 })

@@ -177,7 +177,7 @@ describe('RequestBox', () => {
     const wl = box({}, { view: view({ hotkey: { state: 'wayland' } }) }).w
     expect(wl.get('[data-testid="talk-hint"]').text()).toContain('Wayland')
     expect(wl.find('.kbd').exists()).toBe(false)
-    expect(box({}, { view: view({ hotkey: { state: 'failed', detail: 'in use' } }) }).w.text()).toContain('in use')
+    expect(box({}, { view: view({ hotkey: { state: 'failed', detail: 'in use' } }) }).w.text()).toContain('The talk shortcut does not work now. Another app may use it.')
   })
 })
 

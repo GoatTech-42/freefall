@@ -61,7 +61,19 @@ describe('SettingsView', () => {
     w.unmount()
     const away = await show([one], 'b')
     expect(away.w.get('[data-testid="display"]').text()).toBe('A display that is not connected')
+    // Back to the main one: the field stays under the pointer that chose it.
+    await away.w.setProps({ view: view({}, { display: '' }) })
+    expect(away.w.get('[data-testid="display"]').text()).toBe('Main display')
     away.w.unmount()
+  })
+  it('a chosen display can be undone when the displays cannot be read', async () => {
+    const { api, w } = mountIt('control', { listDisplays: vi.fn(async () => { throw 'no list' }) }, view({}, { display: 'b' }))
+    await flushPromises()
+    expect(w.get('[data-testid="display"]').text()).toBe('The display you chose')
+    await w.get('[data-testid="display"]').trigger('click')
+    await w.get('[data-option=""]').trigger('click')
+    expect(api.settingsSet).toHaveBeenCalledWith({ display: '' })
+    w.unmount()
   })
   it('hides an app from the model, and shows it again', async () => {
     const { api, w } = mountIt('privacy')
@@ -172,10 +184,10 @@ describe('SettingsView', () => {
     await flushPromises()
     expect(api.settingsSet).toHaveBeenCalledWith({ stop_shortcut: 'ctrl+alt+s' })
     w.unmount()
-    const used = mountIt('control', {}, view({ shortcut_errors: { open: 'in use' } }, { open_shortcut: 'ctrl+alt+f' }))
+    const used = mountIt('control', {}, view({ shortcut_errors: { open: 'HotKey already registered' } }, { open_shortcut: 'ctrl+alt+f' }))
     const open = used.w.get('[data-testid="open-shortcut"]')
     expect(open.text()).toContain('Ctrl')
-    expect(open.get('[role="alert"]').text()).toContain('in use')
+    expect(open.get('[role="alert"]').text()).toBe('This shortcut does not work now. Another app may use it. Choose another.')
     await open.get('[data-act="off"]').trigger('click')
     expect(used.api.settingsSet).toHaveBeenCalledWith({ open_shortcut: '' })
     used.w.unmount()
@@ -190,6 +202,60 @@ describe('SettingsView', () => {
     window.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', ctrlKey: true }))
     await flushPromises()
     expect(w.get('[data-testid="settings-problem"]').text()).toBe('Not saved: Freefall already uses that shortcut. Choose another.')
+    w.unmount()
+  })
+  describe('while a shortcut is recorded the ones in use are off', () => {
+    const told = (api: ReturnType<typeof mockApi>['api']) => vi.mocked(api.shortcutRecording).mock.calls.map(([on]) => on)
+    const record = async () => {
+      const m = mountIt('voice')
+      await flushPromises()
+      await m.w.get('[data-testid="record"]').trigger('click')
+      await flushPromises()
+      expect(told(m.api)).toEqual([true])
+      return m
+    }
+    it('until a new one is taken, which is saved only once they are back', async () => {
+      const { api, w } = await record()
+      let back = () => {}
+      vi.mocked(api.shortcutRecording).mockImplementationOnce(() => new Promise((done) => (back = done)))
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, altKey: true }))
+      await flushPromises()
+      expect(told(api)).toEqual([true, false])
+      expect(api.settingsSet).not.toHaveBeenCalled()
+      back()
+      await flushPromises()
+      expect(api.settingsSet).toHaveBeenCalledWith({ talk_shortcut: 'ctrl+alt+k' })
+      w.unmount()
+    })
+    it.each<[string, (w: Awaited<ReturnType<typeof record>>['w']) => unknown]>([
+      ['Esc', () => window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))],
+      ['a click elsewhere', (w) => w.get('[data-testid="record"]').trigger('blur')],
+      ['another section or page', (w) => w.unmount()],
+    ])('until %s', async (_, end) => {
+      const { api, w } = await record()
+      await end(w)
+      await flushPromises()
+      expect(told(api)).toEqual([true, false])
+      w.unmount()
+      await flushPromises()
+      expect(told(api)).toEqual([true, false])
+    })
+    it('and the page says so again as long as it lasts', async () => {
+      vi.useFakeTimers()
+      const { api, w } = mountIt('control')
+      await w.get('[data-testid="more"]').trigger('click')
+      await w.get('[data-testid="open-shortcut"] [data-act="record"]').trigger('click')
+      await vi.advanceTimersByTimeAsync(2100)
+      expect(told(api)).toEqual([true, true, true])
+      w.unmount()
+      await vi.advanceTimersByTimeAsync(5000)
+      expect(told(api)).toEqual([true, true, true, false])
+      vi.useRealTimers()
+    })
+  })
+  it('a talk shortcut that does not work is said without the words of a library', () => {
+    const { w } = mountIt('voice', {}, view({ hotkey: { state: 'failed', detail: 'HotKey already registered' } }))
+    expect(w.get('[role="alert"]').text()).toBe('This shortcut does not work now. Another app may use it. Choose another.')
     w.unmount()
   })
   it('Esc cancels recording and changes nothing', async () => {
@@ -219,6 +285,11 @@ describe('SettingsView', () => {
     const off = mountIt('voice', {}, view({ speech: { state: 'off' } }))
     expect(off.w.get('[data-testid="stt-note"]').text()).toContain('Add an OpenAI key')
     expect(off.w.find('#key').exists()).toBe(true)
+    // A key cannot help where the model keeps everything on this computer.
+    const own = (recipients: string[]) => mountIt('voice', {}, view({ recipients, speech: { state: 'off' } }, { provider: 'server' })).w
+    expect(own([]).get('[data-testid="stt-note"]').text()).toContain('Your model runs on this computer')
+    expect(own([]).find('#key').exists()).toBe(false)
+    expect(own(['the OpenAI-compatible server at a.example']).find('#key').exists()).toBe(true)
     const local = mountIt('voice', {}, view({ voice_local: true, speech: { state: 'here' } }, { stt: 'parakeet:v3' }))
     expect(local.w.get('[data-testid="stt-note"]').text()).toContain('stays on this computer')
   })

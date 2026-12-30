@@ -126,7 +126,7 @@ onMounted(() => once(() => act('state')))
                 <dd v-if="view.speech.state === 'off'" data-testid="talk-off">{{ t('onb.talk.off') }}</dd>
                 <dd v-else-if="view.hotkey.state === 'global'">{{ t('onb.talk.hold') }} <Kbd :keys="view.talk_display" /> {{ t('onb.talk.anywhere') }}</dd>
                 <dd v-else-if="view.hotkey.state === 'wayland'">{{ t('talk.wayland') }}</dd>
-                <dd v-else>{{ format('talk.failed', { detail: view.hotkey.detail }) }}</dd>
+                <dd v-else>{{ t('talk.failed') }}</dd>
               </div>
               <div v-for="r in rows" :key="r.id" :data-perm="r.id" :class="{ warn: r.state === 'missing' }">
                 <dt>{{ t('perm.' + r.id + '.title') }}</dt><dd>{{ t('perm.' + r.id + '.' + r.state) }}</dd>

@@ -1,6 +1,8 @@
 """Instant commands: a small English grammar matched before any model call.
 
     open <app or folder>       -> open "<name>"
+    open <pane> settings       -> open "<pane> Settings" (macOS)
+    search <site> for <query>  -> open a fixed search URL
     scroll up|down [N]         -> scroll X Y 0 DY   (N notches of 3 lines, default 3)
     scroll down a [full] page | page down | scroll up 2 pages | half a page
                                -> scroll X Y 0 DY   (a page is 85% of the frame height)
@@ -36,6 +38,7 @@ import re
 import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import quote_plus
 
 from .act.keys import command_key, parse_combo
 from .platforms import resolve_platform
@@ -52,6 +55,43 @@ MAX_NOTCHES = 30
 MAX_OPEN_CHARS = 60
 PAGE_FRACTION = 0.85  # a page: this much of the frame height, so a little context stays
 MAX_PAGES = 10
+
+# Only the query is user text. The origin, path and parameter are fixed.
+_SEARCH_URL = {
+    "youtube": "https://www.youtube.com/results?search_query=",
+    "google": "https://www.google.com/search?q=",
+    "github": "https://github.com/search?q=",
+    "wikipedia": "https://en.wikipedia.org/wiki/Special:Search?search=",
+}
+# The Mac executor resolves these exact names in System Settings. Raw custom
+# schemes remain invalid in the parser, including in model-written lines.
+_PANES = {
+    name.lower(): name
+    for name in (
+        "Accessibility",
+        "Appearance",
+        "Bluetooth",
+        "Displays",
+        "Keyboard",
+        "Mouse",
+        "Notifications",
+        "Privacy & Security",
+        "Sound",
+        "Trackpad",
+        "Wallpaper",
+        "Wi-Fi",
+    )
+}
+_PANES.update(
+    {
+        "wifi": "Wi-Fi",
+        "wi fi": "Wi-Fi",
+        "wi‑fi": "Wi-Fi",
+        "display": "Displays",
+        "privacy": "Privacy & Security",
+        "privacy and security": "Privacy & Security",
+    }
+)
 
 # Words that make a phrase a task for the model rather than an instant command.
 _TASKY = re.compile(
@@ -206,6 +246,7 @@ class Intent:
     pages: float = 0.0  # scroll: signed pages (down > 0); plan() turns it into pixels of the frame
     switch: bool = False  # open: said as "switch to <name>" (a name no app has goes to the planner)
     local: bool = False  # open: said with an explicit app/application/folder qualifier (no site fallback)
+    direct: bool = False  # a fixed search endpoint or a named Settings pane
     element: int = 0  # element: the id of that control in the element table
 
 
@@ -303,6 +344,22 @@ def match(
     request = _POLITE.sub("", text.strip())
     if please := _PLEASE_SUFFIX.search(request):
         request = request[: please.start()].rstrip().removesuffix(",")
+    if search := re.fullmatch(r"search\s+(youtube|google|github|wikipedia)\s+for\s+(.+)", request, re.I | re.ASCII):
+        query = search[2].strip()
+        if (
+            not query
+            or not query.isprintable()
+            or re.search(
+                r"\b(?:then|and\s+(?:open|click|play|send|show|tell|find|summarize|download|type|press|delete|buy|pay|submit))\b|;",
+                query,
+                re.I,
+            )
+        ):
+            return None
+        url = _SEARCH_URL[search[1].lower()] + quote_plus(query)
+        if len(url) <= MAX_LINK_CHARS:
+            return Intent("open", text=url, direct=True)
+        return None
     if match_open := re.fullmatch(r"open\s+(.+)", request, re.I):
         rest = match_open[1]
         quoted = _quoted(rest)
@@ -370,6 +427,10 @@ def match(
         return Intent("type", text=body)
 
     if verb == "open" and rest:
+        if resolve_platform(platform) == "macos" and rest.lower().endswith(" settings"):
+            pane = rest.lower().removeprefix("the ").removesuffix(" settings")
+            if pane in _PANES:
+                return Intent("open", text=f"{_PANES[pane]} Settings", local=True, direct=True)
         parsed = _open_target(rest)
         if parsed is None:
             return None

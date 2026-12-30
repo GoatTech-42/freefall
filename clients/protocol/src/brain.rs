@@ -262,6 +262,18 @@ pub struct AxElement {
     /// of the app ("menu", "popover", "sheet" or "dialog"); listed first.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_rect: Option<[i64; 4]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub editor_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub editor_dirty: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finder_shows_hidden: Option<bool>,
     /// true for a suggestion of a field's list in an open layer (static
     /// text that takes a press, right under a list); omitted otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -300,6 +312,9 @@ pub struct AxElements {
     /// frame's `captured`). Sent with `elements`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_t: Option<f64>,
+    /// Top-level menu bar titles of the listed app. Sent with `elements`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub menu_bar: Option<Vec<String>>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -329,6 +344,9 @@ pub struct AxResult {
     /// app): the keyboard focus read after `after_cmd` finished.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub focus: Option<AxFocusRead>,
+    /// The answer to a query with `name`: the registered table id for `elements`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table: Option<String>,
 }
 
 /// The keyboard focus of the app keys go to, read on demand (ax.query with

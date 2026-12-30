@@ -70,7 +70,7 @@ def test_a_number_written_after_the_layout_change_acts_on_this_turns_element(mon
             c = (await until(ws, "computer.commands"))["cmds"][0]
             await ack(ws, c)
             await until(ws, "task.updated", state="done")
-            text = planner.calls[2]["messages"][1].content
+            text = "\n".join(m.content for m in planner.calls[2]["messages"][1:])
             # The model sees what its number pressed, and where Exposure is now.
             assert '#2 group "Histogram" was pressed (ok)' in text
             assert '#5 slider "Exposure"' in text and '#2 group "Histogram"' in text

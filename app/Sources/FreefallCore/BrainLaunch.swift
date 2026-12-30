@@ -165,6 +165,19 @@ public enum BrainLaunch {
     public static let ownBrainMissingNote = "The brain Freefall started is not running, so Freefall did not connect. Retry, "
         + "or to use a brain you started yourself, turn off Start the brain automatically in Settings > Brain."
 
+    /// The brain's 1008 close when it refuses Drive from a client that did not
+    /// start it (`server/session.py` `DRIVE_REFUSED`): a brain started by hand
+    /// takes Drive only with `drive_allowed = true` in its own config. The
+    /// brain is there; the popover says this instead of "Not reachable" (public #2862).
+    public static func isDriveRefusal(_ reason: String) -> Bool {
+        reason.hasPrefix("closed by the brain (1008): drive refused:")
+            || reason.hasPrefix("closed (1008): drive refused:")
+    }
+
+    public static let driveRefusedNote = "This brain was started outside Freefall, so it does not take Drive from the app. "
+        + "Background and Dry Run still work. For Drive, quit that brain and turn on Start the brain automatically "
+        + "in Settings > Brain, or set drive_allowed = true in that brain's config and start it again."
+
     /// Constant-time comparison of two proofs.
     public static func proofsMatch(_ a: String, _ b: String) -> Bool {
         let x = Array(a.utf8), y = Array(b.utf8)

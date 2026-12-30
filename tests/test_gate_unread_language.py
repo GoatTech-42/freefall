@@ -213,3 +213,13 @@ def test_unread_words_reads_what_is_shown():
     assert local.unread_words("Ｓａｖｅ") == 0  # fullwidth Latin
     assert local.unread_words("Straße ﬁle") == 0  # ß and a ligature
     assert local.unread_words("Удалить 删除 ลบ") == 0  # other scripts are not this check's
+
+
+@pytest.mark.parametrize("label", ["Usuń", "Usuń wybrane", "USUN WYBRANE", "Usun\u0301 wybrane"])
+def test_polish_delete_is_a_known_action_even_with_a_zero_score(label):
+    assert "delete" in g.act_kinds(label)
+    assert press(label, decider=FakeDecider({"risk": 0})).action == "confirm"
+    row = dict(n=1, **controls(label)[0])
+    cmd = parse_line("press #1", elements=parse_table(payload(row)))
+    gate = SafetyGate(None, platform="macos", profile="floor")
+    assert asyncio.run(gate.assess(cmd, None, request="select a report", screen=[row])).action == "confirm"

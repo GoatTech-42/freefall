@@ -987,3 +987,92 @@ def test_blocked_input_is_not_called_a_provider_error(monkeypatch, blocked, said
         monkeypatch.setattr(brain.provider, "stream", broken)
     asyncio.run(brain.run("press a"))
     assert any(line.startswith(said) for line in shown), shown
+
+
+# public #3609, #3626 (am1938213): a grapheme cluster of several code points
+# (ZWJ emoji, flag, skin tone, keycap, combining accent) goes out in ONE
+# SendInput call, so a stalled Notepad cannot coalesce or reorder its halves.
+# Line breaks and tabs stay their own Return and Tab presses.
+
+CLUSTERS = [
+    "\U0001f468\u200d\U0001f4bb",  # man technologist (ZWJ)
+    "\U0001f1ef\U0001f1f4",  # flag (two regional indicators)
+    "\U0001f44d\U0001f3fd",  # thumbs up, medium skin tone
+    "1\ufe0f\u20e3",  # keycap one
+    "e\u0301",  # e + combining acute
+]
+
+
+def _utf16(text):
+    """KEYEVENTF_UNICODE down and up records for each UTF-16 unit of text."""
+    units = text.encode("utf-16-le", "surrogatepass")
+    return [("u", chr(units[i] | units[i + 1] << 8)) for i in range(0, len(units), 2) for _ in (0, 1)]
+
+
+def _per_call(monkeypatch, user32):
+    from freefall.act import windows as W
+
+    sleeps: list = []
+    monkeypatch.setattr(W.time, "sleep", sleeps.append)
+    b = W.WindowsBackend.__new__(W.WindowsBackend)
+    b._user32 = user32
+    calls: list = []
+    b._dispatch = lambda inputs: calls.append(_typed(inputs))
+    return b, calls, sleeps
+
+
+def _no_layout():
+    return SimpleNamespace(MapVirtualKeyW=lambda vk, mode: 0)
+
+
+@pytest.mark.parametrize("cluster", CLUSTERS, ids=["zwj", "flag", "skin-tone", "keycap", "combining"])
+@pytest.mark.parametrize("hkl", [None, SPANISH], ids=["no-layout", "spanish-layout"])
+def test_a_grapheme_cluster_goes_out_in_one_sendinput_call(monkeypatch, cluster, hkl):
+    from freefall.act.events import OSEvent
+
+    user32 = FakeUser32(hkl, SPANISH_KEYS, SPANISH_DEAD) if hkl else _no_layout()
+    b, calls, _ = _per_call(monkeypatch, user32)
+    b.post(OSEvent("unicode", text=cluster))
+
+    assert calls == [_utf16(cluster)]
+    if hkl:
+        # A multi-code-point cluster never reaches VkKeyScanExW (it takes one WCHAR).
+        assert user32.scanned == []
+
+
+def test_clusters_mix_with_real_keys_on_a_live_layout(monkeypatch):
+    from freefall.act.events import OSEvent
+
+    user32 = FakeUser32(SPANISH, SPANISH_KEYS, SPANISH_DEAD)
+    b, calls, sleeps = _per_call(monkeypatch, user32)
+    b.post(OSEvent("unicode", text="a\U0001f44d\U0001f3fda\u0301A"))
+
+    # Plain and Shift characters still go as real keys; each cluster is one call.
+    # "a" + U+0301 goes as UTF-16 even though its base letter is on the layout.
+    assert calls == [
+        _press(0x41),
+        _utf16("\U0001f44d\U0001f3fd"),
+        _utf16("a\u0301"),
+        _shifted(0x41),
+    ]
+    assert user32.scanned == ["a", "A"]
+    assert len(sleeps) == 3 + 1  # a pause between each of the 4 calls, one after the text
+
+
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        # A joiner before a line break must not glue the break onto the emoji.
+        ("\U0001f600\u200d\nb", [_utf16("\U0001f600\u200d"), _press(0x0D), _utf16("b")]),
+        # A combining mark after a line break or tab stays out of the key press.
+        ("\n\u0301", [_press(0x0D), _utf16("\u0301")]),
+        ("\t\u0301", [_press(0x09), _utf16("\u0301")]),
+    ],
+    ids=["joiner-before-newline", "accent-after-newline", "accent-after-tab"],
+)
+def test_line_breaks_and_tabs_stay_their_own_key_press(monkeypatch, text, expected):
+    from freefall.act.events import OSEvent
+
+    b, calls, _ = _per_call(monkeypatch, _no_layout())
+    b.post(OSEvent("unicode", text=text))
+    assert calls == expected

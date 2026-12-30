@@ -329,10 +329,18 @@ def test_policy_is_clear_in_triage_and_both_close_notes(q):
     v = ev(q, body(video="a screenshot"))
     for note in (q.missing_comment(v, NOW, NOW), q.typo_close_comment(v), q.stale_close_comment()):
         assert "high-impact" in note and "core bottlenecks" in note and "small tweaks" in note
-    assert "Loom" in q.BULLETS["video"] and "screen recording" in q.BULLETS["video"]
-    for path in (TEMPLATE, ROOT / "CONTRIBUTING.md"):
-        text = " ".join(path.read_text().split())
-        assert "real demo video" in text and "screen recording" in text and "Loom" in text
+
+
+def test_recording_policy_in_missing_video_comment_and_contributor_docs(q):
+    comment = q.missing_comment(ev(q, body(video="")), NOW, NOW)
+    for source in (comment, TEMPLATE.read_text(), (ROOT / "CONTRIBUTING.md").read_text()):
+        text = " ".join(source.lower().split())
+        assert "every pr needs a real screen recording" in text
+        assert "loom" in text and "mp4" in text
+        assert "before (main)" in text and "where the workflow breaks" in text
+        assert "after (your branch)" in text and "same hard real-world task end to end" in text
+        assert "real apps or sites" in text
+        assert "synthetic tests" in text and "toy terminal demos" in text
 
 
 def test_a_markdown_video_link_is_found(q):

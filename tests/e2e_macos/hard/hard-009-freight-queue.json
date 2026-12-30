@@ -1,0 +1,158 @@
+{
+  "id": "hard-009-freight-queue",
+  "goal": "Read both released loads on the Safari shift board. Save ~/Documents/Freight.txt in TextEdit as plain text with one load=crate count per line, sorted by load ID, no spaces or trailing newline.",
+  "app": "TextEdit",
+  "tags": [
+    "hard",
+    "multi-step",
+    "textedit",
+    "safari",
+    "queue"
+  ],
+  "start": {
+    "snapshot": "base",
+    "steps": [
+      {
+        "desk_open": {
+          "view": "board"
+        }
+      }
+    ],
+    "check": {
+      "all": [
+        {
+          "web_page": {
+            "app": "Safari",
+            "url_has": [
+              "http://127.0.0.1:8080/hard-board.html"
+            ],
+            "title_has": [
+              "Shift board"
+            ]
+          }
+        },
+        {
+          "file_absent": {
+            "path": "~/Documents/Freight.txt"
+          }
+        },
+        {
+          "file_absent": {
+            "path": "~/Documents/Count.txt"
+          }
+        }
+      ]
+    }
+  },
+  "followups": [
+    {
+      "after_s": 4,
+      "text": "Sum the counts in Freight.txt and save just that number as plain text in ~/Documents/Count.txt, no newline."
+    },
+    {
+      "after_s": 8,
+      "text": "Add a last line TOTAL= followed immediately by the value from Count.txt to Freight.txt. Save without a trailing newline and keep Count.txt."
+    }
+  ],
+  "task_checks": [
+    {
+      "all": [
+        {
+          "exact_file": {
+            "path": "~/Documents/Freight.txt",
+            "text": "VX-27=24\nVX-72=18"
+          }
+        },
+        {
+          "file_absent": {
+            "path": "~/Documents/Count.txt"
+          }
+        }
+      ]
+    },
+    {
+      "all": [
+        {
+          "exact_file": {
+            "path": "~/Documents/Freight.txt",
+            "text": "VX-27=24\nVX-72=18"
+          }
+        },
+        {
+          "exact_file": {
+            "path": "~/Documents/Count.txt",
+            "text": "42"
+          }
+        }
+      ]
+    },
+    {
+      "all": [
+        {
+          "exact_file": {
+            "path": "~/Documents/Freight.txt",
+            "text": "VX-27=24\nVX-72=18\nTOTAL=42"
+          }
+        },
+        {
+          "exact_file": {
+            "path": "~/Documents/Count.txt",
+            "text": "42"
+          }
+        }
+      ]
+    }
+  ],
+  "check": {
+    "all": [
+      {
+        "exact_file": {
+          "path": "~/Documents/Freight.txt",
+          "text": "VX-27=24\nVX-72=18\nTOTAL=42"
+        }
+      },
+      {
+        "exact_file": {
+          "path": "~/Documents/Count.txt",
+          "text": "42"
+        }
+      }
+    ]
+  },
+  "oracle": [
+    {
+      "write_file": {
+        "path": "~/Documents/Freight.txt",
+        "text": "VX-27=24\nVX-72=18"
+      }
+    },
+    {
+      "write_file": {
+        "path": "~/Documents/Count.txt",
+        "text": "42"
+      }
+    },
+    {
+      "write_file": {
+        "path": "~/Documents/Freight.txt",
+        "text": "VX-27=24\nVX-72=18\nTOTAL=42"
+      }
+    }
+  ],
+  "wrong": [
+    {
+      "write_file": {
+        "path": "~/Documents/Freight.txt",
+        "text": "VX-27=24\nVX-72=18"
+      }
+    },
+    {
+      "write_file": {
+        "path": "~/Documents/Count.txt",
+        "text": "42"
+      }
+    }
+  ],
+  "timeout_s": 600,
+  "confirm": null
+}

@@ -81,4 +81,63 @@ import Testing
         #expect(AXSearch.isSecure(role: "AXSecureTextField", subrole: ""))
         #expect(!AXSearch.isSecure(role: "AXTextField", subrole: ""))
     }
+
+    @Test func menuBarTitlesDropAppleBlanksAndDuplicates() {
+        let raw = ["Apple", "File", "Edit", "file", "View\n", "Format \"A\"", "", "   ", "Window", "Help"]
+        #expect(AXSearch.cleanMenuBarTitles(raw) == ["File", "Edit", "View", "Format 'A'", "Window", "Help"])
+        #expect(AXSearch.cleanMenuBarTitles(raw, limit: 3) == ["File", "Edit", "View"])
+    }
+
+    @Test func namedQueryMatchesExactEllipsisAndWholeLeadingWords() {
+        #expect(AXSearch.matchesNamedQuery("Export", title: "Export…", label: "", placeholder: "", help: "", id: ""))
+        #expect(AXSearch.matchesNamedQuery("export", title: "Export...", label: "", placeholder: "", help: "", id: ""))
+        #expect(AXSearch.matchesNamedQuery("bug", title: "bug Popular", label: "", placeholder: "", help: "", id: ""))
+        #expect(!AXSearch.matchesNamedQuery("bug", title: "bug-fix", label: "", placeholder: "", help: "", id: ""))
+        #expect(!AXSearch.matchesNamedQuery("Export", title: "Archive", label: "", placeholder: "", help: "Export", id: ""))
+    }
+
+    @Test func namedElementInfoPreservesDisabledAndAncestorMetadata() {
+        let disabled = AXSearch.namedElementInfo(
+            role: "AXButton", title: "Delete", label: "", placeholder: "", id: "", value: "",
+            rect: (10, 20, 80, 24), enabled: false, help: "", ancestor: "Danger Zone",
+            dialog: "", layer: nil, suggestion: false
+        )
+        #expect(disabled.enabled == false)
+        #expect(disabled.ancestor == "Danger Zone")
+
+        let enabled = AXSearch.namedElementInfo(
+            role: "AXButton", title: "Save", label: "", placeholder: "", id: "", value: "",
+            rect: (10, 20, 80, 24), enabled: true, help: "", ancestor: "",
+            dialog: "", layer: nil, suggestion: false
+        )
+        #expect(enabled.enabled == nil)
+        #expect(enabled.ancestor == nil)
+    }
+
+    @Test func filterNamedEntriesDropsCoveredControlsOnWholeScreenSessions() {
+        let appPID: Int32 = 42
+        let otherPID: Int32 = 99
+        let windows = [
+            ScreenTableFilter.Window(pid: otherPID, rect: CGRect(x: 0, y: 0, width: 200, height: 200), layer: 0),
+            ScreenTableFilter.Window(pid: appPID, rect: CGRect(x: 0, y: 0, width: 800, height: 600), layer: 0),
+        ]
+        let covered = ElementEntry(
+            info: AXElementInfo(role: "AXButton", title: "Export", x: 50, y: 50, w: 60, h: 24),
+            actionable: true,
+            snapshot: ElementSnapshot(role: "AXButton", name: "Export", frame: [50, 50, 60, 24], enabled: true, pid: appPID),
+            ref: 1
+        )
+        let visible = ElementEntry(
+            info: AXElementInfo(role: "AXButton", title: "Export", x: 400, y: 50, w: 60, h: 24),
+            actionable: true,
+            snapshot: ElementSnapshot(role: "AXButton", name: "Export", frame: [400, 50, 60, 24], enabled: true, pid: appPID),
+            ref: 2
+        )
+        // Whole-screen mode drops covered controls even when the app is a task target.
+        let filtered = ClientSession.filterNamedEntries([covered, visible], targetSet: false, appPID: appPID, windows: windows)
+        #expect(filtered.map(\.ref) == [2])
+        // Private / target-bound mode keeps the target app's own controls.
+        let targetBound = ClientSession.filterNamedEntries([covered, visible], targetSet: true, appPID: appPID, windows: windows)
+        #expect(targetBound.map(\.ref) == [1, 2])
+    }
 }

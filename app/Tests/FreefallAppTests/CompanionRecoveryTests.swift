@@ -72,6 +72,27 @@ struct CompanionRecoveryTests {
         #expect(state.status == .connected && state.reconnectAttempt == 0)
         #expect(state.overlay.model.state == .done && state.overlay.model.labelText == "Back online")
         #expect(state.answerIsProblem && state.answer?.contains("connected to the brain again") == true)
+        // Public #3540: the notice keeps why it dropped.
+        #expect(state.answer?.contains("(it dropped: The network connection was lost.)") == true)
+    }
+
+    /// Public #3540: a retry that fails does not replace the drop reason, and
+    /// the next drop starts fresh.
+    @Test func backOnlineNamesTheFirstDropNotAFailedRetry() {
+        let (state, _, _) = app()
+        var tries = 0
+        state.ensureBrain = { _, done in
+            tries += 1
+            if tries == 1 { done(.failed("The brain could not start.")) }  // the first retry fails, the second connects
+        }
+        let s = session(state)
+        state.status = .connected
+        s.events.disconnected("closed by the brain (1011): keepalive ping timeout")
+        #expect(state.reconnectAttempt == 2)
+        session(state).events.connected(SessionCreated(session: "s2"))
+        #expect(state.answer?.contains("(it dropped: closed by the brain (1011): keepalive ping timeout)") == true)
+        #expect(state.answer?.contains("could not start") != true)
+        #expect(state.dropReason.isEmpty)
     }
 
     @Test func aSessionRefusedBeforeItOpenedDoesNotLoop() {
@@ -83,6 +104,42 @@ struct CompanionRecoveryTests {
         #expect(state.status == .unreachable("Drive requires Input Monitoring"))
         // The card names the switch, not the brain (public #2862).
         #expect(state.answerIsProblem && state.answer?.contains("Privacy & Security > Input Monitoring") == true)
+    }
+
+    /// A brain started by hand refuses Drive from the app (drive_allowed is
+    /// off): the popover names the setting, not an unreachable brain, and the
+    /// refusal does not loop (public #2862).
+    @Test func aHandStartedBrainRefusingDriveNamesTheSetting() {
+        let (state, starts, _) = app()
+        state.autoStartBrain = false
+        let s = session(state)
+        state.status = .connecting
+        state.brainNote = "Using the brain already running at ws://127.0.0.1:8765/v1/session."
+        let close = BrainConnection.dropReason(
+            code: .policyViolation,
+            reason: Data("drive refused: Drive needs the app that started this brain, or drive_allowed = true in its config".utf8),
+            error: nil)
+        #expect(BrainLaunch.isDriveRefusal(close))
+        s.events.disconnected(close)
+        #expect(starts() == 0 && state.reconnectAttempt == 0)
+        #expect(state.brainNote == BrainLaunch.driveRefusedNote)
+        #expect(state.overlay.model.state == .error && state.overlay.model.labelText == "Drive is off for this brain")
+        #expect(state.answerIsProblem && state.answer?.contains("drive_allowed") == true)
+    }
+
+    /// A generic close keeps the note the app had.
+    @Test func otherClosesKeepTheBrainNote() {
+        let (state, _, _) = app()
+        let s = session(state)
+        state.status = .connecting
+        state.brainNote = "Using the brain already running at ws://127.0.0.1:8765/v1/session."
+        let close = BrainConnection.dropReason(
+            code: .policyViolation,
+            reason: Data("invalid session.create or missing consent".utf8),
+            error: nil)
+        #expect(!BrainLaunch.isDriveRefusal(close))
+        s.events.disconnected(close)
+        #expect(state.brainNote == "Using the brain already running at ws://127.0.0.1:8765/v1/session.")
     }
 
     /// Any other refusal says nothing about Input Monitoring.

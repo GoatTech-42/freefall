@@ -208,6 +208,9 @@ class Hub:
                 s.owner = proof is not None
                 s.owner_proof = proof
                 await s.create(first["data"])
+            except session_mod.DriveRefused:
+                await ws.close(1008, session_mod.DRIVE_REFUSED)
+                return
             except (ValueError, TypeError, KeyError, IndexError, RecursionError, TimeoutError):
                 await ws.close(1008, "invalid session.create or missing consent")
                 return
@@ -252,6 +255,9 @@ class Hub:
             pass
         finally:
             self.sessions.discard(s)
+            if task_running(s):
+                # Session.close stops the task: say why the socket went (public #3540).
+                session_mod.log(close_line(ws))
             await s.close()
 
     async def control(self, reader, writer):
@@ -388,6 +394,30 @@ class _ProbeFilter(logging.Filter):
             isinstance(exc, InvalidMessage) and isinstance(exc.__cause__, EOFError)
         )
         return not probe
+
+
+def task_running(s) -> bool:
+    """A task, task list or instant command of session `s` is still running."""
+    return any(job is not None and not job.done() for job in (getattr(s, "job", None), getattr(s, "list_job", None)))
+
+
+def close_line(ws) -> str:
+    """The brain.log line for a session that closed while its task ran
+    (public #3540): the close code, its reason and which side closed. Nothing
+    else: no task, typed or screen text. The reason is the peer's close
+    frame text, at most 123 characters, on one line and redacted."""
+    protocol = getattr(ws, "protocol", None)
+    rcvd = getattr(protocol, "close_rcvd", None)
+    sent = getattr(protocol, "close_sent", None)
+    if rcvd is not None and (sent is None or getattr(protocol, "close_rcvd_then_sent", None)):
+        side, frame = "the app", rcvd
+    elif sent is not None:
+        side, frame = "the brain", sent
+    else:
+        side, frame = "neither side (no close frame: the connection dropped)", None
+    code = frame.code if frame is not None else 1006
+    reason = redact(" ".join(str(frame.reason).split())[:123]) if frame is not None else ""
+    return f"Session closed while a task was running: code {int(code)}, reason {json.dumps(reason)}, closed by {side}"
 
 
 def ws_logger() -> logging.Logger:

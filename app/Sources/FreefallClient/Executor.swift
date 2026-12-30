@@ -1423,13 +1423,79 @@ public final class Executor {
     /// How long apart the two frame reads of a page's menu item are.
     var webSettle: Double = 0.05
 
+    /// Chrome can expose a tab title through AXChildren without exposing
+    /// its AXParent. Require the exact hit in the tab's own subtree in that
+    /// case. Never infer ownership from overlapping frames or a common window.
+    static func tabHit(_ hit: AXNode, tab: AXNode, parent: (AXNode) -> AXNode?,
+                       role: (AXNode) -> String = { $0.role }, children: (AXNode) -> [AXNode] = { $0.children }) -> Bool {
+        if CFEqual(hit.element, tab.element) { return true }
+        let labels = ["AXStaticText", "AXGroup", "AXImage"]
+        guard labels.contains(role(hit)) else { return false }
+        if isWithin(hit, tab, parent: parent) { return true }
+        var pending = Array(children(tab).prefix(16))
+        for _ in 0..<32 {
+            guard let child = pending.popLast() else { break }
+            if CFEqual(child.element, hit.element) { return true }
+            if role(child) == "AXGroup" { pending.append(contentsOf: children(child).prefix(16)) }
+        }
+        return false
+    }
+
+    /// Chrome can stop at the tab strip in both hit tests.
+    lazy var systemTabHit: (CGPoint) -> AXNode? = { point in
+        let system = AXNode.systemWide
+        AXUIElementSetMessagingTimeout(system.element, 0.2)
+        return system.element(at: point)
+    }
+
+    static func passiveTabGroup(_ node: AXNode) -> Bool {
+        let read = node.reads([kAXTitleAttribute, kAXDescriptionAttribute, kAXSubroleAttribute])
+        guard !read.failed.contains(true), (AXNode.text(read.values[0]) ?? "").isEmpty,
+              (AXNode.text(read.values[1]) ?? "").isEmpty,
+              ["", "AXUnknown", "AXTabGroup"].contains(AXNode.text(read.values[2]) ?? "") else { return false }
+        var actions: CFArray?
+        guard AXUIElementCopyActionNames(node.element, &actions) == .success, let actions else { return false }
+        return CFArrayGetCount(actions) == 0
+    }
+
+    func browserTabHit(_ hit: AXNode?, tab: AXNode, centre: CGPoint,
+                       pid: (AXNode) -> pid_t = { $0.pid }, role: (AXNode) -> String = { $0.role },
+                       passive: (AXNode) -> Bool = Executor.passiveTabGroup) -> Bool {
+        let owner = pid(tab)
+        guard owner > 0 else { return false }
+        let strip = ["AXGroup", "AXTabGroup"]
+        func onStrip(_ node: AXNode) -> Bool {
+            if Self.isWithin(tab, node, parent: parentOf) { return true }
+            // Chrome can hit a transparent group beside the AXTabGroup
+            // under the very same parent. A common window is insufficient.
+            guard role(node) == "AXGroup", let tabs = parentOf(tab), role(tabs) == "AXTabGroup",
+                  pid(tabs) == owner, let shared = parentOf(tabs), role(shared) == "AXGroup",
+                  pid(shared) == owner, let parent = parentOf(node), CFEqual(parent.element, shared.element),
+                  let a = itemFrame(tabs), let b = itemFrame(node), a.contains(centre), b.contains(centre),
+                  abs(a.minX - b.minX) <= 2, abs(a.maxX - b.maxX) <= 2,
+                  abs(a.minY - b.minY) <= 2, abs(a.maxY - b.maxY) <= 2 else { return false }
+            return passive(node)
+        }
+        if let hit {
+            guard pid(hit) == owner else { return false }
+            if Self.tabHit(hit, tab: tab, parent: parentOf, role: role) { return true }
+            guard (strip.contains(role(hit)) || ["AXWindow", "AXApplication"].contains(role(hit))),
+                  onStrip(hit) else { return false }
+        }
+        guard let actual = systemTabHit(centre), pid(actual) == owner else { return false }
+        if Self.tabHit(actual, tab: tab, parent: parentOf, role: role) { return true }
+        // Both answers must identify this tab's strip.
+        guard let hit, strip.contains(role(hit)), strip.contains(role(actual)) else { return false }
+        return CFEqual(actual.element, hit.element) || onStrip(actual)
+    }
+
     /// Before a click at the centre of a page's menu item: nil when it may
     /// go, else why not (the line is refused with `stale_target` and nothing
     /// is posted). Its frame must be the one the press was checked against
     /// (`checked`, x y w h) and stay so over two reads `webSettle` apart,
     /// and the app's hit test at its centre must be the item or inside it.
     /// `what` names the element in the reason.
-    func webItemSteady(_ node: AXNode, checked: [Double], what: String = "menu item") -> String? {
+    func webItemSteady(_ node: AXNode, checked: [Double], what: String = "menu item", browserTab: Bool = false) -> String? {
         guard checked.count == 4 else { return "the \(what) has no frame" }
         let seen = CGRect(x: checked[0], y: checked[1], width: checked[2], height: checked[3])
         guard let first = itemFrame(node), Self.sameFrame(first, seen) else {
@@ -1440,7 +1506,10 @@ public final class Executor {
             return what == "menu item" ? "the menu is still moving; nothing was clicked" : "the \(what) is still moving; nothing was clicked"
         }
         let centre = CGPoint(x: second.midX, y: second.midY)
-        guard let hit = hitAt(node.pid, centre), Self.isWithin(hit, node, parent: parentOf) else {
+        let hit = hitAt(node.pid, centre)
+        let inside = browserTab ? browserTabHit(hit, tab: node, centre: centre)
+            : hit.map { Self.isWithin($0, node, parent: parentOf) } ?? false
+        guard inside else {
             return "another element is at the \(what)'s centre; nothing was clicked"
         }
         return nil
@@ -2409,6 +2478,23 @@ public final class Executor {
         return Bundle(url: url)?.bundleIdentifier?.lowercased() == t
     }
 
+    // Only these names reach System Settings. Never accept a scheme, query
+    // or extension identifier from an open line, or use a custom URL handler.
+    static let settingsPanes = [
+        "Accessibility Settings": "Accessibility-Settings.extension",
+        "Appearance Settings": "Appearance-Settings.extension",
+        "Bluetooth Settings": "BluetoothSettings",
+        "Displays Settings": "Displays-Settings.extension",
+        "Keyboard Settings": "Keyboard-Settings.extension",
+        "Mouse Settings": "Mouse-Settings.extension",
+        "Notifications Settings": "Notifications-Settings.extension",
+        "Privacy & Security Settings": "settings.PrivacySecurity.extension",
+        "Sound Settings": "Sound-Settings.extension",
+        "Trackpad Settings": "Trackpad-Settings.extension",
+        "Wallpaper Settings": "Wallpaper-Settings.extension",
+        "Wi-Fi Settings": "wifi-settings-extension",
+    ]
+
     /// `open "name"`: no input events. Dry-run resolves and reports only.
     /// Background opens without bringing anything forward; drive brings it
     /// forward. A session with a target app opens only that app. Drive
@@ -2420,7 +2506,12 @@ public final class Executor {
         if mode == .guide { return fail(Self.guideRefusal) }
         let target: OpenTarget
         do {
-            if let url = try OpenTarget.linkURL(name) {
+            if let pane = Self.settingsPanes[name] {
+                let settings = URL(fileURLWithPath: "/System/Applications/System Settings.app")
+                guard isTargetApp(settings.path) else { return fail("off_target_app") }
+                guard let url = URL(string: "x-apple.systempreferences:com.apple.\(pane)") else { return fail("open_failed") }
+                target = .link(url: url, browser: settings)
+            } else if let url = try OpenTarget.linkURL(name) {
                 var browser: URL?
                 if targetApp != nil {
                     guard url.scheme?.lowercased() != "mailto", let app = targetBrowser() else {
@@ -2452,7 +2543,11 @@ public final class Executor {
         let kind: String
         switch target {
         case .link(let url, _):
-            kind = url.scheme?.lowercased() == "mailto" ? "draft" : "url"
+            switch url.scheme?.lowercased() {
+            case "x-apple.systempreferences": kind = "app"
+            case "mailto": kind = "draft"
+            default: kind = "url"
+            }
         case .app(let path):
             kind = "app"
             if !isTargetApp(path) { return fail("off_target_app") }
@@ -2514,7 +2609,7 @@ public final class Executor {
         // A link or a draft in Drive: name the app it was handed to (the
         // browser, Mail), so the brain sends keys only once a report names
         // that app, never to the app still in front while it comes forward.
-        if mode == .drive, case .link(let url, let browser) = target,
+        if forward, case .link(let url, let browser) = target,
            let path = (browser ?? defaultHandler(url))?.path, let pid = pidOpened(path), let name = appName(pid) {
             observed["opened_app"] = name
         }
@@ -2839,6 +2934,14 @@ public final class Executor {
         !axOnly && role == "AXStaticText"
     }
 
+    /// Chrome can update the selected radio and address bar on AXPress
+    /// without activating the tab's web contents. Only native browser
+    /// controls qualify. Web forms keep their ordinary press semantics.
+    static func browserTab(role: String, bundleID: String?, native: () -> Bool) -> Bool {
+        guard role == "AXRadioButton", let bundleID, addressBarBrowsers.contains(bundleID) else { return false }
+        return native()
+    }
+
     /// A to-do row whose name starts with its done state (Reminders:
     /// "Incomplete, call mum, Reminders, Today"): AXPress on it marks it
     /// complete or not complete, which is user data the task never asked to
@@ -2924,6 +3027,15 @@ public final class Executor {
 
         switch cmd {
         case .pressElement:
+            // A page can name its own controls Back or Forward. Only the
+            // browser's own controls may use the navigation shortcut.
+            if axOnly, !node.isText || now.name.lowercased().contains("address") {
+                guard let bundle = bundleIDOf(pid) else { return Self.axFocusFailed }
+                if bundle != "com.apple.systempreferences" && bundle != "com.apple.finder" {
+                    guard Self.addressBarBrowsers.contains(bundle), let center,
+                          onNativeUI(pid, center), !inWebPage(node) else { return Self.axFocusFailed }
+                }
+            }
             // An element in a window behind another of the app's windows, in
             // Drive: that window comes to the front first. A click at the
             // centre went to the window in front, and a press on a tab there
@@ -2976,6 +3088,16 @@ public final class Executor {
                 guard axSelect(node) else { return fail(Self.notSelected, Self.todoNotSelectedDetail) }
                 out = ExecOutcome(ok: true, via: "ax-select", postedAt: t, observed: node.summary, cursor: center)
                 out.observed["selected"] = "true"
+            } else if mode == .drive, now.role == "AXRadioButton",
+                      Self.browserTab(role: now.role, bundleID: bundleIDOf(pid), native: {
+                          guard let window = node.node(kAXWindowAttribute) else { return false }
+                          return ElementReader.inChrome(node, window: window)
+                      }) {
+                // Refuse the AX-only attempt so the normal checked click
+                // path can retry. Never post a click on an AX-only line.
+                if axOnly { return Self.axFocusFailed }
+                if let why = webItemSteady(node, checked: now.frame, what: "browser tab", browserTab: true) { return fail("stale_target", why) }
+                out = atCenter(.click(x: 0, y: 0, button: .left, count: 1))
             } else if Self.pressesByClick(role: now.role, axOnly: axOnly) {
                 // Page text (AXStaticText) is clicked at its centre, not AXPress, and
                 // only where it holds still and is what the app hits there: a list

@@ -129,24 +129,24 @@ struct BrainReportedRecipientsTests {
         // Live with an OpenAI model streams the screen to the same company.
         state.liveProvider = "openai-realtime:gpt-realtime"
         state.live = true
-        #expect(state.menuBarTitle == "Screen → OpenAI")
+        #expect(state.menuBarTitle == "Whole screen → OpenAI")
         state.live = false
         #expect(state.menuBarTitle == "Voice → OpenAI")
         // Replies read by the cloud voice send their text to OpenAI too.
         state.voiceOn = true
         state.voiceEngine = .openai
-        #expect(state.menuBarTitle == "Screen → OpenAI")
+        #expect(state.menuBarTitle == "Whole screen → OpenAI")
 
         // The safety check in the cloud, and an older brain: the screen may
         // leave, and the brain's own Ollama server is named with OpenAI.
         #expect(voice(screenLocal: false, decider: "openai:gpt-6-luna").menuBarTitle
-            == "Screen → OpenAI, \(Self.byBrain)")
+            == "Whole screen → OpenAI, \(Self.byBrain)")
         #expect(voice(screenLocal: nil).sendingText
-            == "Sending your screen, voice and app text to OpenAI and \(Self.byBrain)")
+            == "Freefall is sharing your whole screen, voice and app text with OpenAI and \(Self.byBrain)")
 
         // A brain on another computer receives the frames, whatever it keeps there.
         let remote = voice(screenLocal: true, brain: "wss://gpu-box.lan:8765/v1/session")
-        #expect(remote.menuBarTitle == "Screen → OpenAI, \(Self.byBrain)")
+        #expect(remote.menuBarTitle == "Whole screen → OpenAI, \(Self.byBrain)")
         #expect(!remote.sendingText.contains("stay on this Mac"))
     }
 

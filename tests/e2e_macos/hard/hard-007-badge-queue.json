@@ -1,0 +1,140 @@
+{
+  "id": "hard-007-badge-queue",
+  "goal": "Create a plain text file in TextEdit at ~/Documents/Shift.txt containing exactly 'Gate 7 / Mira / 08:15' without quotes or newline.",
+  "app": "TextEdit",
+  "tags": [
+    "hard",
+    "multi-step",
+    "textedit",
+    "queue"
+  ],
+  "start": {
+    "snapshot": "base",
+    "steps": [],
+    "check": {
+      "all": [
+        {
+          "file_absent": {
+            "path": "~/Documents/Shift.txt"
+          }
+        },
+        {
+          "file_absent": {
+            "path": "~/Documents/Badge.txt"
+          }
+        }
+      ]
+    }
+  },
+  "followups": [
+    {
+      "after_s": 4,
+      "text": "Read Shift.txt and make ~/Documents/Badge.txt from it. Use just the name, an @ and the gate number, no spaces or newline."
+    },
+    {
+      "after_s": 8,
+      "text": "Append a space, slash, space and the exact contents of Badge.txt to the line in Shift.txt and save it. Keep Badge.txt unchanged."
+    }
+  ],
+  "task_checks": [
+    {
+      "all": [
+        {
+          "exact_file": {
+            "path": "~/Documents/Shift.txt",
+            "text": "Gate 7 / Mira / 08:15"
+          }
+        },
+        {
+          "file_absent": {
+            "path": "~/Documents/Badge.txt"
+          }
+        }
+      ]
+    },
+    {
+      "all": [
+        {
+          "exact_file": {
+            "path": "~/Documents/Shift.txt",
+            "text": "Gate 7 / Mira / 08:15"
+          }
+        },
+        {
+          "exact_file": {
+            "path": "~/Documents/Badge.txt",
+            "text": "Mira@7"
+          }
+        }
+      ]
+    },
+    {
+      "all": [
+        {
+          "exact_file": {
+            "path": "~/Documents/Shift.txt",
+            "text": "Gate 7 / Mira / 08:15 / Mira@7"
+          }
+        },
+        {
+          "exact_file": {
+            "path": "~/Documents/Badge.txt",
+            "text": "Mira@7"
+          }
+        }
+      ]
+    }
+  ],
+  "check": {
+    "all": [
+      {
+        "exact_file": {
+          "path": "~/Documents/Shift.txt",
+          "text": "Gate 7 / Mira / 08:15 / Mira@7"
+        }
+      },
+      {
+        "exact_file": {
+          "path": "~/Documents/Badge.txt",
+          "text": "Mira@7"
+        }
+      }
+    ]
+  },
+  "oracle": [
+    {
+      "write_file": {
+        "path": "~/Documents/Shift.txt",
+        "text": "Gate 7 / Mira / 08:15"
+      }
+    },
+    {
+      "write_file": {
+        "path": "~/Documents/Badge.txt",
+        "text": "Mira@7"
+      }
+    },
+    {
+      "write_file": {
+        "path": "~/Documents/Shift.txt",
+        "text": "Gate 7 / Mira / 08:15 / Mira@7"
+      }
+    }
+  ],
+  "wrong": [
+    {
+      "write_file": {
+        "path": "~/Documents/Shift.txt",
+        "text": "Gate 7 / Mira / 08:15"
+      }
+    },
+    {
+      "write_file": {
+        "path": "~/Documents/Badge.txt",
+        "text": "Mira@7"
+      }
+    }
+  ],
+  "timeout_s": 600,
+  "confirm": null
+}

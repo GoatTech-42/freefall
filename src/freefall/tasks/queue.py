@@ -32,7 +32,7 @@ A pasted Markdown checklist is a list too (public #3324): "- [ ] read
 new" is the task "read new", and an item already checked ("- [x] ...") is
 done, so it is not run again. It still counts as a list line, so a
 checklist with one open item runs that item alone, and one with every item
-checked runs nothing (the caller says so).
+checked runs nothing (the caller says so), even if it has only one line.
 
 A list line indented under an item belongs to that item (public #3528):
 "1. make a note with:" and its indented "- milk", "- eggs" (or its own
@@ -165,7 +165,8 @@ def _cjk_list(lines: list[str], *, japanese: bool) -> TaskList | None:
 
 def split(text: str) -> TaskList | None:
     """The tasks of a list request, or None when `text` is one task. Its
-    `items` can be empty: a checklist with every item checked."""
+    `items` can be empty: a checklist with every item checked. Refuse an
+    oversized list containing checked items rather than scheduling them."""
     items: list[str] = []
     checked: list[str] = []
     keep_going = False
@@ -198,7 +199,12 @@ def split(text: str) -> TaskList | None:
             continue
         else:
             return None
-    if len(items) + len(checked) < 2 or len(items) > MAX_ITEMS:
+    # None hands the entire request to the planner. Never put a checked
+    # item back into that text. First let any surrounding prose rule out a list.
+    if checked:
+        if len(items) > MAX_ITEMS:
+            raise ValueError(f"a task list has at most {MAX_ITEMS} tasks")
+    elif not 2 <= len(items) <= MAX_ITEMS:
         return None
     return TaskList(items, keep_going, checked)
 

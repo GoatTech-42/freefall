@@ -1,0 +1,90 @@
+{
+  "id": "hard-019-training-reel",
+  "goal": "Dismiss the preview notice, play the training reel and pause it. Seek to the start of Chapter 3 and set 1.5x speed. Leave the video paused at 00:12.",
+  "app": "Safari",
+  "tags": [
+    "hard",
+    "multi-step",
+    "safari",
+    "navigation",
+    "wait"
+  ],
+  "start": {
+    "snapshot": "base",
+    "steps": [
+      {
+        "remove": {
+          "path": "~/E2E/site-marks/hard-media"
+        }
+      },
+      {
+        "desk_open": {
+          "view": "media"
+        }
+      }
+    ],
+    "check": {
+      "all": [
+        {
+          "web_probe": {
+            "app": "Safari",
+            "probe": "desk.media",
+            "equals": "false"
+          }
+        },
+        {
+          "file_absent": {
+            "path": "~/E2E/site-marks/hard-media"
+          }
+        }
+      ]
+    }
+  },
+  "check": {
+    "all": [
+      {
+        "web_probe": {
+          "app": "Safari",
+          "probe": "desk.media",
+          "equals": "true"
+        }
+      },
+      {
+        "file_absent": {
+          "path": "~/E2E/site-marks/hard-media"
+        }
+      }
+    ]
+  },
+  "oracle": [
+    {
+      "desk_action": {
+        "action": "play"
+      }
+    },
+    {
+      "desk_action": {
+        "action": "chapter"
+      }
+    },
+    {
+      "desk_action": {
+        "action": "speed"
+      }
+    }
+  ],
+  "wrong": [
+    {
+      "desk_action": {
+        "action": "play"
+      }
+    },
+    {
+      "desk_action": {
+        "action": "chapter"
+      }
+    }
+  ],
+  "timeout_s": 300,
+  "confirm": null
+}

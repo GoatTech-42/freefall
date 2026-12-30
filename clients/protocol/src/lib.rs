@@ -350,6 +350,18 @@ pub struct AxElement {
     /// a numbered line stays in the window it was planned for.
     #[serde(skip)]
     pub window: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_rect: Option<[i64; 4]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub editor_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub editor_dirty: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finder_shows_hidden: Option<bool>,
     pub x: i64,
     pub y: i64,
     pub w: i64,
@@ -383,6 +395,9 @@ pub struct AxElements {
     /// frame's `captured`). Sent with `elements`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_t: Option<f64>,
+    /// Top-level menu bar titles of the listed app. Sent with `elements`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub menu_bar: Option<Vec<String>>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -399,6 +414,8 @@ pub struct AxResult {
     pub windows: Option<Vec<[u32; 4]>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub frame: Option<[u32; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table: Option<String>,
 }
 
 // ------------------------------------------------------------------ brain -> client
@@ -518,6 +535,8 @@ pub struct AxQuery {
     pub query_id: String,
     #[serde(default)]
     pub app: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]

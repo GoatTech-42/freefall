@@ -297,7 +297,8 @@ def run_drive(monkeypatch, turns, script, before=None, cfg=None):
                 setattr(s.cfg, k, v)
             if before is not None:
                 await before(ws)
-            await send(ws, "input.text.append", text="search YouTube for Geo News")
+            # Exercise the planner's click, type and Return, not a direct search URL.
+            await send(ws, "input.text.append", text="Use the search field to search YouTube for Geo News")
             return await script(ws, s)
 
     return asyncio.run(go()), seen

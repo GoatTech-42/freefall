@@ -3,6 +3,7 @@
 import asyncio
 import inspect
 import time
+from functools import partial
 from types import SimpleNamespace
 
 from freefall.brain import BrainConfig
@@ -101,7 +102,8 @@ def test_a_long_or_secret_value_is_capped_and_hidden():
     assert "hunter2" not in hidden.feedback and "[hidden]" in hidden.feedback
 
 
-def test_secure_fields_are_never_read():
+def test_secure_fields_are_never_read(monkeypatch):
+    _use_readback_clock(monkeypatch)
     out = rb.judge_text(
         "type #2",
         "pw",
@@ -125,7 +127,8 @@ def test_secure_fields_are_never_read():
     assert reads == []  # not even read
 
 
-def test_mail_body_is_read_back_by_the_clients_text_marker_check():
+def test_mail_body_is_read_back_by_the_clients_text_marker_check(monkeypatch):
+    _use_readback_clock(monkeypatch)
     # Mail's body shows no AXValue: the client's own read when it typed counts.
     ok = rb.judge_text("type", "Hi Sam", None, secure=False, mail_body=True, client_checked=True)
     assert ok.status == rb.OK
@@ -151,7 +154,9 @@ def test_mail_body_is_read_back_by_the_clients_text_marker_check():
     assert reads == []
 
 
-def test_return_or_tab_with_the_text_is_not_judged_by_the_value():
+def test_return_or_tab_with_the_text_is_not_judged_by_the_value(monkeypatch):
+    _use_readback_clock(monkeypatch)
+
     async def read():
         return [{**FIELD, "value": "https://example.com/results"}]
 
@@ -200,7 +205,31 @@ def test_slider_moved_and_not_moved():
     assert rb.judge_value("press right", None, SLIDER).status == rb.UNREAD
 
 
-def test_read_back_finds_the_slider_again_by_role_and_name():
+def _use_readback_clock(monkeypatch, *, focus=False):
+    # Advance only the read-back clock so scheduler delays cannot consume the final probe.
+    now = 0.0
+
+    async def sleep(seconds):
+        nonlocal now
+        now += seconds
+
+    clock = SimpleNamespace(monotonic=lambda: now, sleep=sleep)
+    if focus:
+        from freefall.brain import loop
+
+        # Focus polling uses the loop module directly. Leave asyncio itself untouched.
+        monkeypatch.setattr(loop, "time", clock)
+        monkeypatch.setattr(loop, "asyncio", SimpleNamespace(sleep=sleep, timeout=asyncio.timeout))
+        return clock
+
+    monkeypatch.setattr(rb, "time", clock)
+    monkeypatch.setattr(rb, "Context", partial(rb.Context, sleep=sleep))
+    return clock
+
+
+def test_read_back_finds_the_slider_again_by_role_and_name(monkeypatch):
+    _use_readback_clock(monkeypatch)
+
     async def read():
         return [{"role": "AXButton", "title": "Mute"}, {**SLIDER, "value": "25"}]
 
@@ -220,9 +249,19 @@ def test_read_back_finds_the_slider_again_by_role_and_name():
 # ------------------------------------------------------------------ bounded and stoppable
 
 
-def test_every_read_back_is_bounded():
+def test_every_read_back_is_bounded(monkeypatch):
+    clock = _use_readback_clock(monkeypatch)
+    cancelled = False
+
     async def never():
-        await asyncio.sleep(30)
+        nonlocal cancelled
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            # The real asyncio timeout consumed the rest of the simulated budget.
+            cancelled = True
+            await clock.sleep(ctx.wait_s - clock.monotonic())
+            raise
 
     ctx = rb.Context(
         read=never, stopping=lambda: False, changes=lambda: 0, before=[], changes0=0, target=None, wait_s=0.4
@@ -230,10 +269,12 @@ def test_every_read_back_is_bounded():
     t0 = time.monotonic()
     out = asyncio.run(rb.read_back("change", "click 1 1", "", ctx))
     assert time.monotonic() - t0 < 1.0
+    assert cancelled
     assert out.status == rb.UNREAD and not out.failed
 
 
-def test_a_stop_ends_a_read_back():
+def test_a_stop_ends_a_read_back(monkeypatch):
+    _use_readback_clock(monkeypatch)
     stopped = {"now": False}
     reads = []
 
@@ -252,7 +293,8 @@ def test_a_stop_ends_a_read_back():
     assert out.status == rb.UNREAD and out.note == "stopped" and reads == []
 
 
-def test_a_changed_frame_ends_a_change_read_back_without_a_read():
+def test_a_changed_frame_ends_a_change_read_back_without_a_read(monkeypatch):
+    _use_readback_clock(monkeypatch)
     reads = []
 
     async def read():
@@ -300,6 +342,7 @@ def test_a_brain_built_without_the_switch_reads_nothing():
 
 
 def test_did_nothing_is_feedback_only_unless_its_flag_is_on(monkeypatch):
+    _use_readback_clock(monkeypatch)
     # No sign of an effect but the read: a frame counted as changed under a
     # loaded run would make the click OK and leave the feedback out (flaky).
     monkeypatch.setattr(rb, "_moved", lambda ctx: False)
@@ -312,7 +355,9 @@ def test_did_nothing_is_feedback_only_unless_its_flag_is_on(monkeypatch):
     assert "(ok, did nothing)" in told
 
 
-def test_with_its_flag_did_nothing_ends_the_turn_and_never_a_done():
+def test_with_its_flag_did_nothing_ends_the_turn_and_never_a_done(monkeypatch):
+    _use_readback_clock(monkeypatch)
+    monkeypatch.setattr(rb, "_moved", lambda ctx: False)  # No frame change in this scenario.
     brain, provider, backend, reads = _brain(
         ['click 10 10\npress return\ndone "saved"\n', 'done "ok"\n'], read_back=True, read_back_stop_on_change=True
     )
@@ -328,7 +373,8 @@ def test_with_its_flag_did_nothing_ends_the_turn_and_never_a_done():
     assert "click 10 10 did nothing" in told and "user interrupted" not in told.lower()
 
 
-def test_the_gate_still_decides_every_line():
+def test_the_gate_still_decides_every_line(monkeypatch):
+    _use_readback_clock(monkeypatch)
     brain, provider, backend, reads = _brain(["click 10 10\npress return\n", 'done "ok"\n'], read_back=True)
     seen = []
     assess = brain.gate.assess
@@ -346,7 +392,8 @@ def test_the_gate_still_decides_every_line():
 # ------------------------------------------------------------------ review must-fixes M1 to M6
 
 
-def test_m1_text_with_a_line_break_is_never_failed():
+def test_m1_text_with_a_line_break_is_never_failed(monkeypatch):
+    _use_readback_clock(monkeypatch)
     # type "hello\n" in Messages: the field sent and emptied. "Type again" would send twice.
     for text in ("hello\n", "hello\r", "hello\t"):
         out = rb.judge_text(
@@ -450,7 +497,8 @@ def test_m4_secrets_never_quoted_and_subrole_counts_as_secure():
     )
 
 
-def test_m5_did_nothing_needs_a_frame_after_the_line():
+def test_m5_did_nothing_needs_a_frame_after_the_line(monkeypatch):
+    _use_readback_clock(monkeypatch)
     app = rb.signature([{"role": "AXButton", "title": "Save"}])
     assert rb.judge_change("click 1 1", app, app, moved=False, fresh=False).status == rb.UNREAD
 
@@ -480,13 +528,15 @@ def test_m6_an_ok_read_back_adds_no_status_note():
         assert out.status == rb.OK and out.note == ""
 
 
-def test_m6_done_checks_never_see_a_read_back_note():
+def test_m6_done_checks_never_see_a_read_back_note(monkeypatch):
+    _use_readback_clock(monkeypatch)
     brain, provider, backend, reads = _brain(["click 10 10\npress return\n", 'done "ok"\n'], read_back=True)
     asyncio.run(brain.run("test"))
     assert not any("read back" in c for c in brain.confirmed)
 
 
-def test_a_switch_is_judged_by_its_own_value_and_never_told_to_try_another_way():
+def test_a_switch_is_judged_by_its_own_value_and_never_told_to_try_another_way(monkeypatch):
+    _use_readback_clock(monkeypatch)
     box = {"role": "AXCheckBox", "title": "Dark", "value": "0"}
     still = rb.judge_toggle("press #4", box, dict(box))
     assert still.failed and still.kind == "change"
@@ -621,6 +671,7 @@ def _focus_brain(monkeypatch, kind, due, reads, logged):
 
 
 def test_n2_a_press_with_a_focus_report_due_is_still_read(monkeypatch):
+    _use_readback_clock(monkeypatch, focus=True)
     # Lane N2 run: both el_press read-backs were skipped (focus_due_before), as
     # nearly every acting line leaves a focus report due for about 1.5 s. A
     # click or press read-back reads the table, never focus: it goes on.
@@ -637,12 +688,13 @@ def test_n2_a_press_with_a_focus_report_due_is_still_read(monkeypatch):
 def test_a_value_read_back_waits_for_focus_and_skips_if_still_unknown(monkeypatch):
     from freefall.brain.loop import Brain
 
+    clock = _use_readback_clock(monkeypatch, focus=True)
     reads, logged = [], []
     me = _focus_brain(monkeypatch, "value", {"now": True}, reads, logged)
-    t0 = time.monotonic()
+    t0 = clock.monotonic()
     asyncio.run(Brain._readback_before(me, cmd("press", keys=["right"])))
     assert me._rb is None and reads == []
-    assert 0.15 < time.monotonic() - t0 < 1.0  # bounded by READBACK_FOCUS_WAIT_S
+    assert 0.15 < clock.monotonic() - t0 < 1.0  # bounded by READBACK_FOCUS_WAIT_S
     ((t, k),) = logged
     assert (t, k["status"], k["why"]) == ("read_back", "skipped", "focus_due_before")
 
@@ -650,6 +702,7 @@ def test_a_value_read_back_waits_for_focus_and_skips_if_still_unknown(monkeypatc
 def test_a_type_with_a_focus_report_due_keeps_its_after_read(monkeypatch):
     from freefall.brain.loop import Brain
 
+    _use_readback_clock(monkeypatch, focus=True)
     reads, logged = [], []
     me = _focus_brain(monkeypatch, "text", {"now": True}, reads, logged)
     c = cmd("el_type", text="milk", element=dict(FIELD))
@@ -661,6 +714,7 @@ def test_a_type_with_a_focus_report_due_keeps_its_after_read(monkeypatch):
 def test_a_report_that_comes_in_time_lets_the_type_read_before(monkeypatch):
     from freefall.brain.loop import Brain
 
+    _use_readback_clock(monkeypatch, focus=True)
     reads, logged = [], []
     due = {"now": True}
     me = _focus_brain(monkeypatch, "text", due, reads, logged)
@@ -678,13 +732,14 @@ def test_a_stop_ends_the_focus_wait(monkeypatch):
     from freefall.brain import loop
     from freefall.brain.loop import Brain
 
+    clock = _use_readback_clock(monkeypatch, focus=True)
     reads, logged = [], []
     me = _focus_brain(monkeypatch, "value", {"now": True}, reads, logged)
     monkeypatch.setattr(loop, "READBACK_FOCUS_WAIT_S", 30.0)
     me._stopping = lambda: True
-    t0 = time.monotonic()
+    t0 = clock.monotonic()
     asyncio.run(Brain._readback_before(me, cmd("press", keys=["right"])))
-    assert time.monotonic() - t0 < 1.0 and me._rb is None
+    assert clock.monotonic() - t0 < 1.0 and me._rb is None
 
 
 def test_f3_the_before_read_runs_ahead_of_the_refocus_checks():
@@ -856,30 +911,32 @@ def _key_brain(monkeypatch, on, logged):
 def test_with_the_switch_off_no_key_line_waits_for_a_focus_report(monkeypatch):
     from freefall.brain.loop import Brain
 
+    clock = _use_readback_clock(monkeypatch, focus=True)
     for keys in (["return"], ["cmd", "a"], ["tab"], ["right"], ["x"]):
         logged = []
         me = _key_brain(monkeypatch, False, logged)
-        t0 = time.monotonic()
+        t0 = clock.monotonic()
         asyncio.run(Brain._readback_before(me, cmd("press", keys=keys)))
-        assert time.monotonic() - t0 < 0.1, keys
+        assert clock.monotonic() - t0 < 0.1, keys
         assert logged == [] and me._rb is None
 
 
 def test_with_the_switch_on_only_arrow_keys_wait_for_a_focus_report(monkeypatch):
     from freefall.brain.loop import Brain
 
+    clock = _use_readback_clock(monkeypatch, focus=True)
     for keys in (["tab"], ["cmd", "c"], ["cmd", "a"], ["shift", "tab"], ["x"], ["escape"], ["shift", "right"]):
         logged = []
         me = _key_brain(monkeypatch, True, logged)
-        t0 = time.monotonic()
+        t0 = clock.monotonic()
         asyncio.run(Brain._readback_before(me, cmd("press", keys=keys)))
-        assert time.monotonic() - t0 < 0.1, keys
+        assert clock.monotonic() - t0 < 0.1, keys
         assert not [k for t, k in logged if k.get("why", "").startswith("focus_due")], keys
     logged = []
     me = _key_brain(monkeypatch, True, logged)
-    t0 = time.monotonic()
+    t0 = clock.monotonic()
     asyncio.run(Brain._readback_before(me, cmd("press", keys=["right"])))
-    assert 0.4 < time.monotonic() - t0 < 1.5  # an arrow waits for focus, bounded
+    assert 0.4 < clock.monotonic() - t0 < 1.5  # an arrow waits for focus, bounded
     assert [k["why"] for t, k in logged] == ["focus_due_before"]
 
 
@@ -950,7 +1007,8 @@ def test_an_ok_toggle_line_reaches_the_planner_without_a_status_note():
     assert note == "" and me.feedback == [line] and me._refused_turn is False
 
 
-def test_a_play_button_that_swaps_its_label_says_its_new_label():
+def test_a_play_button_that_swaps_its_label_says_its_new_label(monkeypatch):
+    _use_readback_clock(monkeypatch)
     # real-404: Play/Pause #21 pressed on turn after turn; the label is the state.
     play = {"role": "button", "title": "Play", "x": 495, "y": 567}
     after = [{"role": "AXButton", "title": "Pause", "x": 495, "y": 567}]
@@ -1006,9 +1064,57 @@ def _settle_rules(monkeypatch, on):
 
 
 def test_after_a_read_back_the_settle_does_not_trust_the_frame_it_waited_through(monkeypatch):
+    _use_readback_clock(monkeypatch)
     # real-310: the read-back's wait ran first, the settle then trusted the
     # frame that had come meanwhile and the next turn saw a half-loaded page.
     on = _settle_rules(monkeypatch, True)
     assert on and on[0]["trust_first"] is False
     off = _settle_rules(monkeypatch, False)
     assert off and off[0]["trust_first"] is True  # read-back off: the settle as before
+
+
+def test_early_probe_and_delayed_redraw_use_the_same_budget(monkeypatch):
+    clock = [0.0]
+    monkeypatch.setattr(rb, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+
+    async def sleep(s):
+        clock[0] += s
+
+    async def read():
+        if clock[0] < ready:
+            return None if clock[0] < 0.1 else [{**FIELD, "value": ""}]
+        return [{**FIELD, "value": "Lunch"}]
+
+    for ready in (0.0, 0.11, 0.72, 0.76, 0.78, 1.0):
+        clock[0] = 0.0
+        # A pending focus report can leave the pre-action table unavailable.
+        before = None if ready == 0.11 else [FIELD]
+        ctx = rb.Context(read, lambda: False, lambda: 0, before, 0, FIELD, sleep=sleep)
+        out = asyncio.run(rb.read_back("text", "type", "Lunch", ctx))
+        assert out.status == (rb.OK if ready < ctx.wait_s else rb.FAILED)
+        assert out.waited_s <= ctx.wait_s
+        if not ready:
+            assert out.reads == 1 and out.waited_s <= 0.06
+        elif ready <= 0.11:
+            assert out.reads == 2 and out.waited_s < 0.2
+        else:
+            assert out.waited_s >= 0.72
+
+
+def test_finder_hidden_files_shortcut_on_empty_desktop_does_not_invite_a_retry():
+    from freefall.brain.loop import Brain
+    from freefall.commands import parse_line
+
+    for app in ("Finder", "Safari"):
+        me = _outcome_brain(read_back_stop_on_change=True)
+        me.frontmost_app = lambda app=app: app
+        change = rb.Readback(rb.FAILED, "change", note="did nothing", feedback="did nothing")
+        note = asyncio.run(
+            Brain._readback_outcome(me, parse_line("press cmd+shift+."), change, SimpleNamespace(extra={}), None)
+        )
+        assert me._refused_turn
+        if app == "Finder":
+            assert "did nothing" not in note + me.feedback[0]
+            assert "cmd+shift+h" in me.feedback[0]
+        else:
+            assert "did nothing" in note

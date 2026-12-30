@@ -8,6 +8,7 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::mpsc::Sender;
 use std::time::Instant;
 
@@ -456,9 +457,11 @@ impl X11Capture {
         Ok(())
     }
 
-    /// Apply every pending Damage, map and configure event.
-    fn pump(&self) -> Result<(), String> {
+    /// Apply every pending Damage, map and configure event. True when one
+    /// of the target's frames was mapped or unmapped.
+    fn pump(&self) -> Result<bool, String> {
         self.x.conn.sync().map_err(e)?;
+        let mut mapped = false;
         while let Some(event) = self.x.conn.poll_for_event().map_err(e)? {
             let mut paint = self.paint.borrow_mut();
             match event {
@@ -475,8 +478,8 @@ impl X11Capture {
                     // Re-arm: with a bounding-box level the next report comes only after a subtract.
                     let _ = self.x.conn.damage_subtract(d.damage, x11rb::NONE, x11rb::NONE);
                 }
-                Event::MapNotify(m) => paint.on_map_change(m.window),
-                Event::UnmapNotify(u) => paint.on_map_change(u.window),
+                Event::MapNotify(m) => mapped |= paint.on_map_change(m.window),
+                Event::UnmapNotify(u) => mapped |= paint.on_map_change(u.window),
                 Event::ConfigureNotify(c) => paint.on_configure(c.window, c.width as i32, c.height as i32),
                 Event::DestroyNotify(d) => {
                     paint.forget(d.window);
@@ -485,7 +488,17 @@ impl X11Capture {
                 _ => {}
             }
         }
-        self.x.conn.flush().map_err(e)
+        self.x.conn.flush().map_err(e)?;
+        Ok(mapped)
+    }
+
+    /// Whether one of the target's frames was mapped or unmapped since the
+    /// last capture or call: the X server reports a minimize or a desktop
+    /// switch at once, the next capture only up to a second later (public
+    /// #3401). Reads only events this capture already selected; an X error
+    /// reads as no change (the regular capture still runs).
+    pub fn target_map_changed(&self) -> bool {
+        self.target.is_some() && self.pump().unwrap_or(false)
     }
 
     fn full(&self, plan: &CapturePlan) -> Result<Canvas, String> {
@@ -581,6 +594,46 @@ impl X11Capture {
             (true, Some(t)) => Ok((self.private(t, plan, bounds)?, Some(t))),
             (true, None) => Err("Private mode without a bound target".into()),
         }
+    }
+}
+
+/// One [`X11Capture`] for the session (its `Capture`) and the run loop's
+/// [`SharedCapture::watch`]. Both run on the session thread, one at a time.
+pub struct SharedCapture(Rc<RefCell<X11Capture>>);
+
+impl SharedCapture {
+    pub fn new(capture: X11Capture) -> SharedCapture {
+        SharedCapture(Rc::new(RefCell::new(capture)))
+    }
+
+    /// `RunHooks::window_changed`: [`X11Capture::target_map_changed`].
+    pub fn watch(&self) -> Box<dyn FnMut() -> bool> {
+        let capture = self.0.clone();
+        Box::new(move || capture.try_borrow().is_ok_and(|c| c.target_map_changed()))
+    }
+}
+
+impl Capture for SharedCapture {
+    fn refresh(&mut self) {
+        self.0.borrow_mut().refresh()
+    }
+    fn displays(&self) -> Vec<DisplayInfo> {
+        self.0.borrow().displays()
+    }
+    fn display_bounds(&self, display: u32) -> Option<[f64; 4]> {
+        self.0.borrow().display_bounds(display)
+    }
+    fn windows(&self) -> Vec<WindowInfo> {
+        self.0.borrow().windows()
+    }
+    fn password_manager_windows(&self) -> Vec<[f64; 4]> {
+        self.0.borrow().password_manager_windows()
+    }
+    fn password_manager_windows_for(&self, target_pid: Option<u32>) -> Vec<[f64; 4]> {
+        self.0.borrow().password_manager_windows_for(target_pid)
+    }
+    fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Frame, String> {
+        self.0.borrow_mut().grab(display, plan)
     }
 }
 

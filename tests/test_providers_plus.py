@@ -239,6 +239,7 @@ def test_run_dry_run_with_vercel_against_the_fake_gateway(offline, server, monke
             "vercel:openai/gpt-6-luna",
             "--decider",
             "local",
+            "--accept-whole-screen",
             "--no-tap",
             "--text",
             "click Apply",

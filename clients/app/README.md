@@ -28,7 +28,7 @@ clients/app/
   the session's user-input monitor, so held input is released as the client already does. Stop, in the window, the
   tray menu or its shortcut, also drops a request that still waits for the brain to start, and never waits for the
   speaker or the microphone.
-- Keys: `keyring` crate (Keychain, Credential Manager, Secret Service), service `ai.freefall.app`,
+- Keys: `keyring` crate (Keychain, Credential Manager) and `secret-service` on Linux, service `ai.freefall.app`,
   account = the env var name, as the macOS app. A key is written from the UI and never sent back; the
   only reader builds the brain's environment (plus `FREEFALL_APP_KEYS` with names only). Values print as
   `<redacted>` and are never logged. The app's own environment goes along to the brain, minus a list of well-known
@@ -248,9 +248,8 @@ Try the overlay by hand: `python clients/app/scripts/scripted_brain.py` (prints 
 - GNOME needs the AppIndicator extension for a tray icon; Wayland has no free-positioned popover, so the
   popover opens where the compositor puts it.
 - The popover hides on focus loss and close; only the tray Quit exits.
-- `keyring` uses the pure-Rust Secret Service backend (zbus 4 beside the Linux client's zbus 5); needs a
-  running Secret Service (GNOME Keyring or KWallet). Without one the key field shows the error and the
-  brain starts without keys.
+- On Linux, keys need a running Secret Service (GNOME Keyring or KWallet). Without one the key field shows
+  the error and the brain starts without keys.
 - Icons are placeholders; no icns (macOS bundling), no signing.
 - `npm audit` is clean because package.json overrides `glob` and `minimatch` (test tooling under `@vue/test-utils`)
   to patched exact versions. `typescript` is 5.9.3 because `vue-tsc` 3.4.2 does not run on TypeScript 7.

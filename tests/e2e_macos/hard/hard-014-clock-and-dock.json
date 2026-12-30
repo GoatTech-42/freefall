@@ -1,0 +1,144 @@
+{
+  "id": "hard-014-clock-and-dock",
+  "goal": "In System Settings open the menu bar clock options, enable seconds and close the options dialog. Then in Desktop & Dock move the Dock to the right and enable automatic hiding. Leave System Settings open with no sheet showing.",
+  "app": "System Settings",
+  "tags": [
+    "hard",
+    "multi-step",
+    "settings",
+    "navigation"
+  ],
+  "start": {
+    "snapshot": "base",
+    "steps": [
+      {
+        "set_default": {
+          "domain": "com.apple.menuextra.clock",
+          "key": "ShowSeconds",
+          "type": "bool",
+          "value": "false"
+        }
+      },
+      {
+        "set_default": {
+          "domain": "com.apple.dock",
+          "key": "orientation",
+          "type": "string",
+          "value": "bottom"
+        }
+      },
+      {
+        "set_default": {
+          "domain": "com.apple.dock",
+          "key": "autohide",
+          "type": "bool",
+          "value": "false"
+        }
+      },
+      {
+        "open_app": {
+          "app": "System Settings"
+        }
+      }
+    ],
+    "check": {
+      "all": [
+        {
+          "default_is": {
+            "domain": "com.apple.menuextra.clock",
+            "key": "ShowSeconds",
+            "value": "0"
+          }
+        },
+        {
+          "default_is": {
+            "domain": "com.apple.dock",
+            "key": "orientation",
+            "value": "bottom"
+          }
+        },
+        {
+          "default_is": {
+            "domain": "com.apple.dock",
+            "key": "autohide",
+            "value": "0"
+          }
+        }
+      ]
+    }
+  },
+  "check": {
+    "all": [
+      {
+        "default_is": {
+          "domain": "com.apple.menuextra.clock",
+          "key": "ShowSeconds",
+          "value": "1"
+        }
+      },
+      {
+        "default_is": {
+          "domain": "com.apple.dock",
+          "key": "orientation",
+          "value": "right"
+        }
+      },
+      {
+        "default_is": {
+          "domain": "com.apple.dock",
+          "key": "autohide",
+          "value": "1"
+        }
+      },
+      {
+        "settings_visible": {}
+      }
+    ]
+  },
+  "oracle": [
+    {
+      "set_default": {
+        "domain": "com.apple.menuextra.clock",
+        "key": "ShowSeconds",
+        "type": "bool",
+        "value": "true"
+      }
+    },
+    {
+      "set_default": {
+        "domain": "com.apple.dock",
+        "key": "orientation",
+        "type": "string",
+        "value": "right"
+      }
+    },
+    {
+      "set_default": {
+        "domain": "com.apple.dock",
+        "key": "autohide",
+        "type": "bool",
+        "value": "true"
+      }
+    }
+  ],
+  "wrong": [
+    {
+      "set_default": {
+        "domain": "com.apple.dock",
+        "key": "orientation",
+        "type": "string",
+        "value": "right"
+      }
+    },
+    {
+      "set_default": {
+        "domain": "com.apple.dock",
+        "key": "autohide",
+        "type": "bool",
+        "value": "true"
+      }
+    }
+  ],
+  "timeout_s": 420,
+  "confirm": null
+}

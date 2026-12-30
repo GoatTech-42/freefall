@@ -101,13 +101,13 @@ class SimWorld:
     def write_file(self, p: str, text: str) -> None:
         f = self.path(p)
         f.parent.mkdir(parents=True, exist_ok=True)
-        f.write_text(text, encoding="utf-8")
+        f.write_text(text, encoding="utf-8", newline="\n")
         self.changed()
 
     def append_file(self, p: str, text: str) -> None:
         f = self.path(p)
         f.parent.mkdir(parents=True, exist_ok=True)
-        with f.open("a", encoding="utf-8") as fh:
+        with f.open("a", encoding="utf-8", newline="\n") as fh:
             fh.write(text)
         self.changed()
 

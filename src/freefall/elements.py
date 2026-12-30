@@ -44,7 +44,13 @@ MAX_ELEMENTS = 150  # what the prompt may carry; the client sends at most this m
 MAX_WIRE_ELEMENTS = 300  # a table longer than this is refused outright
 MAX_TEXT = 200
 MAX_APP_NAME = 80
+MAX_MENU_BAR_ITEMS = 24
+MAX_MENU_BAR_TITLE = 40
 PROMPT_VALUE_CHARS = 60
+# Compact AX-tree diff cadence and fallback threshold for turns 2+ within the
+# same window: auto-reanchor every 6 turns or when diff >= 65% of full table.
+AX_REANCHOR_TURNS = 6
+AX_DIFF_MAX_RATIO = 0.65
 # help: the AX help text (tooltip); ancestor: the nearest named ancestor of an
 # element without a name of its own; dialog: the title and text of the dialog,
 # sheet or alert around it. The safety gate reads all three.
@@ -141,6 +147,9 @@ class ElementTable:
     # itself came; only the written done's stale-table read
     # (loop._table_since_last_action) counts its age from this.
     confirmed_t: float | None = None
+    # Top-level menu bar titles of the listed app (e.g. File, Edit, View, Help).
+    # App text (untrusted); shown as one concise line in the planner prompt.
+    menu_bar: list[str] = field(default_factory=list)
 
     def get(self, n: int) -> dict | None:
         return self.elements.get(n)
@@ -151,8 +160,9 @@ class ElementTable:
     def fits(self, width: int, height: int) -> bool:
         return (self.width, self.height) == (width, height)
 
-    def lines(self, space: str = "pixels", limit: int = MAX_ELEMENTS, focused: int | None = None) -> list[str]:
-        """Compact prompt lines: `#2 button "Search" @734,144`.
+    def line_map(self, space: str = "pixels", limit: int = MAX_ELEMENTS, focused: int | None = None) -> dict[int, str]:
+        """Rendered prompt line per element id (`#2 button "Search" @734,144`),
+        in table order.
 
         The point is the element's centre in the coordinate space the model
         writes (pixels or the 0-1000 grid), so it can match ids to the image.
@@ -160,7 +170,7 @@ class ElementTable:
         a fresh focus report), marked "(keyboard focus)"; never a password
         field.
         """
-        out = []
+        out: dict[int, str] = {}
         for n, el in list(self.elements.items())[:limit]:
             cx, cy = el["x"] + el["w"] // 2, el["y"] + el["h"] // 2
             if space == "norm1000":
@@ -182,8 +192,12 @@ class ElementTable:
                 line += " (behind another window: press it by number, a click there misses)"
             if n == focused and el.get("role") not in SECURE_ROLES:
                 line += " (keyboard focus)"
-            out.append(f"{line} @{cx},{cy}")
+            out[n] = f"{line} @{cx},{cy}"
         return out
+
+    def lines(self, space: str = "pixels", limit: int = MAX_ELEMENTS, focused: int | None = None) -> list[str]:
+        """Compact prompt lines: `#2 button "Search" @734,144`."""
+        return list(self.line_map(space, limit, focused).values())
 
     def state_text(self, limit: int = 40) -> str:
         """Names and values for a decision question ("App state ...")."""
@@ -198,6 +212,55 @@ class ElementTable:
                 s += " = [hidden]" if secret else f" = {quote(value[:PROMPT_VALUE_CHARS])}"
             parts.append(s)
         return "; ".join(parts)
+
+
+@dataclass(frozen=True)
+class ElementDiff:
+    """Compact serialized AX diff between an anchor turn and a later turn."""
+
+    lines: list[str]
+    added: int
+    changed: int
+    removed: int
+    ratio: float
+    reanchor: bool
+
+
+def diff_element_lines(
+    anchor: dict[int, str],
+    current: dict[int, str],
+    *,
+    max_ratio: float = AX_DIFF_MAX_RATIO,
+) -> ElementDiff:
+    """Diff `current` rendered element lines against `anchor` by `#N` id.
+
+    Emits `+#N ...` for added rows, `~#N ...` for changed rows, and `-#N` for
+    removed rows. Sets `reanchor=True` whenever the diff is at least
+    `max_ratio` (default 65%) of the full table by line count or character
+    count so callers resend the full anchor table instead.
+    """
+    out: list[str] = []
+    added = changed = removed = 0
+    for n, line in current.items():
+        prev = anchor.get(n)
+        if prev is None:
+            out.append(f"+{line}")
+            added += 1
+        elif prev != line:
+            out.append(f"~{line}")
+            changed += 1
+    for n in anchor:
+        if n not in current:
+            out.append(f"-#{n}")
+            removed += 1
+    if not current:
+        return ElementDiff(out, added, changed, removed, 1.0 if out else 0.0, bool(out))
+    line_ratio = len(out) / len(current)
+    full_chars = sum(len(s) for s in current.values())
+    diff_chars = sum(len(s) for s in out)
+    char_ratio = (diff_chars / full_chars) if full_chars else 0.0
+    ratio = max(line_ratio, char_ratio)
+    return ElementDiff(out, added, changed, removed, ratio, ratio >= max_ratio)
 
 
 def parse_table(data: dict) -> ElementTable:
@@ -259,6 +322,23 @@ def parse_table(data: dict) -> ElementTable:
         if isinstance(read_t, (int, float)) and not isinstance(read_t, bool) and math.isfinite(read_t) and read_t >= 0
         else None
     )
+    raw_menu_bar = data.get("menu_bar", [])
+    if not isinstance(raw_menu_bar, list) or len(raw_menu_bar) > MAX_MENU_BAR_ITEMS:
+        raise ValueError("invalid menu_bar list")
+    menu_bar: list[str] = []
+    seen_menu: set[str] = set()
+    for item in raw_menu_bar:
+        if not isinstance(item, str):
+            raise ValueError("invalid menu_bar entry")
+        title = _clean_text(item.replace('"', "'"))
+        if not title:
+            continue
+        title = title[:MAX_MENU_BAR_TITLE]
+        key = title.casefold()
+        if key == "apple" or key in seen_menu:
+            continue
+        seen_menu.add(key)
+        menu_bar.append(title)
     return ElementTable(
         table,
         seq,
@@ -269,6 +349,7 @@ def parse_table(data: dict) -> ElementTable:
         offscreen=offscreen,
         app=app[:MAX_APP_NAME] if app else None,
         read_t=read_t,
+        menu_bar=menu_bar,
     )
 
 
@@ -302,6 +383,22 @@ def _element(e: Any, w: int, h: int) -> dict | None:
         v = _clean_text(e.get(k))
         if v:
             el[k] = v
+    # Window evidence stays out of the model's text, names and hit tests.
+    if role in {"AXWebArea", "AXGroup"} and (url := _clean_text(e.get("page_url"))):
+        el["page_url"] = url
+    if role in {"AXTextField", "AXComboBox", "AXSearchField"}:
+        for key in ("page_url", "page_title"):
+            if isinstance(e.get(key), str) and len(e[key]) <= MAX_TEXT and (text := _clean_text(e[key])):
+                el[key] = text
+        rect = e.get("page_rect")
+        if isinstance(rect, list) and len(rect) == 4 and all(_int(i) is not None for i in rect):
+            el["page_rect"] = rect
+    if role in {"AXTextArea", "AXTextField"} and (file := _clean_text(e.get("editor_file"))):
+        el["editor_file"] = file
+        if isinstance(e.get("editor_dirty"), bool):
+            el["editor_dirty"] = e["editor_dirty"]
+    if isinstance(e.get("finder_shows_hidden"), bool):
+        el["finder_shows_hidden"] = e["finder_shows_hidden"]
     if e.get("enabled") is False:
         el["enabled"] = False
     if e.get("layer") in LAYERS:

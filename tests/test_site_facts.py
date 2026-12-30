@@ -111,10 +111,10 @@ def test_platform_pages_name_the_downloads_first_and_give_install_steps():
 def test_home_page_has_a_dated_whats_new_linking_the_release():
     text = (SITE / "index.html").read_text(encoding="utf-8")
     section = text.split('id="whats-new"', 1)[1].split("<h2", 1)[0]
-    assert "v0.4.0" in text.split('id="whats-new"', 1)[1][:80]
-    assert "29 Dec 2026" in section
-    assert re.search(REPO_URL + r"/releases/tag/v0\.4\.0", section)
-    assert '"softwareVersion": "0.4.0"' in text and "/releases/tag/v0.4.0" in text.split('"downloadUrl"', 1)[1][:80]
+    assert "v0.5.0" in text.split('id="whats-new"', 1)[1][:80]
+    assert "30 Dec 2026" in section
+    assert re.search(REPO_URL + r"/releases/tag/v0\.5\.0", section)
+    assert '"softwareVersion": "0.5.0"' in text and "/releases/tag/v0.5.0" in text.split('"downloadUrl"', 1)[1][:80]
 
 
 def test_llms_txt_says_freefall_is_not_macos_only():

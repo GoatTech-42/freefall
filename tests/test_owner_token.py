@@ -15,6 +15,7 @@ from ws_test_server import APP_OWNER_TOKEN, owner_fields, socket_dir, ws_connect
 
 from freefall.config import Config
 from freefall.server import OWNER_APP_ROLE, OWNER_BRAIN_ROLE, OWNER_TOKEN_ENV, Hub, owner_proof, take_owner_token
+from freefall.server import session as session_mod
 from freefall.server.session import LiveStartError, Session
 
 STRANGERS = [
@@ -217,3 +218,38 @@ def test_without_an_owner_token_no_client_is_the_owner():
     for fields in [owner_fields(), {"owner_token": APP_OWNER_TOKEN}, {}]:
         assert not hub.is_owner(fields)
     assert not hub.owner_only
+
+
+def test_a_hand_started_brain_names_drive_allowed_when_it_refuses_drive():
+    """The Mac app on a brain it did not start asks for Drive: the brain
+    still refuses (drive_allowed is off), but the close says why, so the app
+    can name the setting instead of showing the brain as not reachable
+    (public #2862). Background on the same brain still opens."""
+
+    async def run():
+        hub = Hub(Config(provider="fake", decider="fake"))  # no owner token: started by hand
+        answer = await _create(hub, mode="drive", modes=["dry-run", "background", "drive"], drive_consent=True)
+        assert answer.code == 1008
+        assert answer.reason == session_mod.DRIVE_REFUSED
+        assert "drive_allowed" in answer.reason and len(answer.reason.encode()) <= 123
+        assert not hub.sessions
+        opened = await _create(hub, mode="background", modes=["dry-run", "background", "drive"], drive_consent=True)
+        assert opened["type"] == "session.created"
+
+    asyncio.run(run())
+
+
+def test_other_bad_session_creates_keep_the_generic_close():
+    async def run():
+        hub = Hub(Config(provider="fake", decider="fake"))
+        answer = await _create(hub, mode="background", modes=["dry-run"])  # a mode the client did not offer
+        assert answer.code == 1008 and answer.reason == "invalid session.create or missing consent"
+
+    asyncio.run(run())
+
+
+def test_drive_refusal_is_still_a_value_error_for_mode_switches():
+    s = Session(Config())
+    s.modes, s.consent = {"dry-run", "drive"}, False
+    with pytest.raises(ValueError, match="drive requires explicit app consent"):
+        s.validate_mode("drive")

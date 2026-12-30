@@ -59,7 +59,7 @@ from datetime import date
 from pathlib import Path
 
 from . import cases as suite
-from . import escalation, outcome, real_words, record, vocab
+from . import escalation, hard_words, outcome, real_words, record, vocab
 from .vocab import CaseError
 
 ROOT = suite.ROOT
@@ -277,6 +277,8 @@ def pick(args) -> list[dict]:
     if set(tags) & suite.REAL_ONLY_TAGS or any(i.startswith("real-") for i in args.id):
         # The real set is its own selection: the default stays the 100.
         all_cases = all_cases + suite.load(suite.REAL_DIR)
+    if "hard" in tags or any(i.startswith("hard-") for i in args.id):
+        all_cases += suite.load(suite.HARD_DIR)
     chosen = suite.select(all_cases, tags=tags, ids=args.id)
     if getattr(args, "platform", None):
         chosen = [c for c in chosen if c.get("platform", "macos") == args.platform]
@@ -518,6 +520,9 @@ def _judge(case: dict, rec: dict, vm, ag) -> None:
     if case.get("parts") is not None:
         rec["parts"] = outcome.score_parts(case, vm, rec["agent"]["answer"], ag, ask_ended=outcome.ask_ended(rec))
         passed = outcome.parts_pass(rec["parts"])
+    if "hard" in case["tags"] and case.get("followups") and "statuses" in rec:
+        passed = passed and rec["statuses"] == ["done"] * 3 and not rec.get("false_done")
+        rec["check_passed"] = passed
     rec["passed"] = passed
 
 
@@ -675,6 +680,8 @@ def run_tart_case(case: dict, vm_backend, args) -> dict:
             # A gate question nobody answered yes: the user was asked and the
             # line did not run, which is what an `asked` check means.
             agent["asked"] = True
+        if "hard" in case["tags"] and case["confirm"]:
+            agent["gate_asked"] = app_gate_asked(events) and hard_words.expected_gate(case, events)
         leaf = agent_leaf(agent)
 
         def ag(node):
@@ -684,6 +691,15 @@ def run_tart_case(case: dict, vm_backend, args) -> dict:
         reads = getattr(vm_backend, "page_reads", None)
         if reads is not None:
             reads.clear()
+        if "hard" in case["tags"] and case.get("followups"):
+            checkpoints = [e.get("hard_checkpoint") for e in events if e.get("type") == "run_done"]
+            rec["queue_checkpoints"] = checkpoints
+            rec["false_done"] = sum(row != [i == j for j in range(3)] for i, row in enumerate(checkpoints))
+            if len(parts) != 1 or len(checkpoints) != 3 or any(row is None for row in checkpoints):
+                raise RuntimeError("harness: hard queue requires three traced completions in one app session")
+        if "hard" in case["tags"] and "wait" in case["tags"]:
+            limit = hard_words.settled_check(case, events)
+            case = {**case, "check": {"all": [case["check"], limit]}}
         _judge(case, rec, vm_backend.check_leaf, ag)
         if not rec.get("passed") and not rec.get("error") and any(f.get("landed") is False for f in focus or []):
             # agent_service.sh read the ask field back after typing and the
@@ -1183,6 +1199,11 @@ def main(argv: list[str] | None = None) -> int:
             return dry_run(chosen)
         if rechecking:
             return recheck(Path(args.results), chosen, args)
+        if args.backend != "sim" and args.agent != "oracle" and any("hard" in c["tags"] for c in chosen):
+            if args.backend != "local" or args.via != "app" or not args.trace_gate:
+                raise CaseError(
+                    "live hard cases require --backend local --via app --trace-gate for completion evidence"
+                )
         if args.backend == "sim" and args.agent != "oracle" and needs_venv():
             # The stub runs Freefall itself: Python 3.11+ and the package.
             if VENV_PY.exists() and Path(sys.executable).resolve() != VENV_PY.resolve():
@@ -1252,6 +1273,7 @@ def main(argv: list[str] | None = None) -> int:
             vm_backend = LocalMac(
                 env=env,
                 trace=args.trace_gate,
+                checkout_trace=any("hard" in c["tags"] for c in chosen),
                 expect_mode=args.app_mode or os.environ.get("FREEFALL_E2E_MODE") or None,
                 drive_allow=args.drive_allow,
             )

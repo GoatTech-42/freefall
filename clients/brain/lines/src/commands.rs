@@ -174,6 +174,8 @@ pub(crate) struct Res {
     pub echo: PyRe,
     pub quoted: PyRe,
     pub type_echo: PyRe,
+    pub option_head: PyRe,
+    pub bracketed_option: PyRe,
 }
 
 const NUM: &str = r"-?\d+(?:\.\d+)?";
@@ -183,6 +185,10 @@ pub(crate) fn res() -> &'static Res {
     R.get_or_init(|| {
         let dotall = Flags {
             dotall: true,
+            ..Flags::default()
+        };
+        let ignorecase = Flags {
+            ignore_case: true,
             ..Flags::default()
         };
         Res {
@@ -216,6 +222,11 @@ pub(crate) fn res() -> &'static Res {
             echo: PyRe::plain(r#"on [a-z][a-z ]{0,40}?(?: (?:in )?"(?:[^"\\]|\\.)*")?"#),
             quoted: PyRe::new(r#"(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')"#, dotall),
             type_echo: PyRe::new(r#"("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')\s+(on .*)"#, dotall),
+            option_head: PyRe::new(
+                &format!(r"(?:((?:right_?)?click)\s+(?:{NUM}[\s,]+{NUM}|#\d+)|(?:hold|release)\s+mouse)(?![\w.])"),
+                ignorecase,
+            ),
+            bracketed_option: PyRe::new(r"\[\s*(left|right|middle|x[1-3])\s*\]", ignorecase),
         }
     })
 }
@@ -409,6 +420,53 @@ fn clean(line: &str) -> String {
     }
     // click(10, 20) / click 10,20 -> click 10 20
     r.call.sub(&s, 0, |c| format!("{} {}", group(c, 1), group(c, 2)))
+}
+
+/// `click 10 20 [left]` -> `click 10 20 left` (mirror of Python
+/// `_unbracket_options`): options copied with the prompt's brackets, only on
+/// a point, #N or mouse line, and only when every option is one button and
+/// one count at most (one button for a mouse line, `right` for a right
+/// click). Anything else is left as written, and refused as before.
+fn unbracket_options(s: &str) -> String {
+    let r = res();
+    let Some(m) = r.option_head.match_(s) else {
+        return s.to_string();
+    };
+    let end = m.get(0).unwrap().end();
+    let tail = &s[end..];
+    if !(tail.contains('[') || tail.contains(']')) || tail.contains('"') || tail.contains('\'') {
+        return s.to_string();
+    }
+    let tail = r.bracketed_option.sub(tail, 0, |c| format!(" {} ", group(c, 1)));
+    if tail.contains('[') || tail.contains(']') {
+        return s.to_string();
+    }
+    let options: Vec<String> = r
+        .sep
+        .split(&tail)
+        .into_iter()
+        .filter(|t| !t.is_empty())
+        .map(lower)
+        .collect();
+    let buttons: Vec<&str> = options
+        .iter()
+        .map(String::as_str)
+        .filter(|t| ["left", "right", "middle"].contains(t))
+        .collect();
+    let counts = options.iter().filter(|t| r.click_count.is_full(t)).count();
+    let click = m.get(1).map(|c| c.as_str());
+    let ok = buttons.len() <= 1
+        && counts <= usize::from(click.is_some())
+        && buttons.len() + counts == options.len()
+        && match click {
+            Some(c) if lower(c) != "click" => buttons.is_empty() || buttons == ["right"],
+            _ => true,
+        };
+    if ok {
+        text::squash(&format!("{}{tail}", &s[..end]))
+    } else {
+        s.to_string()
+    }
 }
 
 /// A number token: `float()` then `round()`, within a 32-bit int, or None.
@@ -753,7 +811,7 @@ pub fn parse_line_in(
     if s.is_empty() || s.starts_with('#') || s.starts_with("//") {
         return None;
     }
-    let s = drop_comment(&s);
+    let s = unbracket_options(&drop_comment(&s));
     let m = r.verb.match_(&s)?;
     let verb_word = group(&m, 1).to_string();
     let verb_raw = verb_word.to_ascii_lowercase();

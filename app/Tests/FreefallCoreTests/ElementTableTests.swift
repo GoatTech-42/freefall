@@ -118,6 +118,20 @@ import Testing
         #expect(stampedJSON.contains(#""read_t":12.25"#))
         let same = AXElements(table: "e2", frameSeq: 11, frame: [872, 576], elements: nil, unchanged: true)
         #expect(try !Envelope(type: EventType.axElements, ts: 0, data: JSONValue.from(same)).encoded().contains("read_t"))
+        let withMenu = AXElements(table: "e3", frameSeq: 12, frame: [872, 576], elements: [], menuBar: ["File", "Edit", "View"])
+        let menuJSON = try Envelope(type: EventType.axElements, ts: 0, data: JSONValue.from(withMenu)).encoded()
+        #expect(menuJSON.contains(#""menu_bar":["File","Edit","View"]"#))
         #expect(Freefall.capabilities.contains("ax.elements"))
+    }
+
+    @Test func primaryControlsRankAheadOfDenseGridCells() {
+        var items: [ElementEntry<Int>] = (1...200).map { i in
+            entry("AXCell", i % 10, i / 10, actionable: true, ref: i)
+        }
+        items.append(entry("AXButton", 500, 10, actionable: true, ref: 999))
+        let (numbered, cut) = ElementOrdering.numbered(items, limit: 150)
+        #expect(cut)
+        #expect(numbered.count == 150)
+        #expect(numbered.first?.ref == 999)
     }
 }

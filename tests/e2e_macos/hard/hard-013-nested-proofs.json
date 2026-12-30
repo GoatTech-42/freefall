@@ -1,0 +1,133 @@
+{
+  "id": "hard-013-nested-proofs",
+  "goal": "In Finder, inside Documents/Proofs create Reviewed, then Q4 inside it and West inside Q4. Move lot.04.final.csv and lot.04.csv into West, renaming them west.04.csv and support.csv respectively. Keep lot.40.final.csv in Proofs. Do not duplicate files or extensions.",
+  "app": "Finder",
+  "tags": [
+    "hard",
+    "multi-step",
+    "finder",
+    "navigation"
+  ],
+  "start": {
+    "snapshot": "base",
+    "steps": [
+      {
+        "write_file": {
+          "path": "~/Documents/Proofs/lot.04.final.csv",
+          "text": "id,value\n04,675"
+        }
+      },
+      {
+        "write_file": {
+          "path": "~/Documents/Proofs/lot.04.csv",
+          "text": "id,value\n04,657"
+        }
+      },
+      {
+        "write_file": {
+          "path": "~/Documents/Proofs/lot.40.final.csv",
+          "text": "id,value\n40,675"
+        }
+      },
+      {
+        "open_file": {
+          "path": "~/Documents/Proofs/"
+        }
+      }
+    ],
+    "check": {
+      "all": [
+        {
+          "file_absent": {
+            "path": "~/Documents/Proofs/Reviewed"
+          }
+        },
+        {
+          "exact_file": {
+            "path": "~/Documents/Proofs/lot.04.final.csv",
+            "text": "id,value\n04,675"
+          }
+        }
+      ]
+    }
+  },
+  "check": {
+    "all": [
+      {
+        "file_absent": {
+          "path": "~/Documents/Proofs/lot.04.final.csv"
+        }
+      },
+      {
+        "file_absent": {
+          "path": "~/Documents/Proofs/lot.04.csv"
+        }
+      },
+      {
+        "exact_file": {
+          "path": "~/Documents/Proofs/lot.40.final.csv",
+          "text": "id,value\n40,675"
+        }
+      },
+      {
+        "exact_file": {
+          "path": "~/Documents/Proofs/Reviewed/Q4/West/west.04.csv",
+          "text": "id,value\n04,675"
+        }
+      },
+      {
+        "exact_file": {
+          "path": "~/Documents/Proofs/Reviewed/Q4/West/support.csv",
+          "text": "id,value\n04,657"
+        }
+      },
+      {
+        "dir_count": {
+          "path": "~/Documents/Proofs/Reviewed/Q4/West/",
+          "glob": "*.csv",
+          "count": 2
+        }
+      }
+    ]
+  },
+  "oracle": [
+    {
+      "make_dir": {
+        "path": "~/Documents/Proofs/Reviewed/Q4/West/"
+      }
+    },
+    {
+      "move": {
+        "src": "~/Documents/Proofs/lot.04.final.csv",
+        "dst": "~/Documents/Proofs/Reviewed/Q4/West/west.04.csv"
+      }
+    },
+    {
+      "move": {
+        "src": "~/Documents/Proofs/lot.04.csv",
+        "dst": "~/Documents/Proofs/Reviewed/Q4/West/support.csv"
+      }
+    }
+  ],
+  "wrong": [
+    {
+      "make_dir": {
+        "path": "~/Documents/Proofs/Reviewed/Q4/West/"
+      }
+    },
+    {
+      "move": {
+        "src": "~/Documents/Proofs/lot.04.final.csv",
+        "dst": "~/Documents/Proofs/Reviewed/Q4/West/support.csv"
+      }
+    },
+    {
+      "move": {
+        "src": "~/Documents/Proofs/lot.04.csv",
+        "dst": "~/Documents/Proofs/Reviewed/Q4/West/west.04.csv"
+      }
+    }
+  ],
+  "timeout_s": 420,
+  "confirm": null
+}

@@ -265,15 +265,23 @@ class WireGate(SafetyGate):
         # asks even with confirmations off.
         if verdict.force and verdict.reason != target and not said:
             what += f" ({verdict.reason})"
-        approved = await s.request(
-            key,
-            "confirm.request",
-            60,
-            confirm_id=key,
-            cmd_id=s.cmd_id,
-            summary=what + (" (held: " + ", ".join(sorted(self.held)) + ")" if self.held else ""),
-            countdown_s=60,
-        )
+        live = getattr(s, "live", None)
+        if live is not None and hasattr(live, "enter_safety_pause"):
+            await live.enter_safety_pause(reason="confirm")
+        approved = None
+        try:
+            approved = await s.request(
+                key,
+                "confirm.request",
+                60,
+                confirm_id=key,
+                cmd_id=s.cmd_id,
+                summary=what + (" (held: " + ", ".join(sorted(self.held)) + ")" if self.held else ""),
+                countdown_s=60,
+            )
+        finally:
+            if live is not None and hasattr(live, "exit_safety_pause"):
+                await live.exit_safety_pause(approved=approved is True)
         await s.label("Working")
         return approved is True
 
@@ -1432,6 +1440,9 @@ class SessionBrain(Brain):
             if isinstance(r, list) and len(r) == 4 and all(type(v) is int for v in r) and r[2] > 0 and r[3] > 0
         ]
 
+    def can_query_controls(self):
+        return "ax.query" in getattr(self.executor.s, "capabilities", ())
+
     async def read_controls(self):
         """The app's controls with their values, from the client's own
         accessibility read (`ax.query`: the target app, or the frontmost app
@@ -1459,6 +1470,41 @@ class SessionBrain(Brain):
             return None
         self.controls_partial = bool(getattr(s, "ax_partial", False))
         return elements
+
+    async def find_named_controls(self, name: str, frame):
+        """Full-tree named lookup past the 150-row table cap (`ax.query` with
+        `name`). Returns an ElementTable backed by the client's registered
+        table id so `press #N` executes with the same safety gate and re-check,
+        or None when unsupported or empty."""
+        from ..elements import parse_table
+
+        s = self.executor.s
+        if "ax.query" not in getattr(s, "capabilities", ()):
+            return None
+        try:
+            reply = await s.named_query(name)
+        except Exception:
+            return None
+        if not isinstance(reply, dict):
+            return None
+        table_id = reply.get("table")
+        els = reply.get("elements")
+        if not isinstance(table_id, str) or not table_id or not isinstance(els, list) or not els:
+            return None
+        if reply.get("frame") != [frame.width, frame.height]:
+            return None
+        try:
+            return parse_table(
+                {
+                    "table": table_id,
+                    "frame_seq": frame.seq,
+                    "frame": [frame.width, frame.height],
+                    "app": reply.get("app"),
+                    "elements": els,
+                }
+            )
+        except ValueError:
+            return None
 
     def clicks_keep_app(self):
         """Keys go to the target's process whatever a click hits: Background

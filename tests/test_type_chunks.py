@@ -66,6 +66,25 @@ def test_a_combining_accent_stays_with_its_base():
         assert chunk[0] != "\u0301", repr(chunk)
 
 
+# public #3609, #3626: an enclosing keycap (U+20E3) and a spacing vowel sign
+# (Devanagari U+093F) are marks with combining class 0; they still stay with
+# their base, here and in the Windows backend's one-call-per-glyph typing.
+KEYCAP = "1\ufe0f\u20e3"  # keycap one
+KI = "\u0915\u093f"  # Devanagari ka + vowel sign i
+
+
+def test_a_mark_with_combining_class_zero_stays_with_its_base():
+    from freefall.act.events import _clusters
+
+    assert _clusters("a" + KEYCAP + KI + "b") == ["a", KEYCAP, KI, "b"]
+    for glyph, mark in ((KEYCAP, "\u20e3"), (KI, "\u093f")):
+        text = "a" * (TYPE_CHUNK - len(glyph) + 1) + glyph + "b"
+        chunks = typed(text)
+        assert "".join(chunks) == text
+        for chunk in chunks[1:]:
+            assert chunk[0] != mark, repr(chunk)
+
+
 def test_ascii_text_is_chunked_exactly_as_before():
     chunks = typed("a" * 45)
     assert [len(c) for c in chunks] == [TYPE_CHUNK, TYPE_CHUNK, 5]

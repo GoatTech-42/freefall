@@ -16,6 +16,7 @@ SUITE = ROOT / "tests" / "e2e_macos"
 CASES_DIR = SUITE / "cases"
 # The real-tasks set (tag real): requests people made, kept out of the 100.
 REAL_DIR = SUITE / "real"
+HARD_DIR = SUITE / "hard"
 SEED = SUITE / "seed.json"
 
 APP_TAGS = {
@@ -31,7 +32,7 @@ APP_TAGS = {
     "Any": "agent",
     **real_words.REAL_APP_TAGS,
 }
-OTHER_TAGS = {"shortcut", "open-app", "navigation", "multi-step", "confirm", "read-only", "queue", "wait"}
+OTHER_TAGS = {"hard", "shortcut", "open-app", "navigation", "multi-step", "confirm", "read-only", "queue", "wait"}
 # Tags only the real set uses: `compound` (several requests in one, every
 # part must be done or named), `keyboard` (a keyboard path does it: a menu
 # shortcut, Spotlight, the address bar), `french` (asked in French),
@@ -188,6 +189,16 @@ def validate(case: dict, where: str = "case") -> dict:
         raise CaseError(f"{where}: a read-only case checks the written answer")
     if "real" in tags or REAL_FIELDS & set(case):
         validate_real(case, where)
+    if "hard" in tags:
+        if not cid.startswith("hard-") or "real" in tags or "compound" in tags:
+            raise CaseError(f"{where}: hard cases use hard IDs and the strict pass bar")
+        if all(vocab.CHECKS[w].agent for w in words):
+            raise CaseError(f"{where}: a hard case must read the machine")
+        if "queue" in tags and (len(followups) != 2 or len(task_checks or []) != 3 or len(oracle) != 3):
+            raise CaseError(f"{where}: hard queues need three requests, checks and oracle steps")
+        for step in oracle + case.get("wrong", []):
+            real_words.guest_command("macos", step, "step")
+        real_words.validate_platform(case)
     return case
 
 
@@ -272,8 +283,8 @@ def validate_real(case: dict, where: str) -> None:
 
 
 def load(directory: Path = CASES_DIR) -> list[dict]:
-    """The cases in `directory`: the 100 (CASES_DIR, never tagged real) or the
-    real set (REAL_DIR, every case tagged real)."""
+    """Load one pack. The default 100, real tasks and hard tasks stay separate."""
+    hard = Path(directory).resolve() == HARD_DIR.resolve()
     real = Path(directory).resolve() == REAL_DIR.resolve()
     files = sorted(Path(directory).glob("*.json"))
     cases = []
@@ -290,6 +301,8 @@ def load(directory: Path = CASES_DIR) -> list[dict]:
             raise CaseError(f"{f.name}: duplicate id")
         if real != ("real" in case["tags"]):
             raise CaseError(f"{f.name}: real cases (tag real) live in {REAL_DIR.name}/, the 100 in {CASES_DIR.name}/")
+        if hard != ("hard" in case["tags"]):
+            raise CaseError(f"{f.name}: only hard cases live in {HARD_DIR.name}/")
         ids.add(case["id"])
         cases.append(case)
     return cases

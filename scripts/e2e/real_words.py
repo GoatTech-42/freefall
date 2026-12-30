@@ -1411,4 +1411,4 @@ _word(CHECKS, "web_page", ("app",), ("url_has", "url_any", "title_has"))((_mac_w
 _word(CHECKS, "web_probe", ("app", "probe"), ("equals", "min", "max"))((_mac_web_probe, _sim_web_probe))
 
 # The live-site Chrome words (tag live-web): registered with the rest of the real set's words.
-from . import web_words  # noqa: E402,F401
+from . import hard_words, web_words  # noqa: E402,F401

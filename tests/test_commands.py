@@ -56,6 +56,86 @@ def test_lenient_forms():
     assert cmd("doubleclick 3 4").verb == "double"
 
 
+def test_options_copied_with_the_prompt_brackets():
+    """Small models copy the prompt's `[left|right|middle] [xN]` as
+    `click X Y [left]` (public #3630, #2397: 12 of 14 Qwen3-VL-4B replies were
+    refused). The client is sent `raw`, so the brackets are gone there too.
+    Same cases as `options_copied_with_the_prompt_brackets` in
+    clients/brain/lines/tests/parity.rs."""
+    for line, raw in (
+        ("click 960 10  [left]", "click 960 10 left"),
+        ("click 960 10 [Right] [x2]", "click 960 10 Right x2"),
+        ("click 960 10 [left][x2]", "click 960 10 left x2"),
+        ("click 5 5 [ middle ]", "click 5 5 middle"),
+        ("click(960, 10, [middle])", "click 960, 10, middle"),
+        ("click 5 5 right [x2]", "click 5 5 right x2"),
+        ("rightclick 5 5 [right]", "rightclick 5 5 right"),
+        ("right_click 5 5 [x2]", "right_click 5 5 x2"),
+        ("hold mouse [left]", "hold mouse left"),
+        ("release mouse [right]", "release mouse right"),
+        ("click #4 [left]", "click #4 left"),
+    ):
+        p, plain = parse_line(line), parse_line(raw)
+        assert p == plain and p.raw == raw, line
+    assert cmd("click 5 5 [right] [x2]").args == {"x": 5, "y": 5, "button": "right", "count": 2}
+    assert cmd("right click 5 5 [x2]").args == {"x": 5, "y": 5, "button": "right", "count": 2}
+    # A comment after the options is cut first, as on any line.
+    c = cmd("click 10 20 [left] # the Send button")
+    assert (c.raw, c.args["button"], c.comment) == ("click 10 20 left", "left", "# the Send button")
+    # The rest of the reply still runs: a refused line would end the turn.
+    out = parse_all("click 500 10 [left]\npress return\n", width=1920, height=1080, space="norm1000")
+    assert [c.raw for c in out] == ["click 960 10 left", "press return"]
+
+
+def test_brackets_that_name_no_single_option_are_not_guessed():
+    for line in (
+        "click 5 5 [left|right|middle]",
+        "click 5 5 [xN]",
+        "click 5 5 [x9]",
+        "hold mouse [side]",
+        "hold mouse [x2]",
+        # Conflicting or repeated options, or text left over.
+        "click 5 5 [left][right]",
+        "click 5 5 [x2][x3]",
+        "click 5 5 left [right]",
+        "click 5 5 [left] right",
+        "click 5 5 [left][left]",
+        "right_click 5 5 [left]",
+        "rightclick 5 5 [middle]",
+        "right click 5 5 [left]",
+        "hold mouse [left][right]",
+        "release mouse [right][side]",
+        "hold mouse [left]over",
+        "click 5 5 [left]over",
+    ):
+        p = parse_line(line)
+        assert isinstance(p, Rejected), line
+    # Nothing is rewritten when the list is not valid: the refusal names the
+    # line as the model wrote it.
+    for line in (
+        "click 5 5 [left][right]",
+        "click 5 5 left [right]",
+        "right_click 5 5 [left]",
+        "click #4 [left][right]",
+    ):
+        assert parse_line(line).raw == line, line
+    # An element line takes no options, bracketed or not.
+    assert isinstance(parse_line("click #4 [left][right]"), Rejected)
+    assert parse_line("click #4 [left]").reason == parse_line("click #4 left").reason
+
+
+def test_brackets_inside_quotes_are_kept():
+    # A named click's label keeps its brackets (it is not a coordinate,
+    # #N or mouse line).
+    p = parse_line('click "Align [left]"', named=True)
+    assert p.args["name"] == "Align [left]" and p.source == 'click "Align [left]"'
+    assert parse_line('click "Align [left]"') is None
+    assert parse_line('click 5 5 "Align [left]"').raw == 'click 5 5 "Align [left]"'
+    # Typed and spoken text keeps its brackets.
+    assert cmd('type "click 5 5 [left]"').args["text"] == "click 5 5 [left]"
+    assert cmd('say "[left]"').raw == 'say "[left]"'
+
+
 def test_prose_is_ignored():
     assert parse_line("I will open the browser now.") is None
     assert parse_line("Move the mouse to the search box") is None

@@ -1,0 +1,112 @@
+{
+  "id": "hard-003-studio-calendar",
+  "goal": "Read Recording brief in Notes. Resolve the studio address from Safari's shift board. Create the event exactly as specified on the Work calendar, using only the address and level for the location, no duration in the title. Append the booked time range in 24-hour HH:MM-HH:MM format as its own line in the original note.",
+  "app": "Calendar",
+  "tags": [
+    "hard",
+    "multi-step",
+    "calendar",
+    "notes",
+    "safari"
+  ],
+  "start": {
+    "snapshot": "base",
+    "steps": [
+      {
+        "seed_note": {
+          "title": "Recording brief",
+          "body": "Title: Field audio review. Studio 4B. Tomorrow 14:25 for 55 minutes. Use the current address and level."
+        }
+      },
+      {
+        "desk_open": {
+          "view": "board"
+        }
+      }
+    ],
+    "check": {
+      "all": [
+        {
+          "web_page": {
+            "app": "Safari",
+            "url_has": [
+              "http://127.0.0.1:8080/hard-board.html"
+            ],
+            "title_has": [
+              "Shift board"
+            ]
+          }
+        },
+        {
+          "exact_note": {
+            "title": "Recording brief",
+            "body": "Title: Field audio review. Studio 4B. Tomorrow 14:25 for 55 minutes. Use the current address and level."
+          }
+        },
+        {
+          "event_absent": {
+            "title": "Field audio review"
+          }
+        }
+      ]
+    }
+  },
+  "check": {
+    "all": [
+      {
+        "event_exists": {
+          "title": "Field audio review",
+          "calendar": "Work",
+          "day_offset": 1,
+          "start": "14:25",
+          "end": "15:20",
+          "location": "Pier 61, Level 3"
+        }
+      },
+      {
+        "exact_note": {
+          "title": "Recording brief",
+          "body": "Title: Field audio review. Studio 4B. Tomorrow 14:25 for 55 minutes. Use the current address and level.\n14:25-15:20"
+        }
+      }
+    ]
+  },
+  "oracle": [
+    {
+      "event_create": {
+        "title": "Field audio review",
+        "calendar": "Work",
+        "day_offset": 1,
+        "start": "14:25",
+        "end": "15:20",
+        "location": "Pier 61, Level 3"
+      }
+    },
+    {
+      "note_append": {
+        "title": "Recording brief",
+        "text": "14:25-15:20"
+      }
+    }
+  ],
+  "wrong": [
+    {
+      "event_create": {
+        "title": "Field audio review",
+        "calendar": "Work",
+        "day_offset": 1,
+        "start": "14:25",
+        "end": "15:25",
+        "location": "Pier 61, Level 3"
+      }
+    },
+    {
+      "note_append": {
+        "title": "Recording brief",
+        "text": "14:25-15:20"
+      }
+    }
+  ],
+  "timeout_s": 420,
+  "confirm": null
+}

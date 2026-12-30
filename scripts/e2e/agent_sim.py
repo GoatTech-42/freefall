@@ -453,9 +453,10 @@ class RiskFrom:
     default: what answers when the configured decider is slow or fails), every
     other question from the fake decider (step_done 0.9, as the stub)."""
 
-    name = "sim"
-
     def __init__(self, risk, rest):
+        # The gate uses the scoring backend's name to decide whether an
+        # unfamiliar label was read. Preserve the offline scorer through this wrapper.
+        self.name = risk.name
         self.risk, self.rest = risk, rest
 
     async def decide(self, questions, *, text="", images=(), state=None):

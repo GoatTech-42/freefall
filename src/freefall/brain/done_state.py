@@ -5,7 +5,8 @@ the app's own text says is wrong. These rules read the client's element
 table for a frame captured after the last action line went out and refuse
 the done when it shows a different state from the one the task names. They
 apply to the early done (step_done about the whole task) and to a done the
-planner writes, after step_done said yes; they never add a done.
+planner writes. A matching editor readback can also prove a save before
+the screenshot judge runs.
 
 - A timer or countdown of a duration ("set a timer for 5 minutes"): the
   table shows a remaining time (m:ss or h:mm:ss), and none of the times it
@@ -24,9 +25,8 @@ planner writes, after step_done said yes; they never add a done.
   title field, or an event in the calendar, still holds those words (Quick
   Event keeps them in the title).
 
-No table, a table read before the last input, or a table that shows none
-of these signs leaves the done as it was: nothing to read. Nothing here
-knows a test case.
+A named web destination requires positive evidence of navigation. Other
+checks only veto a done when the app contradicts it.
 """
 
 from __future__ import annotations
@@ -36,6 +36,7 @@ import re
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from ..elements import ElementTable
     from . import loop
 
 SENT_BACK = 2  # planner dones sent back before the task ends as could not confirm
@@ -210,17 +211,25 @@ def reminder_undated(task: str, rows: list[dict]) -> str | None:
 
 
 _DAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
-# The day a task schedules for: today, tonight or tomorrow as whole words, or
-# on, next or this before a weekday. Never a possessive ("Monday's report"),
-# and a bare weekday ("about Monday", "for Friday") is not a schedule.
-_RELATIVE_DAY = re.compile(r"\b(today|tonight|tomorrow)\b(?!['’]s\b)", re.IGNORECASE)
+# The day a task schedules for: today, tonight, tomorrow or the day after
+# tomorrow as whole words, or on, next or this before a weekday. Never a
+# possessive ("Monday's report"), and a bare weekday ("about Monday", "for
+# Friday") is not a schedule. "The day after tomorrow" is read whole, so its
+# last word is never taken for tomorrow.
+_DAY_AFTER_TOMORROW = r"(?:the\s+)?day\s+after\s+tomorrow"
+_RELATIVE_DAY = re.compile(rf"\b({_DAY_AFTER_TOMORROW}|today|tonight|tomorrow)\b(?!['’]s\b)", re.IGNORECASE)
 _ON_WEEKDAY = re.compile(r"\b(?:on|next|this)\s+(" + "|".join(_DAYS) + r")\b(?!['’]s\b)", re.IGNORECASE)
+
+
+def _day_word(text: str) -> str:
+    """One spelling for a matched day: "Day after  tomorrow" -> "the day after tomorrow"."""
+    return "the day after tomorrow" if re.fullmatch(_DAY_AFTER_TOMORROW, text, re.IGNORECASE) else text.casefold()
 
 
 def asked_day(task: str) -> str | None:
     """The one day word the task schedules for, or None: none, or two
     different days (nothing is judged then)."""
-    found = {m.group(1).casefold() for m in _RELATIVE_DAY.finditer(task or "")}
+    found = {_day_word(m.group(1)) for m in _RELATIVE_DAY.finditer(task or "")}
     found |= {m.group(1).casefold() for m in _ON_WEEKDAY.finditer(task or "")}
     if "tonight" in found and "today" in found:
         found.discard("tonight")  # the same day
@@ -240,6 +249,8 @@ def _day_of(word: str, today: datetime.date) -> int | None:
         return today.weekday()
     if word == "tomorrow":
         return (today + datetime.timedelta(days=1)).weekday()
+    if word == "the day after tomorrow":
+        return (today + datetime.timedelta(days=2)).weekday()
     if word == "yesterday":
         return (today - datetime.timedelta(days=1)).weekday()
     return _DAYS.index(word) if word in _DAYS else None
@@ -330,15 +341,17 @@ def shown_times(rows: list[dict]) -> list[tuple[int, int]]:
     return out
 
 
-def reminder_wrong_time(task: str, rows: list[dict]) -> str | None:
+def reminder_wrong_time(task: str, rows: list[dict], today: datetime.date | None = None) -> str | None:
     """The task asks for a reminder at a time, the reminders shown name a
     time, and none of them is that time (r21-R p3 real-402: done over a
     reminder set at another time than 9:00 AM tomorrow). The title is never
-    read as a time ("Incomplete, 9:00 AM, Tomorrow" is titled 9:00 AM)."""
+    read as a time ("Incomplete, 9:00 AM, Tomorrow" is titled 9:00 AM). The
+    asked time on another reminder never clears the asked one
+    (asked_reminder_off_time)."""
     if not _REMINDER_TASK.search(task or "") or not (asked := asked_time(task)):
         return None
     shown = shown_times(rows)
-    if not shown or asked in shown:
+    if not shown or (asked in shown and not asked_reminder_off_time(task, rows, asked, today)):
         return None
     h, m = asked
     return f"the reminder shows another time than {(h % 12) or 12}:{m:02d} {'PM' if h >= 12 else 'AM'}"
@@ -348,7 +361,7 @@ def reminder_wrong_time(task: str, rows: list[dict]) -> str | None:
 # tomorrow at 9 am" -> "call mum", up to the first word of when.
 _REMINDER_WHAT = re.compile(
     r"\bremind\s+(?:me\s+)?(?:to|about|that)\s+(.+?)"
-    r"(?=\s+(?:today|tonight|tomorrow|on|next|this|at|by|in|every|each|from)\b|\s*[.,;!?]|\s*$)",
+    rf"(?=\s+(?:{_DAY_AFTER_TOMORROW}|today|tonight|tomorrow|on|next|this|at|by|in|every|each|from)\b|\s*[.,;!?]|\s*$)",
     re.IGNORECASE,
 )
 _WORD = re.compile(r"[^\W_]+", re.UNICODE)
@@ -383,6 +396,39 @@ def _titled(words: list[str], title: str) -> bool:
     are in the title."""
     have = set(_content(title))
     return sum(w in have for w in words) >= -(-2 * len(words) // 3)
+
+
+def asked_reminder_off_time(
+    task: str, rows: list[dict], asked: tuple[int, int], today: datetime.date | None = None
+) -> bool:
+    """The asked reminder's own rows show only other times than `asked`:
+    rows titled with the task's words (on the asked day, when one is asked)
+    are listed, each shows a time, and none is `asked`. Public #3619: "call
+    mum tomorrow at 9 am" stood over "Call mum, Tomorrow at 10:00 AM"
+    because "Gym, Tomorrow at 9:00 AM" was listed too. False (the pooled
+    times decide) when the task names no title, a time field shows `asked`
+    (the reminder being edited), no row is the asked reminder, or one of
+    them shows no time."""
+    if not (words := reminder_words(task)):
+        return False
+    if asked in shown_times([r for r in rows if r.get("role") == "AXTextField"]):
+        return False
+    today = today or datetime.date.today()
+    want = _day_of(day, today) if (day := asked_day(task)) else None
+    own = []
+    for r in rows:
+        label = str(r.get("label") or "")
+        if r.get("dialog") or r.get("role") != "AXCell" or not _REMINDER_ROW.match(label):
+            continue
+        parts = [p.strip() for p in label.split(",")[1:]]
+        if not parts or not _titled(words, parts[0]):
+            continue
+        if want is not None and not any(
+            (m := _SHOWN_DAY.match(p)) and _day_of(m.group(1), today) == want for p in parts[1:]
+        ):
+            continue
+        own.append(shown_times([r]))
+    return bool(own) and all(times and asked not in times for times in own)
 
 
 def reminder_untitled(task: str, rows: list[dict], today: datetime.date | None = None) -> str | None:
@@ -546,6 +592,110 @@ def page_url(rows: list[dict]) -> str | None:
     return next((v for el in rows if (v := _address_value(el))), None)
 
 
+# Opening a named web destination needs a change to the browser itself.
+# A README link or inline preview on a repository root is not the file.
+_OPEN_WEB = re.compile(r"\bopen\s+(?:(?:the|a|an)\s+)?(.+)", re.I)
+_OPEN_KIND = re.compile(r"\b(?:file|page|link|article|website|url)\b", re.I)
+_NAV_UNREAD = "the active browser URL or page title could not be compared after the action"
+_NAV_SAME = "the active browser URL and page title did not change after the action"
+_NAV_WRONG = "the changed browser URL or page title does not name the requested destination"
+
+
+def open_target(task: str) -> str | None:
+    """The named part of 'open the README file of this repository',
+    'open the installation guide page' or 'open the file called x.py'."""
+    m = _OPEN_WEB.search(task)
+    if not m:
+        return None
+    if url := re.match(r"https?://([^?#\s]+)", m[1], re.I):
+        return url[1].casefold().rstrip("./")
+    phrase = re.split(r"\s+(?:and|then|on|from|in|of|using)\s+|[,;]", m[1], maxsplit=1, flags=re.I)[0]
+    if kind := _OPEN_KIND.search(phrase):
+        phrase = phrase[: kind.start()].strip() or re.sub(
+            r"^(?:called|named|to|for)\s+", "", phrase[kind.end() :].strip(), flags=re.I
+        )
+    elif not re.search(r"\b(?:readme|license|changelog|contributing)\b|\w\.\w", phrase, re.I):
+        return None
+    return phrase.strip(" \"'`“”‘’.!?").casefold() or ""
+
+
+def active_page(rows: list[dict]) -> tuple[str, str]:
+    """Only the focused browser window, or a single unambiguous address
+    and web area on older clients. Never a link, background tab or query."""
+    from urllib.parse import unquote, urlsplit
+    from ..safety.gate import browser_address_bar
+
+    visible = [r for r in rows if not r.get("covered") and not r.get("offscreen")]
+    bars = [r for r in visible if r.get("page_rect")]
+    if bars:
+        if len(bars) != 1:
+            return "", ""
+        url, title = bars[0].get("page_url"), bars[0].get("page_title")
+    else:
+        addresses = [r.get("value") for r in visible if browser_address_bar(r, marked=False)]
+        titles = [r.get("title") or r.get("label") for r in visible if r.get("role") in ("AXWebArea", "webarea")]
+        url = addresses[0] if len(addresses) == 1 else ""
+        title = titles[0] if len(titles) == 1 else ""
+    address = ""
+    if isinstance(url, str) and url and " " not in url:
+        try:
+            page = urlsplit(url if "://" in url else "https://" + url)
+            if page.scheme in ("https", "http") and page.hostname and not page.username:
+                address = page.hostname + unquote(page.path).rstrip("/")
+        except ValueError:
+            pass
+    return address, _flat(str(title or ""))
+
+
+def navigation_reason(brain: loop.Brain) -> str | None:
+    from . import table_proof
+
+    target = open_target(brain.task or "")
+    if target is None or brain.cfg.dry_run or brain.elements is None:
+        return None
+    lines = table_proof.record_for(brain).lines
+    if not lines:
+        return None
+    action = next(
+        (
+            r
+            for r in reversed(lines)
+            if r.ok and r.verb in ("el_press", "click", "double", "press", "open", "type", "el_type")
+        ),
+        None,
+    )
+    # A browser name alone gives no starting page to compare. Once we
+    # have a baseline, a missing read after the action still blocks done.
+    before = (action or lines[-1]).table
+    old = active_page(list(before.elements.values())) if before else ("", "")
+    if not any(old):
+        return None
+    if action is None:
+        return _NAV_UNREAD
+    generic = not target or target in ("first", "second", "third", "last", "this", "that")
+    if generic:
+        target = (action.element or {}).get("title") or (action.element or {}).get("label") or ""
+    if action.verb in ("type", "el_type") and not any(k in action.text for k in ("\n", "\r")):
+        return _NAV_UNREAD
+    frame = brain.ring.newest()
+    rows = rows_after_input(brain)
+    if rows is None or frame is None or not brain._shows_last_input(frame):
+        return _NAV_UNREAD
+    new = active_page(rows)
+    pairs = [(a, b) for a, b in zip(old, new) if a and b]
+    if not pairs:
+        return _NAV_UNREAD
+    changed = [b for a, b in pairs if a != b]
+    if not changed:
+        return _NAV_SAME
+    words = set(re.findall(r"[^\W_]+", target.casefold()))
+    if generic and not words:
+        return None  # An unnamed click has only the page change to verify.
+    if not words or not any(words <= set(re.findall(r"[^\W_]+", value.casefold())) for value in changed):
+        return _NAV_WRONG
+    return None
+
+
 def page_identity(url: str | None, kind: str) -> str | None:
     """What makes the page the same page: for "this video", a YouTube
     video's id when it has one, else host and path; for "this page", "this
@@ -609,8 +759,8 @@ def against_task(task: str, rows: list[dict]) -> str | None:
     return next((why for rule in RULES if (why := rule(task, rows))), None)
 
 
-def rows_after_input(brain: loop.Brain) -> list[dict] | None:
-    """The element table's rows for the newest frame size, read after the
+def _table_after_input(brain: loop.Brain) -> ElementTable | None:
+    """The element table for the newest frame size, read after the
     last action line went out (no action yet: any table). None: no table,
     or only one from before the last input."""
     els, frame = brain.elements, brain.ring.newest()
@@ -622,7 +772,81 @@ def rows_after_input(brain: loop.Brain) -> list[dict] | None:
     seq0 = brain._seq_at_mutation
     if seq0 is not None and table.frame_seq <= seq0:
         return None
-    return list(table.elements.values())
+    return table
+
+
+def rows_after_input(brain: loop.Brain) -> list[dict] | None:
+    table = _table_after_input(brain)
+    return list(table.elements.values()) if table else None
+
+
+# Setting a value in a document is an edit, not a settings switch. Keep
+# positive proof narrow: one named top-level JSON property and one save.
+_JSON_EDIT = re.compile(
+    r'(?:set|change) ["\x27`]?([\w.-]+)["\x27`]? to (true|false|-?\d+) in ([\w.-]+\.json) and save(?: it)?[.!]?',
+    re.I,
+)
+_DIRTY = "the active editor document still has unsaved changes"
+_READBACK = "the saved editor document does not show the requested value"
+_SAVE_UNKNOWN = "the editor has not confirmed the save in the requested document"
+
+
+def json_edit(task: str) -> re.Match | None:
+    return _JSON_EDIT.fullmatch(" ".join(task.split()))
+
+
+def editor_save(brain: loop.Brain) -> str | None:
+    """Empty string for a proven edit, a reason to refuse, None to leave
+    verification alone. Never infer a save from a shortcut or title alone."""
+    import json
+    from . import table_proof
+
+    task = brain.task or ""
+    if brain.cfg.dry_run or not re.search(r"\bsave\b", task, re.I):
+        return None
+    rec = table_proof.record_for(brain)
+    frame = brain.ring.newest()
+    rows = rows_after_input(brain)
+    if not rec.lines:
+        return None
+    before = rec.lines[-1].table
+    known_editor = before and any(r.get("editor_file") for r in before.elements.values())
+    fields = [r for r in rows or [] if r.get("editor_file") and not r.get("covered")]
+    if not rows or len(fields) != 1 or frame is None or not brain._shows_last_input(frame):
+        return _SAVE_UNKNOWN if known_editor and json_edit(task) else None
+    field = fields[0]
+    if field.get("editor_dirty") is True:
+        return _DIRTY
+    edit = json_edit(task)
+    if not edit:
+        return None
+    last = rec.lines[-1]
+    if (
+        last.verb != "press"
+        or set(last.keys) not in ({"cmd", "s"}, {"command", "s"})
+        or not rec.same_task(task)
+        or rec.decider_failed
+        or not table_proof.all_ran(brain.confirmed)
+        or any(not r.ok or r.asked for r in rec.lines)
+        or not any(r.verb in ("type", "el_type") for r in rec.lines)
+        or field.get("editor_dirty") is not False
+        or field["editor_file"] != edit[3]
+        or any(r.get("layer") or r.get("dialog") for r in rows)
+    ):
+        return _SAVE_UNKNOWN
+    try:
+        # Keep duplicate keys: two different values cannot prove the edit.
+        text = field.get("value", "")
+        if not text.startswith("{"):
+            return _SAVE_UNKNOWN
+        items = json.loads(text, object_pairs_hook=lambda pairs: pairs)
+        values = [value for key, value in items if key == edit[1]]
+        wanted = json.loads(edit[2].lower())
+    except (ValueError, TypeError):
+        return _SAVE_UNKNOWN
+    if len(values) != 1 or type(values[0]) is not type(wanted) or values[0] != wanted:
+        return _READBACK
+    return ""
 
 
 def new_event_popover(rows: list[dict]) -> bool:
@@ -642,9 +866,253 @@ EVENT_CLOSED_FEEDBACK = (
 )
 
 
+_TAB_CONTENT = "the requested tab's page content is not visible"
+FINDER_APPS = {"finder", "com.apple.finder"}
+FINDER_TOGGLE = {"cmd", "shift", "."}
+_FINDER_EVEN = "an even number of Finder toggles may have restored the original visibility"
+_FINDER_OFF = "Finder's hidden file preference is off"
+_FINDER_UNKNOWN = "Finder's hidden file preference could not be read in a focused window"
+_FINDER_HIDDEN = "Finder has not shown any hidden files"
+_SHOW_HIDDEN = re.compile(r"\b(?:show|display|reveal) (?:all )?hidden files\b", re.I)
+
+
+_TRASH_MOVE = re.compile(r"move (.+?) (?:on|from) (?:the )?desktop to (?:the )?trash[.!]?", re.I)
+_LINES = re.compile(r"\bwith (.+?) on separate lines\b", re.I)
+_LINES_UNREAD = "the TextEdit document does not show the requested items with their exact spelling and case"
+_TAB_LIST = re.compile(r"\bopen (?:the )?(.+?) pages of (\S+) in (\w+) (?:separate )?tabs\b", re.I)
+_TABS_UNREAD = "the requested pages could not be verified in distinct browser tabs"
+_MAP_3D = re.compile(r"\b(?:show|view|display) (?:me )?(?:the )?(.+?) in 3d in (?:apple )?maps\b", re.I)
+_MAP_UNREAD = "Maps does not show the requested place with 3D active"
+
+
+def finder_setting(task: str) -> bool:
+    return bool(_SHOW_HIDDEN.search(task) and re.search(r"\bfinder\b", task, re.I))
+
+
+def trash_moved(brain: loop.Brain) -> bool:
+    """A confirmed Finder move is a file operation, not a settings switch."""
+    from ..draw import ALL_DRAW_VERBS
+    from . import table_proof
+
+    task = brain.task or ""
+    if not (move := _TRASH_MOVE.fullmatch(task.strip())) or (brain.frontmost_app() or "").casefold() not in FINDER_APPS:
+        return False
+    record = table_proof.record_for(brain)
+    if not record.same_task(task) or brain._confirmation_refused:
+        return False
+    actions = [r for r in record.lines if r.verb not in ALL_DRAW_VERBS]
+    if len(actions) < 2:
+        return False
+    select, delete = actions[-2:]
+    if not (
+        select.ok
+        and select.verb == "el_press"
+        and select.element
+        and delete.ok
+        and delete.asked
+        and delete.verb == "press"
+        and set(delete.keys) in ({"cmd", "backspace"}, {"cmd", "delete"})
+        and delete.table
+        and (delete.table.app or "").casefold() in FINDER_APPS
+    ):
+        return False
+    name = _flat(move[1].strip('"'))
+
+    def named(row: dict) -> bool:
+        return any(_flat(str(row.get(k) or "")) == name for k in TEXT_KEYS)
+
+    after = _table_after_input(brain)
+    if not after or after.truncated or (after.app or "").casefold() not in FINDER_APPS:
+        return False
+    if not named(select.element) or any(named(row) for row in after.elements.values()):
+        return False
+
+    def desktop(table: ElementTable) -> set[tuple[int, int]]:
+        return {
+            (r["x"], r["y"])
+            for r in table.elements.values()
+            if r.get("role") == "AXStaticText" and _flat(str(r.get("value") or "")) == "desktop"
+        }
+
+    return bool(desktop(delete.table) & desktop(after))
+
+
+def _items(text: str) -> list[str]:
+    return [s.strip() for s in re.split(r",|\band\b", text, flags=re.I) if s.strip()]
+
+
+def _tab_pages(brain: loop.Brain, match: re.Match, rows: list[dict]) -> bool:
+    from urllib.parse import urlsplit
+    from ..instant import is_browser
+    from . import table_proof
+
+    names = {_flat(name) for name in _items(match[1])}
+    count = match[3].casefold()
+    expected = int(count) if count.isdecimal() and len(count) <= 2 else _NUMBER_WORDS.get(count)
+    front = brain.frontmost_app()
+    if not is_browser(front) or len(names) != expected:
+        return False
+    # A page link or a prior visit is not a tab. Require distinct current
+    # tabs and a matching browser address observed for each destination.
+    tabs = {
+        _flat(str(r.get("title") or r.get("label") or "")) for r in rows if r.get("role") in {"AXRadioButton", "AXTab"}
+    }
+    if not names <= tabs:
+        return False
+    host = match[2].casefold().removeprefix("https://").removeprefix("http://").rstrip("/")
+    seen = set()
+    record = table_proof.record_for(brain)
+    if not record.same_task(brain.task or ""):
+        return False
+    previous = (r.table.elements.values() for r in record.lines if r.table and r.table.app == front)
+    for table in [rows, *previous]:
+        bars = [e for e in table if e.get("page_rect") and not e.get("covered") and not e.get("offscreen")]
+        if len(bars) != 1 or not bars[0].get("page_url"):
+            continue
+        try:
+            url = urlsplit(bars[0]["page_url"])
+        except ValueError:
+            continue
+        if url.scheme in {"http", "https"} and url.netloc.casefold() == host:
+            page = url.path.rstrip("/").rsplit("/", 1)[-1].casefold()
+            seen.add(page.removesuffix(".html").removesuffix(".htm"))
+    return names <= seen
+
+
+def content_result(brain: loop.Brain) -> str | None:
+    """Require the result, not a successful input or a still-available action."""
+    from . import table_proof
+
+    task = brain.task or ""
+    lines = _LINES.search(task) if "textedit" in task.casefold() else None
+    tabs = _TAB_LIST.search(task)
+    place = _MAP_3D.search(task)
+    if not (lines or tabs or place) or brain.cfg.dry_run or brain.gate.platform != "macos":
+        return None
+    rows = [e for e in rows_after_input(brain) or [] if not e.get("covered") and not e.get("offscreen")]
+    front = (brain.frontmost_app() or "").casefold()
+    if lines:
+        # Finder may be frontmost after checking the saved file. Use only
+        # the last TextEdit table. AX flattens line breaks to spaces.
+        editors = {"textedit", "com.apple.textedit"}
+        if front not in editors:
+            if front not in FINDER_APPS or not rows:
+                return _LINES_UNREAD
+            last = next(
+                (
+                    r.table
+                    for r in reversed(table_proof.record_for(brain).lines)
+                    if r.table and (r.table.app or "").casefold() in editors
+                ),
+                None,
+            )
+            rows = (
+                [r for r in last.elements.values() if not r.get("covered") and not r.get("offscreen")] if last else []
+            )
+        values = {e["value"] for e in rows if e.get("role") == "AXTextArea" and e.get("value")}
+        return None if values == {" ".join(_items(lines[1]))} else _LINES_UNREAD
+    if tabs:
+        return None if _tab_pages(brain, tabs, rows) else _TABS_UNREAD
+    if place:
+        buttons = {
+            _flat(str(e.get("title") or e.get("label") or "")): e.get("value")
+            for e in rows
+            if e.get("role") == "AXButton"
+        }
+        active = "2d mode" in buttons or buttons.get("3d mode") in {"1", "on", "true"}
+        selected = any(
+            e.get("role") == "AXSearchField" and _flat(str(e.get("value") or "")) == _flat(place[1]) for e in rows
+        )
+        if front not in {"maps", "com.apple.maps"} or not active or not selected or "directions" not in buttons:
+            return _MAP_UNREAD
+    return None
+
+
+def switch_result(brain: loop.Brain) -> str | None:
+    """Check a written done against the active app after the switch."""
+    from ..instant import is_browser
+    from . import done_proof, table_proof
+
+    if brain.cfg.dry_run or brain.gate.platform != "macos":
+        return None
+    task = brain.task or ""
+    target = done_proof.tab_target(task)
+    finder = finder_setting(task)
+    if target is None and not finder:
+        return None
+    front = brain.frontmost_app()
+    rows = [e for e in rows_after_input(brain) or [] if not e.get("covered") and not e.get("offscreen")]
+    if finder:
+        # The shortcut toggles either way. Do not infer the result from a
+        # posted key, or ask for another toggle on an unreadable window.
+        toggles = sum(
+            1
+            for r in table_proof.record_for(brain).lines
+            if r.ok
+            and r.verb == "press"
+            and set(r.keys) == FINDER_TOGGLE
+            and (not r.table or not r.table.app or r.table.app.casefold() in FINDER_APPS)
+        )
+        if toggles and toggles % 2 == 0:
+            return _FINDER_EVEN
+        states = [e["finder_shows_hidden"] for e in rows if "finder_shows_hidden" in e]
+        if len(states) != 1 or (front or "").casefold() not in FINDER_APPS:
+            return _FINDER_UNKNOWN
+        if states[0] is not True:
+            return _FINDER_OFF
+        if any(
+            e.get("role") in {"AXImage", "AXCell", "AXRow", "AXStaticText"}
+            and any(re.match(r"^\.[^.\s]", str(e.get(k) or "")) for k in TEXT_KEYS)
+            for e in rows
+        ):
+            return None
+        return _FINDER_HIDDEN
+
+    # A browser's selected radio and address can both change while the
+    # page is still missing. A fresh web area or matching document heading
+    # supplies the independent evidence. Ignore tabs inside other apps.
+    rec = table_proof.record_for(brain)
+    before = next((r.table for r in reversed(rec.lines) if r.ok and r.table), None)
+    if not is_browser(front):
+        # A failed tab click can lead the planner to a similarly named
+        # section in a different app. Keep the original browser context.
+        return _TAB_CONTENT if any(r.table and is_browser(r.table.app) for r in rec.lines) else None
+    focus = brain.client_focus() or {}
+    areas = [e for e in rows if e.get("role") in {"AXWebArea", "webarea"}]
+    if focus.get("role") == "AXWebArea":
+        areas = [focus]
+    if target:
+
+        def matches(e: dict) -> bool:
+            return any(_flat(str(e.get(k) or "")) == target for k in TEXT_KEYS)
+
+        if areas:
+            return None if len(areas) == 1 and matches(areas[0]) else _TAB_CONTENT
+        # On Chrome the table can omit the web area itself. A page heading
+        # below the address bar must agree with the active document.
+        from ..safety.gate import browser_address_bar
+
+        bars = [e for e in rows if browser_address_bar(e, marked=False)]
+        url, title = active_page(rows)
+        if len(bars) != 1 or not re.search(r"(?<!\w)" + re.escape(target) + r"(?!\w)", _flat(url + " " + title)):
+            return _TAB_CONTENT
+        bottom = bars[0]["y"] + bars[0]["h"]
+        if any(e.get("role") in {"AXStaticText", "AXHeading"} and e.get("y", 0) > bottom and matches(e) for e in rows):
+            return None
+        return _TAB_CONTENT
+    old = active_page(list(before.elements.values())) if before else ("", "")
+    if areas and any(a and b and a != b for a, b in zip(old, active_page(rows))):
+        return None
+    return _TAB_CONTENT
+
+
 def unconfirmed(brain: loop.Brain) -> str | None:
     """Why the table read after the last input contradicts the done, or None
     when the done stands."""
+    if why := navigation_reason(brain) or editor_save(brain) or content_result(brain):
+        brain._log("done_state", ok=False, why=why)
+        brain._refused_why = why
+        return why
     if brain.cfg.dry_run or not judged(brain.task or ""):
         return None
     if getattr(brain, "_event_closed_by_key", False):
@@ -709,6 +1177,22 @@ PAGE_FEEDBACK = (
 
 def feedback(why: str) -> str:
     """The note to the planner for a done a rule sent back."""
+    if why == _MAP_UNREAD:
+        return "Keep the place card open and check that Maps now offers 2D mode. Repeated clicks may undo the change."
+    if why == _LINES_UNREAD:
+        return "Check each TextEdit line against the request, including capitalization. Correct any changes and save again."
+    if why == _TABS_UNREAD:
+        return "Check each requested page in its own tab. Verify the addresses, including the page names, before finishing."
+    if why == _TAB_CONTENT:
+        return "Check the page content in the requested tab. If it is missing, click the tab itself and check again."
+    if why == _FINDER_OFF:
+        return "Finder reports hidden files are off. Focus a folder window, toggle once and check again."
+    if why in (_FINDER_HIDDEN, _FINDER_EVEN, _FINDER_UNKNOWN):
+        return "Inspect the Home folder in Finder for dotfiles. Do not repeat the toggle without checking its state."
+    if why in (_DIRTY, _READBACK, _SAVE_UNKNOWN):
+        return f"Save is not confirmed: {why}. Check the active file, the requested edit and any save dialog."
+    if why in (_NAV_UNREAD, _NAV_SAME, _NAV_WRONG):
+        return f"Navigation is not confirmed: {why}. Open the target itself and check the active address or title."
     if why.startswith("the window lists search results"):
         return PANE_FEEDBACK.format(why=why)
     if why.startswith(("no reminder has a date", "the reminder shows another day", "the reminder shows another time")):

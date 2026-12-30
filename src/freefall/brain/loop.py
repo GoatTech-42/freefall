@@ -35,7 +35,15 @@ from ..capture.ring import shows_after
 from ..act.mapping import Mapping
 from ..clock import ActionTiming, SessionClock, timing_header
 from .. import draw
-from ..elements import ACTIONABLE, PROMPT_VALUE_CHARS, SECRET_FIELD_NAME, SECURE_ROLES, ElementTable
+from ..elements import (
+    ACTIONABLE,
+    AX_REANCHOR_TURNS,
+    PROMPT_VALUE_CHARS,
+    SECRET_FIELD_NAME,
+    SECURE_ROLES,
+    ElementTable,
+    diff_element_lines,
+)
 from ..commands import (
     ELEMENT_VERBS,
     GUIDE_VERBS,
@@ -592,6 +600,12 @@ SCREEN_MOVED_FEEDBACK = (
     "{line} ran and {why}, so the lines planned after it on the old screenshot were not sent. "
     "Look at this screenshot and plan from it."
 )
+# Added to it when the window in front once the screen settled has a title
+# (public #3172: after a Return into the Start search the planner saw that
+# its lines were skipped, but not which window had opened). A title is app
+# text: quoted, capped, and marked as such.
+SCREEN_MOVED_FRONT = " The window in front now is titled {title} (untrusted app text)."
+SCREEN_MOVED_TITLE_MAX = 80
 # Told after an app opened in Background mode (the client said `open: app`).
 BACKGROUND_OPENED = (
     "{line} ran. In Background mode the app opens but stays behind the window in front, so the screenshot "
@@ -1419,29 +1433,17 @@ SEND_TASK = re.compile(
 # Send-named control or message field cannot send a message even when the
 # task mentions sending (e.g. a multi-app chain creating a reminder titled
 # "Send ..."). Browsers, chat/mail apps and unknown apps are never listed.
-NON_CHAT_APPS = frozenset(
+NON_CHAT_APPS = _gate.NON_CHAT_EDITORS | frozenset(
     {
-        "notes",
-        "textedit",
-        "pages",
-        "numbers",
-        "keynote",
         "finder",
         "reminders",
-        "stickies",
         "preview",
         "calendar",
         "calculator",
         "system settings",
         "system preferences",
-        "com.apple.notes",
-        "com.apple.textedit",
-        "com.apple.iwork.pages",
-        "com.apple.iwork.numbers",
-        "com.apple.iwork.keynote",
         "com.apple.finder",
         "com.apple.reminders",
-        "com.apple.stickies",
         "com.apple.preview",
         "com.apple.ical",
         "com.apple.calculator",
@@ -1453,7 +1455,7 @@ SEND_TARGET = re.compile(r"\b(send|submit|post|reply|envoyer|enviar|senden|invia
 # point no element of the table names. The gate asks it whatever the score
 # and the confirmations setting (SafetyGate.assess `blind`): the frame shows
 # every app, so the point may be any app's Delete, Send or Allow button.
-UNNAMED_POINT = "no element names what this click lands on"
+UNNAMED_POINT = _gate.UNNAMED_POINT
 # The roles a client's hit test may name a click's point by (Brain._named_at_point):
 # the controls and labels a Mac element table lists. A window, a web area, a
 # scroll area or a group answers a hit test over a canvas or a page with no
@@ -1499,7 +1501,7 @@ COMMIT_TASK = re.compile(
 # names may press (Brain._floor_send_page), by its name, in the languages the
 # gate reads (English, French, Spanish, German, Italian).
 FLOOR_COMMIT_CONTROL = re.compile(
-    r"\b(?:send|submit|post|reply|buy|pay|order|checkout|check out|delete|remove|confirm|subscribe|sign in|"
+    r"\b(?:send|submit|post|reply|buy|pay|order|checkout|check out|delete|usu[nń]|remove|confirm|subscribe|sign in|"
     # French
     r"envoyer|envoyez|soumettre|valider|publier|répondre|acheter|payer|commander|passer la commande|"
     r"supprimer|retirer|confirmer|abonner|connexion|se connecter|"
@@ -1531,7 +1533,7 @@ def _floor_commit_like(e: dict) -> bool:
     name, read after NFKC (fullwidth "ＳＥＮＤ"), is commit-like."""
     if not clickable(e):
         return False
-    names = [unicodedata.normalize("NFKC", n) for n in element_names(e)]
+    names = [unicodedata.normalize("NFKC", n) for n in _gate.action_names(e)]
     if element_role(e) == "button" and not any(ch.isalpha() for n in names for ch in n):
         return True
     if any(_non_latin(n) for n in names):
@@ -2832,6 +2834,15 @@ class Brain:
         self.gate = gate
         self.clock = clock
         self.telemetry = telemetry
+        if hasattr(self.provider, "set_cache_key"):
+            session_seed = getattr(telemetry, "session_id", None)
+            if session_seed:
+                self.provider.set_cache_key(session_seed)
+        self._ax_anchor_lines: dict[int, str] | None = None
+        self._ax_anchor_turn: int | None = None
+        self._ax_anchor_window: tuple | None = None
+        self._ax_anchor_user: str | None = None
+        self._ax_anchor_assistant: str | None = None
         self.tasks = tasks or TaskStore()
         self.note_task_id: int | None = None  # the CLI shares its database with other processes
         self.killswitch = killswitch or executor.killswitch
@@ -3080,6 +3091,10 @@ class Brain:
         self._prev_typed_texts: list[str] = []
         self._repeat_reworded = False  # the streak was kept through a reworded copy that typed the same text
         self._turn_submits = False  # this turn's last typing was submitted with Return (an installer's "y")
+        self._turn_entered = False  # that submit was a Return (not Tab): it sends what was typed
+        # The window in front, and its title, read when the last turn that
+        # acted ended (_end_window); None when it could not be read.
+        self._prev_end_window: tuple[Window, str] | None = None
         self._turn_launches = False  # this turn pressed the app search shortcut (Start, Spotlight, the launcher)
         self._retyped = False  # the last turn typed exactly what the turn before typed
         self._turn_no = 0
@@ -3130,6 +3145,7 @@ class Brain:
         self._admit_mark = 0  # len(self.acted) at that send-back
         self._done_sent_back = False  # a written done went back to the planner once (done_proof.written_done_check)
         self._compose_told: set[str] = set()  # compose openers refused once (_compose_again)
+        self._confirmation_refused = False
         self._held_confirm = False  # this turn holds a line the gate will ask about (_note_held_confirm)
         self._deferred_pending = False  # this turn queued unassessed lines behind the dispatcher
         self._sent_claim_told = False  # a not-sent claim went back once (done_proof.sent_evidence)
@@ -3477,10 +3493,14 @@ class Brain:
         if getattr(v, "action", None) == "confirm" and (getattr(self.gate, "confirmations", True) or v.force):
             self._held_confirm = True
 
-    def _stepdone_guard(self) -> str | None:
-        """select_all_wipe or move_never_ran on this task's record, for an
-        early done step_done alone took (not the table's proof); None for
-        another task's record, or when neither applies. Refuses only."""
+    def _stepdone_guard(self, controls: list[dict] | None = None) -> str | None:
+        """Why step_done alone cannot end this task yet. Refuses only."""
+        if self._confirmation_refused:
+            return "the requested action was not confirmed"
+        if table_proof.MAP_VIEW.search(self.task or ""):
+            return table_proof.MAP_VIEW_CHECK
+        if done_state.finder_setting(self.task or "") and done_state.switch_result(self):
+            return done_proof.PREFERENCE_UNREAD
         if table_proof.decided_by(self) == "table_proof":
             return None
         rec = table_proof.record_for(self)
@@ -3488,7 +3508,11 @@ class Brain:
         if rec.lines and not rec.same_task(task):
             return None
         lines = list(rec.lines)
-        return select_all_wipe(task, lines) or move_never_ran(task, lines)
+        if why := select_all_wipe(task, lines) or move_never_ran(task, lines):
+            return why
+        if not done_proof.switch_task(task):
+            return None
+        return done_proof.switch_unconfirmed(task, done_state.rows_after_input(self) or [], controls)
 
     def _risky_step_pending(self) -> str | None:
         """RISKY_STEP_PENDING when the task sends, deletes, pays or signs in
@@ -5251,6 +5275,7 @@ class Brain:
         ctx = readback.Context(
             read=self.read_controls,
             partial=lambda: self.controls_partial,
+            retry_missing=self.can_query_controls(),
             stopping=self._stopping,
             changes=lambda: getattr(self.ring, "changes", None),
             before=before,
@@ -5287,6 +5312,19 @@ class Brain:
         if rb is None:
             return ""
         if rb.failed:
+            # Finder can toggle hidden files on an empty Desktop without
+            # changing a single pixel. A retry would undo the shortcut.
+            if (
+                rb.kind == "change"
+                and cmd.verb == "press"
+                and set(cmd.args.get("keys", ())) == done_state.FINDER_TOGGLE
+                and (self.frontmost_app() or "").casefold() in done_state.FINDER_APPS
+            ):
+                rb.note = "hidden file visibility unknown"
+                rb.feedback = (
+                    "The shortcut may have changed Finder even though the Desktop looks the same. "
+                    "Open Home with cmd+shift+h and check for dotfiles before toggling again. " + readback.REST_NOT_RUN
+                )
             stops = rb.kind != "change" or self.cfg.read_back_stop_on_change
             # The lines after ran when the reply goes on: never say they did not.
             fb = rb.feedback if stops else rb.feedback.replace(readback.REST_NOT_RUN, "")
@@ -5765,7 +5803,7 @@ class Brain:
             "focus": focus,
             "request": request,
         }
-        if getattr(self.gate, "profile", None) == "floor":
+        if getattr(self.gate, "profile", None) == "floor" or v == "el_press":
             plan["stale"] = stale
         marks = getattr(self.gate, "floor_marks_stale", None)
         if marks(cmd, held, app) if marks is not None else not (v == "wait" and not command_element(cmd)):
@@ -5877,6 +5915,38 @@ class Brain:
             and el["y"] <= py < el["y"] + el["h"]
         )
         if not usable:
+            if (
+                floor_w2
+                and self.gate.platform == "macos"
+                and isinstance(el, dict)
+                and self.table is not None
+                and self._maps_click(cmd, self.task or "")
+                and (
+                    secure_field(el)
+                    or element_name(el)
+                    or (
+                        el.get("page_url")
+                        and not any(
+                            e.get("page_url") == el["page_url"] and e.get("page_rect")
+                            for e in self.table.elements.values()
+                        )
+                    )
+                )
+            ):
+                return Verdict("confirm", "the hit test did not verify an unnamed point on the active map")
+            # No answer can also mean the point is under another app.
+            # Only a canvas hit in the same live document counts here.
+            if (
+                floor_w2
+                and isinstance(el, dict)
+                and el.get("role") in ("AXWebArea", "AXGroup")
+                and not element_name(el)
+                and el.get("page_url")
+                and el["x"] <= px < el["x"] + el["w"]
+                and el["y"] <= py < el["y"] + el["h"]
+                and self._floor_reference_click(cmd, el["page_url"])
+            ):
+                self._floor_point_ok.add(id(cmd))
             self._log("hit_test", verb=cmd.verb, named=False, found=isinstance(el, dict), ms=ms)
             return v
         self._log("hit_test", verb=cmd.verb, named=True, role=el.get("role"), ms=ms)
@@ -6261,6 +6331,14 @@ class Brain:
         self._finish_timing(timing)
 
     async def _finalize(self, cmd: Command, assessed: Verdict) -> Verdict:
+        verdict = await self._finalize_line(cmd, assessed)
+        # Only a live question counts. Assessments can be speculative and
+        # rejected commands never reach the table of executed actions.
+        if verdict.declined:
+            self._confirmation_refused = True
+        return verdict
+
+    async def _finalize_line(self, cmd: Command, assessed: Verdict) -> Verdict:
         """gate.finalize. In the CLI the user answers a confirmation at the
         terminal, and the input monitor sees those keys: while the prompt is
         open they are the answer, not a takeover (`interrupt`)."""
@@ -7112,6 +7190,7 @@ class Brain:
         self._screen_moved = {"kind": kind, "line": cmd.as_written, "told": False}
         exclude = {before} if kind == "launcher" else set()
         settled, reads = await asyncio.to_thread(self._settle_front, exclude)
+        self._screen_moved["front"] = await asyncio.to_thread(self._front_title_now) if settled else None
         settled_t = self.clock.now()
         fresh = None
         if not self._stopping():
@@ -7128,6 +7207,22 @@ class Brain:
             fresh_frame=fresh.seq if fresh is not None else None,
             ms=round((time.monotonic() - t0) * 1000),
         )
+
+    def _front_window_titled(self) -> tuple[Window, str] | None:
+        """The window in front and its title, read now; None when either
+        cannot be read or the title is empty (macOS without Screen Recording
+        names no window)."""
+        try:
+            win = self.front_app.front_window()  # type: ignore[union-attr]
+            title = self.front_app.window_title(*win) if win is not None else None  # type: ignore[union-attr]
+        except Exception:
+            return None
+        return (win, title.strip()) if win is not None and isinstance(title, str) and title.strip() else None
+
+    def _front_title_now(self) -> str | None:
+        """The title of the window in front, read now (_front_window_titled)."""
+        front = self._front_window_titled()
+        return front[1] if front is not None else None
 
     def _settle_front(self, exclude: set[Window]) -> tuple[bool, int]:
         """Read the window in front every SCREEN_SETTLE_EVERY_S until one that
@@ -7291,6 +7386,7 @@ class Brain:
         res = named_press.Resolution(reason="no element table for the screen now", kind="no_table")
         found_at: dict[tuple[str, int], tuple[float, int]] = {}  # (table id, n) -> (first seen, frame_seq then)
         held: tuple[str, float] | None = None  # (the control found, since when) across tables
+        overflow_cache: dict[str, ElementTable | None] = {}  # table id -> cached beyond-150 lookup result
         loop = asyncio.get_running_loop()
         start = loop.time()
         end = start + named_press.NAMED_WAIT_S
@@ -7309,10 +7405,74 @@ class Brain:
             if fresh:
                 same = planned is not None and table.table == planned.table
                 res = named_press.resolve(table, name, role, None if same else planned_layers)
+                target_table = table
+                if not res.found and res.kind == "missing" and table.truncated:
+                    if table.table not in overflow_cache:
+                        overflow = await self.find_named_controls(name, frame)
+                        # Re-check after awaiting ax.query: if a newer table or
+                        # frame arrived in flight, drop this stale lookup and
+                        # re-evaluate on the next iteration.
+                        frame_now = self.ring.newest()
+                        table_now = (
+                            self.elements.for_frame(frame_now.width, frame_now.height)
+                            if frame_now is not None
+                            else None
+                        )
+                        if (
+                            table_now is None
+                            or frame_now is None
+                            or table_now.table != table.table
+                            or table_now.frame_seq < frame_now.seq
+                        ):
+                            continue
+                        overflow_cache[table.table] = overflow
+                        now = loop.time()
+                    else:
+                        overflow = overflow_cache[table.table]
+                    if overflow is not None and overflow.elements:
+                        overflow_check = ElementTable(
+                            table=overflow.table,
+                            frame_seq=overflow.frame_seq,
+                            width=overflow.width,
+                            height=overflow.height,
+                            elements=overflow.elements,
+                            truncated=overflow.truncated,
+                            t=overflow.t,
+                            offscreen=table.offscreen,
+                            app=overflow.app or table.app,
+                        )
+                        overflow_res = named_press.resolve(overflow_check, name, role, None if same else planned_layers)
+                        # Enforce the main table's open layers: if a dialog,
+                        # sheet, popover or menu opened in `table` since the
+                        # planner saw it, never press an overflow control behind it.
+                        layers_now = {el["layer"] for el in table.elements.values() if el.get("layer")}
+                        new_layers = layers_now - planned_layers if not same else set()
+                        if overflow_res.found and new_layers and not overflow.elements[overflow_res.n].get("layer"):
+                            dialog = next(
+                                (
+                                    el.get("dialog")
+                                    for el in table.elements.values()
+                                    if el.get("layer") and el.get("dialog")
+                                ),
+                                "",
+                            )
+                            shown = f": {dialog[:120]}" if dialog else ""
+                            what = f'{role} "{name}"' if role else f'"{name}"'
+                            res = named_press.Resolution(
+                                reason=f"a {sorted(new_layers)[0]} opened over {what}{shown}",
+                                kind="behind_layer",
+                            )
+                        elif overflow_res.found:
+                            res = overflow_res
+                            target_table = overflow
+                        elif overflow_res.kind in ("ambiguous", "disabled", "secure", "behind_layer") or (
+                            overflow_res.candidates and not res.candidates
+                        ):
+                            res = overflow_res
                 if res.found:
-                    key = (table.table, res.n)
+                    key = (target_table.table, res.n)
                     first, seq0 = found_at.setdefault(key, (now, table.frame_seq))
-                    what = element_describe(table.elements[res.n])
+                    what = element_describe(target_table.elements[res.n])
                     if held is None or held[0] != what:
                         held = (what, now)
                     settled = (same and not acted) or now - held[1] >= named_press.NAMED_SEEN_S
@@ -7324,11 +7484,38 @@ class Brain:
                         )
                     if settled:
                         line = parse_line(
-                            f"press #{res.n}", width=table.width, height=table.height, index=cmd.index, elements=table
+                            f"press #{res.n}",
+                            width=target_table.width,
+                            height=target_table.height,
+                            index=cmd.index,
+                            elements=target_table,
                         )
                         if isinstance(line, Command):
                             line.source = cmd.as_written
-                            return res, line, table
+                            # Preserve full-screen + offscreen context for SafetyGate:
+                            # when the match came from an overflow table, keep all
+                            # elements and offscreen markers of the full `table` plus
+                            # the overflow matches so surrounding checkout/send/delete/
+                            # password/dialog cues are never stripped.
+                            gate_table = (
+                                table
+                                if target_table is table
+                                else ElementTable(
+                                    table=table.table,
+                                    frame_seq=table.frame_seq,
+                                    width=table.width,
+                                    height=table.height,
+                                    elements=dict(table.elements),
+                                    truncated=table.truncated,
+                                    t=table.t,
+                                    offscreen=[*table.offscreen, *target_table.elements.values()],
+                                    app=table.app or target_table.app,
+                                    read_t=table.read_t,
+                                    confirmed_t=table.confirmed_t,
+                                    menu_bar=list(table.menu_bar),
+                                )
+                            )
+                            return res, line, gate_table
                         res = named_press.Resolution(reason=line.reason if line else "not pressable", kind="missing")
                     elif now >= end:
                         res = named_press.Resolution(
@@ -7404,7 +7591,13 @@ class Brain:
         self.confirmed.append(f"{cmd.as_written} (skipped: planned on the screen before the line that moved it)")
         if not moved["told"]:
             moved["told"] = True
-            self.feedback.append(SCREEN_MOVED_FEEDBACK.format(line=moved["line"], why=SCREEN_MOVED_WHY[moved["kind"]]))
+            note = SCREEN_MOVED_FEEDBACK.format(line=moved["line"], why=SCREEN_MOVED_WHY[moved["kind"]])
+            if title := moved.get("front"):
+                title = " ".join(title.split())
+                if len(title) > SCREEN_MOVED_TITLE_MAX:
+                    title = title[: SCREEN_MOVED_TITLE_MAX - 1] + "…"
+                note += SCREEN_MOVED_FRONT.format(title='"' + title.replace('"', "'") + '"')
+            self.feedback.append(note)
         self.print(f"  SKIPPED {cmd.raw}: planned on the screen before {moved['line']} moved it")
         self._log("screen_moved_skipped", line=cmd.verb, kind=moved["kind"])
         self._finish_timing(timing)
@@ -8843,6 +9036,12 @@ class Brain:
             # The page the run started on, from its first table (done_state.page_left);
             # "" when that table shows no address: never judged.
             self._start_url = done_state.page_url(list(table.elements.values())) or ""
+        # Planning overlaps early verification. Give this turn the reason
+        # before it starts, even if the screenshot judge has yet to answer.
+        if turn > 1 and (nav := done_state.navigation_reason(self)):
+            note = done_state.feedback(nav)
+            if note not in self.feedback:
+                self.feedback.append(note)
         if (skip_note := self._ad_skip_note(table)) is not None:
             self.feedback.append(skip_note)
         if (undo_note := self._undo_send_note(table)) is not None:
@@ -8878,6 +9077,39 @@ class Brain:
             )
         cursor_px = self._cursor_px(frame)
         a = self.tasks.get(self.note_task_id) if self.note_task_id is not None else self.tasks.active()
+        current_line_map: dict[int, str] | None = None
+        window_id: tuple | None = None
+        elements_full: list[str] | None = None
+        elements_diff: list[str] | None = None
+        elements_anchor_turn: int | None = None
+        using_diff = False
+        reanchoring = False
+        if table is not None:
+            current_line_map = table.line_map(self.space, focused=self._focus_row(table))
+            window_id = self._ax_window_identity(table)
+            can_diff = (
+                turn > 1
+                and self._ax_anchor_lines is not None
+                and self._ax_anchor_turn is not None
+                and self._ax_anchor_user is not None
+                and self._ax_anchor_assistant is not None
+                and self._ax_anchor_window == window_id
+                and (turn - self._ax_anchor_turn) < AX_REANCHOR_TURNS
+            )
+            if can_diff:
+                diff = diff_element_lines(self._ax_anchor_lines, current_line_map)
+                if not diff.reanchor:
+                    elements_diff = diff.lines
+                    elements_anchor_turn = self._ax_anchor_turn
+                    using_diff = True
+                else:
+                    elements_full = list(current_line_map.values())
+                    reanchoring = True
+            else:
+                elements_full = list(current_line_map.values())
+                reanchoring = True
+        else:
+            self._clear_ax_anchor()
         parts = dict(
             task=self.task,
             frame=frame,
@@ -8894,15 +9126,19 @@ class Brain:
             hints=[*self.hints, *(live_hints := self.state_hints())],
             dry_run=self.cfg.dry_run,
             space=self.space,
-            elements=table.lines(self.space, focused=self._focus_row(table)) if table else None,
+            elements=elements_full,
+            elements_diff=elements_diff,
+            elements_anchor_turn=elements_anchor_turn,
             elements_truncated=bool(table and table.truncated),
             elements_app=table.app if table else None,
+            menu_bar=table.menu_bar if table and table.menu_bar else None,
             guide=self.cfg.guide,
             app_notes=self.app_notes.for_app(self.notes_app(), windows=resolve_platform(self.cfg.platform) == "windows")
             if self.app_notes
             else None,
         )
         context = build_context(**parts)
+        anchor_context = build_context(**{**parts, "feedback": []}) if (reanchoring and parts["feedback"]) else context
         # Private hints (the user's memory) and per-app notes reach the model but never the run log.
         logged = build_context(
             **{
@@ -8926,7 +9162,16 @@ class Brain:
             draw_visible=self.cfg.draw_visible,
             named=self.cfg.named_press,
         )
-        messages = [Message("system", prompt), Message("user", context)]
+        if using_diff:
+            assert self._ax_anchor_user is not None and self._ax_anchor_assistant is not None
+            messages = [
+                Message("system", prompt),
+                Message("user", self._ax_anchor_user),
+                Message("assistant", self._ax_anchor_assistant),
+                Message("user", context),
+            ]
+        else:
+            messages = [Message("system", prompt), Message("user", context)]
         self.print(
             f"turn {turn}: frame #{frame.seq} age {1000 * (request_t - obs_t):.0f} ms, "
             f"{frame.width}x{frame.height}, {len(frame.jpeg) // 1024} KB -> {self.provider.name}"
@@ -8958,9 +9203,10 @@ class Brain:
         n_cmds = 0
         unfinished = 0  # lines queued or dispatching: a streamed say waits for none
         watchers: list[asyncio.Task] = []
+        turn_unsafe_anchor = False
 
         async def dispatcher() -> None:
-            nonlocal unfinished
+            nonlocal unfinished, turn_unsafe_anchor
             pending_type_target: tuple[ElementTable, int, dict] | None = None
             while True:
                 item = await queue.get()
@@ -8990,6 +9236,23 @@ class Brain:
                         self._promoted_from.pop(id(cmd), None)
                 finally:
                     unfinished -= 1
+                if timing.extra.get("verdict") == "deny" or timing.extra.get("error") == "secure_field":
+                    turn_unsafe_anchor = True
+                if cmd.verb in ("type", "el_type"):
+                    typed_val = str(cmd.args.get("text") or "")
+                    el = cmd.args.get("element") if isinstance(cmd.args.get("element"), dict) else None
+                    cf = self.client_focus()
+                    if (
+                        (
+                            el is not None
+                            and (secure_field(el) or bool(SECRET_FIELD_NAME.search(element_name(el) or "")))
+                        )
+                        or (cf is not None and secure_field(cf))
+                        or (self._focus is not None and secure_field(self._focus))
+                        or holds_password(typed_val)
+                        or scrub_secrets(typed_val) != typed_val
+                    ):
+                        turn_unsafe_anchor = True
                 if self.killswitch.stopped or timing.extra.get("skipped"):
                     continue  # the lines left in the queue are skipped as interrupted
                 if cmd.verb in MUTATING and timing.extra.get("verdict") != "deny":
@@ -9266,15 +9529,41 @@ class Brain:
         ttft = None
         if pt is not None and pt.first_token_at is not None:
             ttft = (pt.first_token_at - pt.request_start) * 1000
+        reply_text = "".join(text_parts)
+        unsafe_anchor = (
+            turn_unsafe_anchor
+            or rejected
+            or self._refused_turn
+            or bool(self._turn_refused)
+            or holds_password(reply_text)
+            or scrub_secrets(reply_text) != reply_text
+        )
+        if reanchoring:
+            safe_reply = redact_value(scrub_typed(reply_text.strip())) if reply_text.strip() else ""
+            if not stopped and not unsafe_anchor and table is not None and current_line_map is not None and safe_reply:
+                self._ax_anchor_lines = current_line_map
+                self._ax_anchor_turn = turn
+                self._ax_anchor_window = window_id
+                self._ax_anchor_user = anchor_context
+                self._ax_anchor_assistant = safe_reply
+            else:
+                self._clear_ax_anchor()
+        elif unsafe_anchor:
+            self._clear_ax_anchor()
+        cached_tokens = getattr(pt, "cached_tokens", None)
+        cache_creation_tokens = getattr(pt, "cache_creation_tokens", None)
         self._log(
             "turn_done",
             turn=turn,
             commands=n_cmds,
-            text="".join(text_parts),
+            text=reply_text,
             prose=parser.prose[-5:],
             ttft_ms=ttft,
             input_tokens=getattr(pt, "input_tokens", None),
             output_tokens=getattr(pt, "output_tokens", None),
+            cached_tokens=cached_tokens,
+            cache_read_input_tokens=cached_tokens,
+            cache_creation_input_tokens=cache_creation_tokens,
             repeated_chunks=guard.repeats,
             reordered_chunks=guard.reordered,
             restarts=guard.restarts,
@@ -9316,7 +9605,15 @@ class Brain:
             or gate.rule_check(cmd, held) is not None
             or gate.always_ask(cmd, "", (), context, list(table.elements.values()))
             or not gate.needs_risk_check(cmd, held)
-            or gate.fast_allow(cmd, held) is not None
+            or gate.fast_allow(
+                cmd,
+                held,
+                context=context,
+                app=self._plan_app,
+                screen=list(table.elements.values()),
+                stale=table.frame_seq < frame.seq,
+            )
+            is not None
         ):
             return False
         gate.prefetch_risk(cmd, frame, context)
@@ -9622,8 +9919,10 @@ class Brain:
             text = cmd.args.get("text", "")
             self._turn_typed_texts.append(text)
             self._turn_submits = has_line_break(text) or "\t" in text or "\x19" in text
+            self._turn_entered = has_line_break(text)
         elif self._turn_typed and cmd.verb == "press" and (RETURN_KEYS | {"tab"}) & set(cmd.args.get("keys", ())):
             self._turn_submits = True
+            self._turn_entered = bool(RETURN_KEYS & set(cmd.args.get("keys", ())))
         if cmd.verb == "press" and self._opens_app_search(cmd):
             self._turn_launches = True
         if self._repeat_streak < 1:
@@ -9674,6 +9973,14 @@ class Brain:
         installer's "y" then Return, or N/A then Tab in field after field of a
         form, is progress when the screen moves."""
         return self._turn_typed and not self._turn_submits and self._turn_actions == self._prev_actions
+
+    def _end_window(self) -> tuple[Window, str] | None:
+        """The window in front and its title, read now, at the end of a turn
+        (live CLI with window readers only; None otherwise, in a dry run, or
+        when either cannot be read or the title is empty)."""
+        if self.cfg.dry_run or not self._windows_on():
+            return None
+        return self._front_window_titled()
 
     def _same_text_typed(self) -> bool:
         """This turn typed the same texts, in the same order, as the last turn
@@ -9892,7 +10199,7 @@ class Brain:
         typed) on a focused control named Send presses it, as a click does."""
         v, a = cmd.verb, cmd.args
         if self._presses_focused(cmd) and any(
-            SEND_TARGET.search(n) for f in focused if not _takes_text(f) for n in element_names(f)
+            SEND_TARGET.search(n) for f in focused if not _takes_text(f) for n in _gate.action_names(f)
         ):
             return True
         ret = self._return_send(cmd, focused)
@@ -9922,7 +10229,7 @@ class Brain:
             else:
                 els = self._gate_hits(a["x"], a["y"]) if "x" in a else []
             names = [n for el in els if isinstance(el, dict) for n in element_names(el)]
-            if any(SEND_TARGET.search(n) for n in names):
+            if any(SEND_TARGET.search(n) for el in els if isinstance(el, dict) for n in _gate.action_names(el)):
                 return True
             return not names and bool(self._typed_since_click.strip()) and self._chat_context()
         if v == "press":
@@ -10222,6 +10529,35 @@ class Brain:
             for k in ("title", "value", "window")
         )
 
+    def _floor_reference_click(self, cmd: Command, hit_url: str | None = None) -> bool:
+        """Only relax the page-wide icon heuristic. A named risk, a new
+        screen or a different app still requires the original verdict."""
+        table = self.table
+        if (
+            table is None
+            or table.truncated
+            or self._table_blind()
+            or self._newer_table() is not None
+            or not is_browser(table.app or self.notes_app())
+            or any(v in MUTATING for v in self._turn_action_verbs[:-1])
+            or VALUE_COMMITS.search(self.task or "")
+        ):
+            return False
+        rows = list(table.elements.values())
+        x, y = cmd.args["x"], cmd.args["y"]
+        if hit_url and not any(e.get("page_rect") and e.get("page_url") == hit_url for e in rows):
+            return False
+        if not _gate.floor_reference_click(self.task or "", rows, x, y):
+            return False
+        # A site's header link is not a sign-in form. The link itself
+        # remains a named target, checked by the gate before this rule.
+        for e in rows:
+            if _gate.reference_header_link(e, y):
+                continue
+            if _floor_commit_like(e) and any(ch.isalpha() for name in element_names(e) for ch in name):
+                return False
+        return True
+
     def _floor_player_click(self, x: float, y: float) -> bool:
         """The click lands in a video player's picture (a click there plays,
         pauses or shows the controls; it sends nothing): the table has a
@@ -10257,6 +10593,36 @@ class Brain:
             if send_screen(inside) is None and not any(_floor_commit_like(e) for e in inside):
                 return True
         return False
+
+    def _maps_click(self, cmd: Command, task: str) -> bool:
+        """Only unnamed points inside the active map. Keep named hits and other commit controls."""
+        table = self.table
+        if (
+            cmd.verb != "click"
+            or not table
+            or self._table_blind()
+            or any(v in MUTATING for v in self._turn_action_verbs[:-1])
+            or not is_browser(self.frontmost_app())
+            or self._late_hit(cmd) is not None
+            or SEND_TASK.search(task)
+            or COMMIT_TASK.search(task)
+        ):
+            return False
+        x, y = cmd.args["x"], cmd.args["y"]
+        for current in (table, self._newer_table()):
+            if current is None:
+                continue
+            if current.truncated or (current.app and not is_browser(current.app)):
+                return False
+            rows = list(current.elements.values())
+            if not _gate.floor_reference_click(task, rows, x, y, maps=True):
+                return False
+            for e in rows:
+                if _gate.reference_header_link(e, y) or _gate.map_tool(e):
+                    continue
+                if _floor_commit_like(e):
+                    return False
+        return True
 
     def _floor_w2_asks(self, cmd: Command) -> bool:
         """Under the floor profile, the blind-commit rule would ask about this
@@ -10335,6 +10701,26 @@ class Brain:
                 return Verdict("confirm", reason, v.risk, v.decision_ms, v.backend)
             chat = any(isinstance(a, str) and CHAT_APPS.search(a) for a in apps)
             browser = any(isinstance(a, str) and is_browser(a) for a in apps)
+            if getattr(self.gate, "profile", "") == GATE_FLOOR and self.gate.platform == "macos":
+                # A browser opened earlier can still be in _opened after the
+                # native Maps window took over. Only trust the current apps.
+                current = {a.casefold() for a in apps[:2] if a}
+                maps = {"maps", "com.apple.maps"}
+                if current and current <= maps and table and (not table.app or table.app.casefold() in maps):
+                    rows = list(table.elements.values())
+                    if any(e.get("layer") or e.get("dialog") or secure_field(e) for e in rows):
+                        return Verdict(
+                            "confirm",
+                            "unnamed click with a sheet or secure field in Maps",
+                            v.risk,
+                            v.decision_ms,
+                            v.backend,
+                            force=True,
+                        )
+                    if not table.truncated and not self._table_blind() and not _gate.floor_task(task):
+                        chat = browser = False
+                elif browser and not chat and typed_here and self._maps_click(cmd, task):
+                    return v
             if browser and not chat and getattr(self.gate, "profile", "") == GATE_FLOOR:
                 # Floor profile: in a browser, typing then a click no row names
                 # (a search result, a Maps directions field) asks only in a task
@@ -10353,6 +10739,7 @@ class Brain:
                     self._floor_send_page()
                     and not self._floor_player_click(cmd.args["x"], cmd.args["y"])
                     and not point_ok
+                    and not (not self.cfg.whole_screen and self._floor_reference_click(cmd))
                 )
             in_app = chat or browser
             if not (typed_here and (COMMIT_TASK.search(task) or in_app)):
@@ -10725,8 +11112,22 @@ class Brain:
         # The same launch again (app search, the same name, Return) opens the
         # search and one more window: the screen moves, but nothing new was done.
         launched = self._turn_launches
+        # The same text typed and sent with Return again, and the same window
+        # in front with the same title as after the last copy (public #3172):
+        # the submit reached nothing new (the address bar sent the page that
+        # was already open). The screen moves on each copy (the page loads
+        # again), so a changed screen is no sign of progress here. An
+        # installer's "y" and Return that brings its next question, or a new
+        # window or title, still counts as progress.
+        end_window = self._end_window()
+        resent = (
+            self._turn_entered
+            and end_window is not None
+            and end_window == self._prev_end_window
+            and self._same_text_typed()
+        )
         counted = acts == self._prev_actions and (
-            not moved or (self._prev_done and done) or drawn_only or self._retyped or launched
+            not moved or (self._prev_done and done) or drawn_only or self._retyped or launched or resent
         )
         if counted:
             self._repeat_streak += 1
@@ -10743,6 +11144,7 @@ class Brain:
             self._repeat_reworded = False
         self._prev_actions = list(acts)
         self._prev_typed_texts = list(self._turn_typed_texts)
+        self._prev_end_window = end_window
         self._prev_done = done
         if self._skipped_whole_turn(result):
             return True
@@ -10841,10 +11243,19 @@ class Brain:
     # The last read_controls left something out: what is not in it is unknown.
     controls_partial = False
 
+    def can_query_controls(self) -> bool:
+        """Whether an unanswered accessibility query can be retried."""
+        return False
+
     async def read_controls(self) -> list[dict] | None:
         """The controls of the app on screen, each with its current value,
         read through accessibility (setting_value). None: this client cannot
         read them, or did not answer."""
+        return None
+
+    async def find_named_controls(self, name: str, frame):
+        """Search past the 150-row element table cap for visible controls
+        matching `name` (`ax.query` with `name`). None when unsupported."""
         return None
 
     @staticmethod
@@ -11346,6 +11757,10 @@ class Brain:
             return 0.0
         if self._sent_with_typed_subject() is not None:
             return 0.0  # a send went out with typed text in a reply's subject: never an early done
+        if not stale and done_state.editor_save(self) == "":
+            table_proof.mark(self, True)
+            self._log("done_check_table", ok=True, by="editor_save")
+            return table_proof.PROOF_P
         # The act-or-wait questions ride along (same frame, same request, no
         # added wait): a page still loading or a sheet still opening holds
         # this turn's lines, which were planned on a frame that is not ready.
@@ -11490,16 +11905,31 @@ class Brain:
     async def _second_look(self, frame: Frame, text: str, parts: list, p: float, need: str, turn: int) -> float | None:
         """The early done's second, fresher frame (done_proof.second_frame_reason).
 
-        Waits SECOND_FRAME_S and asks step_done again on the newest frame. No
-        newer frame (nothing on screen changed): the first answer stands.
-        Otherwise the lower of the two answers counts."""
-        await asyncio.sleep(done_proof.SECOND_FRAME_S)
+        Wait up to SECOND_FRAME_S for a newer post-input frame, including
+        its capture metadata. Only an unchanged stream keeps the first
+        answer alone. Otherwise the lower of the two answers counts."""
+        wait_next = getattr(self.ring, "wait_next_after", None)
+        if wait_next is None:
+            fresh = await self.ring.wait_for(
+                lambda f: f.seq > frame.seq and self._shows_last_input(f), done_proof.SECOND_FRAME_S
+            )
+        else:
+            fresh = await wait_next(
+                frame.seq, self._last_dispatch_t or 0.0, done_proof.SECOND_FRAME_S, self._last_posted_client_t
+            )
         if self.killswitch.stopped or self._frames_held_now():
             return None
         later = self.ring.newest()
         if later is None or later.seq == frame.seq:
             self._log("early_done_second", turn=turn, reason=need, p=p, p2=None, same_frame=True)
             return p
+        if (
+            fresh is None
+            or later.seq < frame.seq
+            or not self._shows_last_input(later)
+            or not self._after_last_input(later)
+        ):
+            return None
         answers = await self._decide([dq.step_done(), *parts], text=text, images=[later])
         p2 = done_proof.lowest(answers) if answers else None
         self._log("early_done_second", turn=turn, reason=need, p=p, p2=p2, same_frame=False)
@@ -11709,6 +12139,9 @@ class Brain:
                 return 0.0
             else:
                 self._log("done_check_frame", after_input=False, seq=frame.seq)
+        if done_state.editor_save(self) == "":
+            self._log("done_check_table", ok=True, by="editor_save")
+            return table_proof.PROOF_P
         rec = table_proof.record_for(self)
         if (
             self.elements is not None
@@ -11859,7 +12292,13 @@ class Brain:
                 if under_lock is not None:
                     under_lock()
                 return await self._run(task)
-            except BaseException:
+            except BaseException as exc:
+                # The run log still ends with a run_done (public #3172: Ctrl+C
+                # or a cancel while a `[y/N]` prompt was open left
+                # `confirm_asked ok=false` as its last line). Logged first, so
+                # a second cancel during the let-go below cannot lose it.
+                # Nothing more is sent: the exception goes on as before.
+                self._log_run_ended(exc)
                 for w in self._watchers:
                     w.cancel()
                 self._watchers = []
@@ -11867,19 +12306,86 @@ class Brain:
                 self._release_held_input()
                 raise
 
+    def _log_run_ended(self, exc: BaseException) -> None:
+        """The run_done for a run that ended by an exception instead of a
+        result: "stopped" for Ctrl+C or a cancel (the user, or the session,
+        ended it), "error" for anything else. Never raises."""
+        try:
+            stopped = isinstance(exc, (KeyboardInterrupt, asyncio.CancelledError))
+            if stopped:
+                summary = (
+                    "Ctrl+C"
+                    if isinstance(exc, KeyboardInterrupt)
+                    else self.killswitch.reason or "cancelled (Ctrl+C, or the session ended the run)"
+                )
+                error = None
+            else:
+                summary, error = "run ended with an error", safe_error(exc)
+            for t in self.timings:
+                self._log("timing", **t.to_dict())
+            self._log(
+                "run_done",
+                status="stopped" if stopped else "error",
+                summary=summary,
+                turns=self._turn_no,
+                commands=len(self.timings),
+                error=error,
+            )
+        except Exception:
+            pass
+
     def acting(self):
         """The acting lock when this brain posts real input (not Dry-run or
         Guide); AgentActing when another run holds it."""
         return acting() if not self.cfg.dry_run and not self.cfg.guide else nullcontext()
 
+    def _clear_ax_anchor(self) -> None:
+        self._ax_anchor_lines = None
+        self._ax_anchor_turn = None
+        self._ax_anchor_window = None
+        self._ax_anchor_user = None
+        self._ax_anchor_assistant = None
+
+    def _ax_window_identity(self, table: ElementTable) -> tuple:
+        """App/window/frame key for AX-tree anchor stability; any change triggers
+        a fresh full-table anchor on the next turn."""
+        state = getattr(getattr(self.executor, "s", None), "state", None)
+        win_title = None
+        win_id = None
+        if isinstance(state, dict):
+            for key in ("window_title", "active_window", "frontmost_window"):
+                if isinstance(state.get(key), str):
+                    win_title = state[key]
+                    break
+            if isinstance(state.get("window_id"), (int, str)):
+                win_id = state["window_id"]
+        elif self.front_app is not None and hasattr(self.front_app, "front_window"):
+            try:
+                win_id = self.front_app.front_window()
+            except Exception:
+                win_id = None
+        return (
+            self.task,
+            table.app,
+            self.frontmost_app(),
+            self._plan_app,
+            win_title,
+            win_id,
+            table.width,
+            table.height,
+            self.space,
+        )
+
     async def _run(self, task: str) -> RunResult:
         self.task = task
+        self._clear_ax_anchor()
         self._input_seq = self._input_client_t = None
         # Marks of words joined after a pause (add_utterance) belong to one
         # task: a new one keeps only those made for its own request, which
         # hands-free listening reports just before the task starts.
         self._joined_marks = [m for m in getattr(self, "_joined_marks", None) or [] if m[0].strip() == task.strip()]
         self._commits_allowed = set()
+        self._confirmation_refused = False
         table_proof.new_run(self)
         self._said0 = len(self.said)  # this run's say and answer lines start here
         self._setting_task: bool | None = None  # setting_value: asked once per run
@@ -12020,7 +12526,7 @@ class Brain:
                 )
             self._same_line, self._same_count, self._same_changes, self._same_skipped = None, 0, None, []
             self._repeat_tail = None
-            self._turn_typed = self._turn_submits = self._turn_launches = False
+            self._turn_typed = self._turn_submits = self._turn_entered = self._turn_launches = False
             self._turn_typed_texts = []
             self._turn_focus_mover = None
             self._clicked_full_field = self._click_type_noted = False
@@ -12057,7 +12563,12 @@ class Brain:
                     await asyncio.gather(turn_task, return_exceptions=True)
                     raise
                 done = self.task == checked_task and p is not None and p >= self.cfg.early_done_threshold
-                if done and not self.killswitch.stopped and (why := await setting_value.unconfirmed(self)):
+                controls: list[dict] = []
+                if (
+                    done
+                    and not self.killswitch.stopped
+                    and (why := await setting_value.unconfirmed(self, observed=controls))
+                ):
                     # A setting task whose control does not read as asked: the
                     # turn already planned runs instead (setting_value).
                     done = False
@@ -12129,16 +12640,17 @@ class Brain:
                     self.print(f"early done refused: {why}")
                     self._log("early_done_refused", turn=turn, p=p, reason=why)
                     self.feedback.append(NOT_FOUND_FEEDBACK)
-                if done and not self.killswitch.stopped and (why := self._stepdone_guard()):
-                    # step_done alone said done on a wipe the task does not
-                    # ask for (editor-009), or on a move into a folder that no
-                    # line ran (real-014): the planned turn runs.
+                if done and not self.killswitch.stopped and (why := self._stepdone_guard(controls)):
+                    # Let the held planner turn run and check the result.
                     done = False
                     self.print(f"early done refused: {why}")
                     self._log("early_done_refused", turn=turn, p=p, reason=why)
-                    self.feedback.append(
-                        SELECT_ALL_WIPE_FEEDBACK if why == SELECT_ALL_WIPE else MOVE_NEVER_RAN_FEEDBACK
-                    )
+                    if why in (SELECT_ALL_WIPE, MOVE_NEVER_RAN):
+                        self.feedback.append(
+                            SELECT_ALL_WIPE_FEEDBACK if why == SELECT_ALL_WIPE else MOVE_NEVER_RAN_FEEDBACK
+                        )
+                    else:
+                        self.feedback.append(f"{why}. Check the current state before repeating the action.")
                 if (
                     done
                     and not self.killswitch.stopped
@@ -12271,6 +12783,11 @@ class Brain:
                 break
             reread = blip_retried = False
             result.commands += n
+            if self._confirmation_refused and not self.killswitch.stopped:
+                # A recoverable dispatch error or replan must not turn a
+                # refusal into either a planner done or another acting turn.
+                result.status, result.summary = "stopped", "The requested action was not confirmed."
+                break
             if self.killswitch.stopped:  # also when a line stopped it after the stream ended
                 result.status, result.summary = "stopped", self.killswitch.reason or "stopped"
                 break
@@ -12636,7 +13153,9 @@ class Brain:
                     self.feedback.append(done_recheck.FEEDBACK.format(why=why))
                     self._done_summary = None
                     continue
-                if not self.killswitch.stopped and (why := done_state.unconfirmed(self)):
+                if not self.killswitch.stopped and (
+                    why := done_state.switch_result(self) or done_state.unconfirmed(self)
+                ):
                     # The table read after the last input shows another state
                     # than the task names (done_state), whatever step_done said.
                     self._done_state_refusals += 1

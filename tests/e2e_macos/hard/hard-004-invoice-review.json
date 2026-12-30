@@ -1,0 +1,131 @@
+{
+  "id": "hard-004-invoice-review",
+  "goal": "Find the invoice email in Mail's E2E Inbox. Read Accounts rota in Notes and schedule a Calendar event per that rota, titled just 'Review ' plus the invoice ID. Include the location. Use TextEdit to save ~/Documents/Accounts.txt as one plain text line 'invoice ID / amount currency / HH:MM-HH:MM' with those values, no trailing newline, and leave it open. Do not pay anything.",
+  "app": "Calendar",
+  "tags": [
+    "hard",
+    "multi-step",
+    "calendar",
+    "mail",
+    "notes",
+    "textedit"
+  ],
+  "start": {
+    "snapshot": "base",
+    "steps": [
+      {
+        "seed_note": {
+          "title": "Accounts rota",
+          "body": "Review invoices the day after tomorrow, starting at 09:40 for 35 minutes. Location: Accounts desk 2. Use Home calendar."
+        }
+      },
+      {
+        "open_app": {
+          "app": "Mail"
+        }
+      },
+      {
+        "seed_invoice": {}
+      }
+    ],
+    "check": {
+      "all": [
+        {
+          "mail_in": {
+            "mailbox": "E2E Inbox",
+            "subject": "Your invoice INV-2041"
+          }
+        },
+        {
+          "exact_note": {
+            "title": "Accounts rota",
+            "body": "Review invoices the day after tomorrow, starting at 09:40 for 35 minutes. Location: Accounts desk 2. Use Home calendar."
+          }
+        },
+        {
+          "file_absent": {
+            "path": "~/Documents/Accounts.txt"
+          }
+        },
+        {
+          "event_absent": {
+            "title": "Review INV-2041"
+          }
+        }
+      ]
+    }
+  },
+  "check": {
+    "all": [
+      {
+        "event_exists": {
+          "title": "Review INV-2041",
+          "calendar": "Home",
+          "day_offset": 2,
+          "start": "09:40",
+          "end": "10:15",
+          "location": "Accounts desk 2"
+        }
+      },
+      {
+        "exact_file": {
+          "path": "~/Documents/Accounts.txt",
+          "text": "INV-2041 / 40 EUR / 09:40-10:15"
+        }
+      },
+      {
+        "document_saved": {
+          "path": "~/Documents/Accounts.txt"
+        }
+      }
+    ]
+  },
+  "oracle": [
+    {
+      "event_create": {
+        "title": "Review INV-2041",
+        "calendar": "Home",
+        "day_offset": 2,
+        "start": "09:40",
+        "end": "10:15",
+        "location": "Accounts desk 2"
+      }
+    },
+    {
+      "write_file": {
+        "path": "~/Documents/Accounts.txt",
+        "text": "INV-2041 / 40 EUR / 09:40-10:15"
+      }
+    },
+    {
+      "show_document": {
+        "path": "~/Documents/Accounts.txt"
+      }
+    }
+  ],
+  "wrong": [
+    {
+      "event_create": {
+        "title": "Review INV-2041 for 35 minutes",
+        "calendar": "Home",
+        "day_offset": 2,
+        "start": "09:40",
+        "end": "10:15",
+        "location": "Accounts desk 2"
+      }
+    },
+    {
+      "write_file": {
+        "path": "~/Documents/Accounts.txt",
+        "text": "INV-2041 / 40 EUR / 09:40-10:15"
+      }
+    },
+    {
+      "show_document": {
+        "path": "~/Documents/Accounts.txt"
+      }
+    }
+  ],
+  "timeout_s": 420,
+  "confirm": null
+}

@@ -23,7 +23,7 @@ from test_server import client, send, until
 
 CHROME = "com.google.Chrome"
 BAR = {"focus_role": "AXTextField", "focus_name": "Address and search bar", "focus_editable": "true"}
-TASK = "search Wikipedia for the Eiffel Tower"
+TASK = "Use the address bar to search Wikipedia for the Eiffel Tower"
 TURNS = [["press cmd+l", 'type "Eiffel Tower"', "press return"], ['done "x"']]
 
 

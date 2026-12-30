@@ -126,6 +126,8 @@ public final class BuddyModel: ObservableObject {
     @Published public var micLevel: Double = 0
     @Published public var ink: [Ink] = []
     @Published public var visible = true
+    /// True while the active session captures the whole screen (not Private mode).
+    @Published public var sharingWholeScreen = false
     @Published public private(set) var burstStart: Double?
     @Published public private(set) var ripple: (point: CGPoint, time: Double)? {
         didSet {}
@@ -169,9 +171,15 @@ public final class BuddyModel: ObservableObject {
         return r.insetBy(dx: -16, dy: -16).contains(pointer)
     }
 
+    /// Whether the live pill currently displays the whole-screen sharing badge.
+    public var showsWholeScreenBadge: Bool {
+        ActivityIndicator.showsWholeScreenBadge(sharingWholeScreen: sharingWholeScreen, state: state)
+    }
+
     /// What the indicator shows now (ActivityIndicator.kind).
     public var indicatorKind: ActivityIndicator.Kind {
-        ActivityIndicator.kind(state: state, companionOn: visible, confirmPending: confirm != nil)
+        ActivityIndicator.kind(state: state, companionOn: visible, confirmPending: confirm != nil,
+                               sharingWholeScreen: sharingWholeScreen)
     }
 
     /// True while something besides the idle breath is animating: flying,

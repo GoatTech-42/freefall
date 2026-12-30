@@ -82,6 +82,18 @@ import Testing
         #expect(CompanionNotice.reconnected.short == "Back online")
     }
 
+    /// Public #3540: "Back online" keeps why the connection dropped, and only that.
+    @Test func backOnlineKeepsTheDropReason() {
+        let n = CompanionNotice.backOnline(after: "closed by the brain (1011): keepalive ping timeout")
+        #expect(n.short == "Back online")
+        #expect(n.full == "Freefall is connected to the brain again (it dropped: closed by the brain (1011): keepalive ping timeout)."
+            + " A task that was running when the connection dropped was stopped; ask again to run it.")
+        #expect(CompanionNotice.backOnline(after: "  ").full == CompanionNotice.reconnected.full)
+        #expect(!CompanionNotice.reconnected.full.contains("dropped:"))
+        let long = CompanionNotice.backOnline(after: "line one\nline two " + String(repeating: "x ", count: 200))
+        #expect(!long.full.contains("\n") && long.full.contains("line one line two"))
+    }
+
     /// #1237: the label says which setting keeps Live off, whole, for every model.
     @Test func liveRefusedFitsTheLabelForEveryCause() {
         for model in LocalSpeechModel.all.map(Optional.some) + [nil] {

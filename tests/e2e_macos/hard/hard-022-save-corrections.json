@@ -1,0 +1,75 @@
+{
+  "id": "hard-022-save-corrections",
+  "goal": "Correct the code in Handover.txt from R16 to R61 and change the status to signed off without editing the owner line. Save the original in place in TextEdit. Keep it open with all dialogs closed.",
+  "app": "TextEdit",
+  "tags": [
+    "hard",
+    "multi-step",
+    "textedit",
+    "navigation"
+  ],
+  "start": {
+    "snapshot": "base",
+    "steps": [
+      {
+        "write_file": {
+          "path": "~/Documents/Handover.txt",
+          "text": "Owner: Luis\nCode: R16\nStatus: awaiting signoff"
+        }
+      },
+      {
+        "show_document": {
+          "path": "~/Documents/Handover.txt"
+        }
+      }
+    ],
+    "check": {
+      "all": [
+        {
+          "exact_file": {
+            "path": "~/Documents/Handover.txt",
+            "text": "Owner: Luis\nCode: R16\nStatus: awaiting signoff"
+          }
+        },
+        {
+          "document_saved": {
+            "path": "~/Documents/Handover.txt"
+          }
+        }
+      ]
+    }
+  },
+  "check": {
+    "all": [
+      {
+        "exact_file": {
+          "path": "~/Documents/Handover.txt",
+          "text": "Owner: Luis\nCode: R61\nStatus: signed off"
+        }
+      },
+      {
+        "document_saved": {
+          "path": "~/Documents/Handover.txt"
+        }
+      }
+    ]
+  },
+  "oracle": [
+    {
+      "save_document": {
+        "path": "~/Documents/Handover.txt",
+        "text": "Owner: Luis\nCode: R61\nStatus: signed off"
+      }
+    }
+  ],
+  "wrong": [
+    {
+      "save_document": {
+        "path": "~/Documents/Handover.txt",
+        "text": "Owner: Luis\nCode: R61\nStatus: awaiting signoff"
+      }
+    }
+  ],
+  "timeout_s": 420,
+  "confirm": null
+}

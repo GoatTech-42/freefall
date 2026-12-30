@@ -1,0 +1,89 @@
+{
+  "id": "hard-021-pin-amendment",
+  "goal": "Search for claim CR-174. Open the amendment, pin it and close the details dialog. Leave the results visible with the amendment pinned.",
+  "app": "Safari",
+  "tags": [
+    "hard",
+    "multi-step",
+    "safari",
+    "navigation"
+  ],
+  "start": {
+    "snapshot": "base",
+    "steps": [
+      {
+        "remove": {
+          "path": "~/E2E/site-marks/hard-search"
+        }
+      },
+      {
+        "desk_open": {
+          "view": "search"
+        }
+      }
+    ],
+    "check": {
+      "all": [
+        {
+          "web_probe": {
+            "app": "Safari",
+            "probe": "desk.search",
+            "equals": "false"
+          }
+        },
+        {
+          "file_absent": {
+            "path": "~/E2E/site-marks/hard-search"
+          }
+        }
+      ]
+    }
+  },
+  "check": {
+    "all": [
+      {
+        "web_probe": {
+          "app": "Safari",
+          "probe": "desk.search",
+          "equals": "true"
+        }
+      },
+      {
+        "file_absent": {
+          "path": "~/E2E/site-marks/hard-search"
+        }
+      }
+    ]
+  },
+  "oracle": [
+    {
+      "desk_action": {
+        "action": "lookup"
+      }
+    },
+    {
+      "desk_action": {
+        "action": "pin"
+      }
+    },
+    {
+      "desk_action": {
+        "action": "close"
+      }
+    }
+  ],
+  "wrong": [
+    {
+      "desk_action": {
+        "action": "lookup"
+      }
+    },
+    {
+      "desk_action": {
+        "action": "pin"
+      }
+    }
+  ],
+  "timeout_s": 300,
+  "confirm": null
+}

@@ -5,22 +5,23 @@ import Testing
 @Suite struct DisclosureTests {
     @Test func firstRunTextNamesTheProvider() {
         #expect(Disclosure.firstRun(recipients: ["OpenAI"])
-            == "Freefall sends your screen, plus the text and controls of the app you ask Freefall to use, even when another window covers it, and your voice, to OpenAI, while it is running.")
+            == "Freefall sees your whole screen — not just one page or window — and sends screenshots to OpenAI so it can work across apps. It also sends the text and controls of the app you ask Freefall to use, even when another window covers it, and your voice, while it is running.")
         #expect(Disclosure.firstRun(recipients: ["OpenRouter", "Google", "OpenAI"])
-            == "Freefall sends your screen, plus the text and controls of the app you ask Freefall to use, even when another window covers it, and your voice, to OpenRouter, Google and OpenAI, while it is running.")
+            == "Freefall sees your whole screen — not just one page or window — and sends screenshots to OpenRouter, Google and OpenAI so it can work across apps. It also sends the text and controls of the app you ask Freefall to use, even when another window covers it, and your voice, while it is running.")
         #expect(Disclosure.firstRun(recipients: []).contains("on this Mac only"))
+        #expect(Disclosure.firstRun(recipients: []).contains("whole screen — not just one page or window"))
     }
 
     @Test func voiceThatStaysOnTheMacIsNotListedAsSent() {
         #expect(Disclosure.firstRun(recipients: ["OpenAI"], voiceLocal: true)
-            == "Freefall sends your screen, plus the text and controls of the app you ask Freefall to use, even when another window covers it, to OpenAI, while it is running. Your voice stays on this Mac.")
+            == "Freefall sees your whole screen — not just one page or window — and sends screenshots to OpenAI so it can work across apps. It also sends the text and controls of the app you ask Freefall to use, even when another window covers it, while it is running. Your voice stays on this Mac.")
         // Live is refused while voice stays local, so its company is not a recipient.
         #expect(Disclosure.recipients(provider: "Anthropic", liveProvider: "gemini-live:gemini-4-live", openAIKey: true, voiceLocal: true)
             == ["Anthropic", "OpenAI"])
         #expect(Disclosure.recipients(provider: "Anthropic", liveProvider: "gemini-live:gemini-4-live", openAIKey: true)
             == ["Anthropic", "Google", "OpenAI"])
         #expect(Disclosure.indicator(capture: .screen, targetApp: nil, recipients: ["OpenAI"], voiceLocal: true)
-            == "Sending your screen and app text to OpenAI; your voice stays on this Mac")
+            == "Freefall is sharing your whole screen and app text with OpenAI; your voice stays on this Mac")
         #expect(Disclosure.indicator(capture: .app, targetApp: "Safari", recipients: ["OpenAI"], active: false, voiceLocal: true)
             == "Private: Safari only, shared with OpenAI when you ask; your voice stays on this Mac")
         #expect(!Disclosure.indicator(capture: .screen, targetApp: nil, recipients: ["OpenAI"], voiceLocal: true).contains("voice and"))
@@ -45,22 +46,24 @@ import Testing
         let cloud = Disclosure.recipients(provider: "Anthropic", liveProvider: "gemini-live:x", openAIKey: false)
         #expect(!consent.covers(cloud) && consent.unaccepted(cloud) == ["Google"])
         // The setup-level first run passes it through.
+        let anthropicDefault = BrainLaunch.provider(named: "Anthropic").defaultModel
         #expect(Disclosure.firstRun(provider: "Anthropic", model: nil, liveProvider: "gemini-live:x", liveOn: true,
                                     openAIKey: false, voiceLocal: true)
-            == "Freefall sends your screen, plus the text and controls of the app you ask Freefall to use, even when another window covers it, to Anthropic, while it is running. Your voice stays on this Mac.")
+            == "Freefall sees your whole screen — not just one page or window — and sends screenshots to Anthropic (\(anthropicDefault)) so it can work across apps. It also sends the text and controls of the app you ask Freefall to use, even when another window covers it, while it is running. Your voice stays on this Mac.")
         #expect(Disclosure.firstRun(provider: "Anthropic", model: nil, liveProvider: "gemini-live:x", liveOn: true, openAIKey: false)
-            .contains("to Anthropic and Google"))
+            .contains("to Anthropic (\(anthropicDefault)) and Google"))
     }
 
     @Test func localVoiceAndMemoryBothShow() {
         let both = Disclosure.firstRun(recipients: ["OpenAI"], voiceLocal: true, memoryOn: true)
-        #expect(both == "Freefall sends your screen, plus the text and controls of the app you ask Freefall to use, even when another window covers it, to OpenAI, while it is running. Your voice stays on this Mac. "
+        #expect(both == "Freefall sees your whole screen — not just one page or window — and sends screenshots to OpenAI so it can work across apps. It also sends the text and controls of the app you ask Freefall to use, even when another window covers it, while it is running. Your voice stays on this Mac. "
             + Disclosure.memorySent)
         #expect(!both.contains("your voice and"))
         // The setup-level overload passes both through.
+        let anthropicDefault = BrainLaunch.provider(named: "Anthropic").defaultModel
         #expect(Disclosure.firstRun(provider: "Anthropic", model: nil, liveProvider: "gemini-live:x", liveOn: true,
                                     openAIKey: false, voiceLocal: true, memoryOn: true)
-            == "Freefall sends your screen, plus the text and controls of the app you ask Freefall to use, even when another window covers it, to Anthropic, while it is running. Your voice stays on this Mac. "
+            == "Freefall sees your whole screen — not just one page or window — and sends screenshots to Anthropic (\(anthropicDefault)) so it can work across apps. It also sends the text and controls of the app you ask Freefall to use, even when another window covers it, while it is running. Your voice stays on this Mac. "
             + Disclosure.memorySent)
     }
 
@@ -97,12 +100,13 @@ import Testing
                                               liveOn: false, openAIKey: false)
         #expect(!demoLiveOff.contains("Google") && demoLiveOff.contains("on this Mac only"))
         #expect(Disclosure.firstRun(provider: "Demo", model: "demo", liveProvider: "gemini-live:gemini-4-live",
-                                    liveOn: true, openAIKey: false).contains("to Google,"))
+                                    liveOn: true, openAIKey: false).contains("to Google so it can work across apps"))
         #expect(Disclosure.firstRun(provider: "OpenAI", model: "gpt-6-luna", liveProvider: "gemini-live:gemini-4-live",
                                     liveOn: false, openAIKey: true)
-            == "Freefall sends your screen, plus the text and controls of the app you ask Freefall to use, even when another window covers it, and your voice, to OpenAI, while it is running.")
+            == "Freefall sees your whole screen — not just one page or window — and sends screenshots to OpenAI (gpt-6-luna) so it can work across apps. It also sends the text and controls of the app you ask Freefall to use, even when another window covers it, and your voice, while it is running.")
+        let anthropicDefault = BrainLaunch.provider(named: "Anthropic").defaultModel
         #expect(Disclosure.firstRun(provider: "Anthropic", model: nil, liveProvider: "gemini-live:gemini-4-live",
-                                    liveOn: true, openAIKey: false).contains("to Anthropic and Google,"))
+                                    liveOn: true, openAIKey: false).contains("to Anthropic (\(anthropicDefault)) and Google"))
     }
 
     /// The ChatGPT plan sends screenshots to OpenAI through the Codex CLI, with
@@ -110,12 +114,13 @@ import Testing
     @Test func chatGPTPlanNamesOpenAIWithoutAKey() {
         #expect(Disclosure.company(vendor: "chatgpt") == "OpenAI" && Disclosure.company(vendor: "codex") == "OpenAI")
         #expect(Disclosure.recipients(provider: ChatGPTPlan.providerName, liveProvider: nil, openAIKey: false) == ["OpenAI"])
+        let chatGPTDefault = BrainLaunch.provider(named: ChatGPTPlan.providerName).defaultModel
         let text = Disclosure.firstRun(provider: ChatGPTPlan.providerName, model: nil, liveProvider: "gemini-live:gemini-4-live",
                                        liveOn: false, openAIKey: false)
-        #expect(text == "Freefall sends your screen, plus the text and controls of the app you ask Freefall to use, even when another window covers it, and your voice, to OpenAI, while it is running.")
+        #expect(text == "Freefall sees your whole screen — not just one page or window — and sends screenshots to OpenAI (\(chatGPTDefault)) so it can work across apps. It also sends the text and controls of the app you ask Freefall to use, even when another window covers it, and your voice, while it is running.")
         #expect(Disclosure.menuBarTitle(capture: .screen, targetApp: nil,
                                         recipients: Disclosure.recipients(provider: ChatGPTPlan.providerName, liveProvider: nil,
-                                                                          openAIKey: false)) == "Screen → OpenAI")
+                                                                          openAIKey: false)) == "Whole screen → OpenAI")
     }
 
     /// Picking DeepSeek (planner, and push to talk when no OpenAI key is
@@ -193,7 +198,7 @@ import Testing
         let remote = Disclosure.recipients(provider: "Local", liveProvider: nil, openAIKey: false,
                                            localBaseURL: "https://gpu-box.example.net/v1")
         #expect(remote == ["the Ollama server at gpu-box.example.net"])
-        #expect(Disclosure.firstRun(recipients: remote).contains("to the Ollama server at gpu-box.example.net,"))
+        #expect(Disclosure.firstRun(recipients: remote).contains("to the Ollama server at gpu-box.example.net so it can work across apps"))
         #expect(!Disclosure.firstRun(recipients: remote).contains("this Mac"))
         #expect(Disclosure.recipients(provider: "Local", liveProvider: nil, openAIKey: false,
                                       localBaseURL: "http://192.168.1.20:11434/v1") == ["the Ollama server at 192.168.1.20"])
@@ -254,7 +259,7 @@ import Testing
         #expect(Disclosure.plannerName(provider: "OpenAI", model: "gpt-6-luna") == "OpenAI")
         #expect(Disclosure.plannerName(provider: "Local", model: "qwen/qwen2.5vl") == nil)  // stays on the Mac
         #expect(Disclosure.firstRun(recipients: ["OpenRouter (Google model)", "OpenAI"])
-            == "Freefall sends your screen, plus the text and controls of the app you ask Freefall to use, even when another window covers it, and your voice, to OpenRouter (Google model) and OpenAI, while it is running.")
+            == "Freefall sees your whole screen — not just one page or window — and sends screenshots to OpenRouter (Google model) and OpenAI so it can work across apps. It also sends the text and controls of the app you ask Freefall to use, even when another window covers it, and your voice, while it is running.")
     }
 
     /// Idle: frames stay with the brain on this Mac until you ask.
@@ -272,12 +277,12 @@ import Testing
 
     @Test func indicatorSaysWhatAndToWhom() {
         #expect(Disclosure.indicator(capture: .screen, targetApp: nil, recipients: ["OpenAI"])
-            == "Sending your screen, voice and app text to OpenAI")
+            == "Freefall is sharing your whole screen, voice and app text with OpenAI")
         #expect(Disclosure.indicator(capture: .app, targetApp: "Safari", recipients: ["OpenAI", "Google"])
             == "Private: sending only Safari to OpenAI and Google")
         #expect(Disclosure.indicator(capture: .app, targetApp: nil, recipients: ["OpenAI"]).contains("pick an app"))
-        #expect(Disclosure.indicator(capture: .screen, targetApp: nil, recipients: []) == "Your screen, voice and app text stay on this Mac")
-        #expect(Disclosure.menuBarTitle(capture: .screen, targetApp: nil, recipients: ["OpenAI", "Google"]) == "Screen → OpenAI, Google")
+        #expect(Disclosure.indicator(capture: .screen, targetApp: nil, recipients: []) == "Your whole screen, voice and app text stay on this Mac")
+        #expect(Disclosure.menuBarTitle(capture: .screen, targetApp: nil, recipients: ["OpenAI", "Google"]) == "Whole screen → OpenAI, Google")
         #expect(Disclosure.menuBarTitle(capture: .app, targetApp: "Safari", recipients: ["OpenAI"]) == "Safari → OpenAI")
     }
 
@@ -449,8 +454,9 @@ import Testing
                                       decider: "gemini-decision:gemini-decision-2") == ["Anthropic", "Google"])
         #expect(Disclosure.recipients(provider: "Gemini", liveProvider: nil, openAIKey: true, decider: "gemini-decision")
             == ["Google", "OpenAI"])
+        let anthropicDefault = BrainLaunch.provider(named: "Anthropic").defaultModel
         #expect(Disclosure.firstRun(provider: "Anthropic", model: nil, liveProvider: "gemini-live:gemini-4-live", liveOn: false,
-                                    openAIKey: false, decider: "gemini-decision").contains("to Anthropic and Google"))
+                                    openAIKey: false, decider: "gemini-decision").contains("to Anthropic (\(anthropicDefault)) and Google"))
         #expect(Disclosure.deciderCompany("structured:gemini:gemini-3.1-flash-lite") == "Google")
         #expect(Disclosure.deciderCompany("gemini:gemini-decision-2") == "Google")
         #expect(Disclosure.deciderCompany("jev") == "TypeSafe")
@@ -485,8 +491,9 @@ import Testing
         #expect(Disclosure.recipients(provider: "OpenRouter", liveProvider: nil, openAIKey: false,
                                       brainSpecs: ["split:liquid:d1.3-ultra|mystery:m1"]) == ["OpenRouter", "Liquid AI", "mystery"])
         // The disclosure text names every recipient.
+        let openRouterDefault = BrainLaunch.provider(named: "OpenRouter").defaultModel
         #expect(Disclosure.firstRun(provider: "OpenRouter", model: nil, liveProvider: "gemini-live:gemini-4-live", liveOn: false,
-                                    openAIKey: false, decider: split).contains("to OpenRouter and Liquid AI"))
+                                    openAIKey: false, decider: split).contains("to OpenRouter (\(openRouterDefault)) and Liquid AI"))
         // Never a made-up "split" company: the session start waits on these names.
         #expect(!Disclosure.recipients(provider: "OpenRouter", liveProvider: nil, openAIKey: false, brainSpecs: [split])
             .contains("split"))
@@ -550,5 +557,20 @@ import Testing
         #expect(Disclosure.privateModeHint.contains("Full screen is shared by default"))
         #expect(Disclosure.privateModeHint.contains("live menu-bar indicator"))
         #expect(Disclosure.privateModeHint.contains("Private mode (opt-in)"))
+        #expect(Disclosure.privateModeHint.contains("multi-app tasks need full screen"))
+    }
+
+    @Test func wholeScreenAwarenessAndKeepGoingButtonsAreExplicit() {
+        let routed = Disclosure.firstRun(provider: "OpenRouter", model: "openai/gpt-6.1-terra",
+                                         liveProvider: "gemini-live:gemini-4-live", liveOn: false, openAIKey: false)
+        #expect(routed.contains("Freefall sees your whole screen — not just one page or window —"))
+        #expect(routed.contains("OpenRouter (OpenAI model, openai/gpt-6.1-terra)"))
+        #expect(routed.contains("so it can work across apps"))
+        #expect(Disclosure.confirmButtonTitle(capture: .screen) == "Share whole screen & keep going")
+        #expect(Disclosure.confirmButtonTitle(capture: .app) == "Share this app & keep going")
+        #expect(Disclosure.switchModeButtonTitle(capture: .screen) == "Use Private mode (one app only)")
+        #expect(Disclosure.switchModeButtonTitle(capture: .app) == "Share whole screen instead")
+        #expect(Disclosure.privateModeMultiAppNote.contains("one app only"))
+        #expect(Disclosure.privateModeMultiAppNote.contains("multi-app tasks need whole screen"))
     }
 }

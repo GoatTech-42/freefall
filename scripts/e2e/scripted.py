@@ -63,6 +63,23 @@ def lines_for(steps: list[dict], case_id: str = "") -> list[str]:
     finished = False
     for step in steps:
         name, p = vocab.split(step, "step")
+        if case_id.startswith("hard-"):
+            # Don't replay a completed move on a second turn if the brain
+            # requests another observation. Record real save keys for the
+            # brain's save check, even when the file edit itself is simulated.
+            if cur:
+                replies.append("\n".join(cur + ["wait 100"]))
+                cur = []
+            if name in ("write_file", "save_document"):
+                replies.append('open "TextEdit"\nwait 100')
+                cur.extend([f"type {_quote(encode(step))}", "press cmd+s"])
+                continue
+            if name == "move" and p["src"].rpartition("/")[0] == p["dst"].rpartition("/")[0]:
+                from . import keys
+
+                lines, _ = keys.step_lines({}, step)
+                replies.extend(keys._turns(lines))
+                continue
         if name == "open_app":
             cur.append(f"open {_quote(vocab.app_name(p['app']))}")
         elif name == "open_url" and p["url"].startswith(vocab.SETTINGS_URL):
@@ -105,6 +122,9 @@ def lines_for(steps: list[dict], case_id: str = "") -> list[str]:
             return replies
         else:
             cur.append(f"type {_quote(encode(step))}")
+    if not finished and cur and case_id.startswith("hard-"):
+        replies.append("\n".join(cur + ["wait 100"]))
+        cur = []
     if not finished:
         cur.append('done "done"')
     replies.append("\n".join(cur))

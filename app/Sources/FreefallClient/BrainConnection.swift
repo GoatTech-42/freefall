@@ -50,11 +50,13 @@ public final class BrainConnection: NSObject, URLSessionWebSocketDelegate {
     }
 
     func receive() {
-        task?.receive { [weak self] result in
+        guard let t = task else { return }
+        t.receive { [weak self] result in
             guard let self else { return }
             switch result {
             case .failure(let e):
-                self.closed(e.localizedDescription)
+                // This usually comes before didCloseWith: keep the close code (public #3540).
+                self.closed(Self.dropReason(code: t.closeCode, reason: t.closeReason, error: e.localizedDescription))
             case .success(let msg):
                 if case .string(let s) = msg, let env = try? Envelope.decode(s) {
                     DispatchQueue.main.async { self.onEvent?(env) }
@@ -81,7 +83,21 @@ public final class BrainConnection: NSObject, URLSessionWebSocketDelegate {
     public func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask,
                            didCloseWith closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?)
     {
-        let r = reason.map { String(decoding: $0, as: UTF8.self) } ?? ""
-        closed("closed (\(closeCode.rawValue))\(r.isEmpty ? "" : ": " + r)")
+        closed(Self.dropReason(code: closeCode, reason: reason, error: nil))
+    }
+
+    /// Why the socket went, for the notices (public #3540): the brain's close
+    /// code and reason when it sent a close frame, else the error and that no
+    /// close frame came. Only those: the reason is the brain's close text, on
+    /// one line, at most 123 characters (a close frame's limit).
+    static func dropReason(code: URLSessionWebSocketTask.CloseCode, reason: Data?, error: String?) -> String {
+        guard code != .invalid else {
+            let e = error?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return (e.isEmpty ? "the connection dropped" : e) + " (no close frame)"
+        }
+        let text = reason.map { String(decoding: $0, as: UTF8.self) } ?? ""
+        let line = String(text.split(whereSeparator: \.isNewline).joined(separator: " ").prefix(123))
+            .trimmingCharacters(in: .whitespaces)
+        return "closed by the brain (\(code.rawValue))" + (line.isEmpty ? "" : ": " + line)
     }
 }

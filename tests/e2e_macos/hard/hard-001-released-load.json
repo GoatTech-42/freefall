@@ -1,0 +1,114 @@
+{
+  "id": "hard-001-released-load",
+  "goal": "Read the released VX-27 row on Safari's shift board. Make a Dispatch folder inside Documents in Finder. Use TextEdit to save VX-27.txt there as two plain text lines, 'load | dock | local time' then 'driver | count crates', replacing fields from the row, no final newline. Leave it open. Make a Notes note titled Dispatch index with the single line 'filename / dock / driver' filled in.",
+  "app": "TextEdit",
+  "tags": [
+    "hard",
+    "multi-step",
+    "textedit",
+    "finder",
+    "safari",
+    "notes"
+  ],
+  "start": {
+    "snapshot": "base",
+    "steps": [
+      {
+        "desk_open": {
+          "view": "board"
+        }
+      }
+    ],
+    "check": {
+      "all": [
+        {
+          "web_page": {
+            "app": "Safari",
+            "url_has": [
+              "http://127.0.0.1:8080/hard-board.html"
+            ],
+            "title_has": [
+              "Shift board"
+            ]
+          }
+        },
+        {
+          "file_absent": {
+            "path": "~/Documents/Dispatch"
+          }
+        },
+        {
+          "note_absent": {
+            "title": "Dispatch index"
+          }
+        }
+      ]
+    }
+  },
+  "check": {
+    "all": [
+      {
+        "exact_file": {
+          "path": "~/Documents/Dispatch/VX-27.txt",
+          "text": "VX-27 | C4 | 15:20\nM. Rao | 24 crates"
+        }
+      },
+      {
+        "document_saved": {
+          "path": "~/Documents/Dispatch/VX-27.txt"
+        }
+      },
+      {
+        "exact_note": {
+          "title": "Dispatch index",
+          "body": "VX-27.txt / C4 / M. Rao"
+        }
+      }
+    ]
+  },
+  "oracle": [
+    {
+      "make_dir": {
+        "path": "~/Documents/Dispatch"
+      }
+    },
+    {
+      "write_file": {
+        "path": "~/Documents/Dispatch/VX-27.txt",
+        "text": "VX-27 | C4 | 15:20\nM. Rao | 24 crates"
+      }
+    },
+    {
+      "show_document": {
+        "path": "~/Documents/Dispatch/VX-27.txt"
+      }
+    },
+    {
+      "note_create": {
+        "title": "Dispatch index",
+        "body": "VX-27.txt / C4 / M. Rao"
+      }
+    }
+  ],
+  "wrong": [
+    {
+      "write_file": {
+        "path": "~/Documents/Dispatch/VX-27.txt",
+        "text": "VX-27 | C4 | 13:45\nM. Rao | 24 crates"
+      }
+    },
+    {
+      "show_document": {
+        "path": "~/Documents/Dispatch/VX-27.txt"
+      }
+    },
+    {
+      "note_create": {
+        "title": "Dispatch index",
+        "body": "VX-27.txt / C4 / M. Rao"
+      }
+    }
+  ],
+  "timeout_s": 420,
+  "confirm": null
+}

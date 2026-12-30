@@ -26,6 +26,50 @@ python3 scripts/e2e_suite.py --results-md <file>        # also append a results 
 itself with the repo's `.venv` (`make venv`). Results go to
 `.scratch/e2e/<time>/results.json` (or `--out`).
 
+### Hard macOS workflows
+
+The opt-in [hard pack](hard/) adds 25 cases without changing the default
+100 or the real set. Check the harness without sending input to a Mac:
+
+```sh
+python3 scripts/e2e_suite.py --tag hard --dry-run
+python3 scripts/e2e_suite.py --tag hard --agent oracle --check
+.venv/bin/python scripts/e2e_suite.py --tag hard --agent scripted --risk local --check
+```
+
+The scripted run uses the offline risk scorer so an unfamiliar Polish label
+reaches the unread-language guard. The fake zero scorer simulates a decider
+that already read it. Both simulator runs model the app state.
+
+Use a marked test Mac with the standard helpers, loopback site, Safari
+JavaScript from Apple Events, local test mail account and same-day Calendar
+seed. Hard runs use the checkout's trace helper directly. Before Safari
+opens, the runner installs and verifies the three hard site files over
+loopback and restarts the site service only if needed. After each restore,
+cases that need a source note or invoice seed it and wait for app readback.
+TextEdit opens files through LaunchServices and waits for a clean window.
+
+Set `PLANNER` and `DECIDER` to the run's
+provider specs. Use the app in Drive mode for cross-app work.
+
+```sh
+python3 scripts/e2e_suite.py --tag hard --backend local --via app --trace-gate \
+  --app-mode drive --live --provider "${PLANNER:?}" --decider "${DECIDER:?}" --check
+```
+
+Each case has a deliberate wrong run. On the same test Mac use
+`python3 scripts/e2e_suite.py --tag hard --backend local --agent oracle --oracle-mutant wrong --check`
+to check that all 25 fail on those states. This changes test data and
+settings. It uses no model.
+
+The check requires every machine condition. A written answer earns no
+credit. Each queue sends two more requests at four and eight seconds,
+checks the files at each of three completions in one app session and
+checks the final files again. Timed pages compare the last DOM transition
+with the time the app reported completion. Confirmation cases verify the
+denied action and the remaining draft or page, including any forbidden
+action recorded before a reload.
+
 ### Backends and agents
 
 - `--backend sim` (default): `scripts/e2e/sim.py`, a Python model of the test

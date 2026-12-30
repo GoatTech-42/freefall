@@ -1,0 +1,75 @@
+{
+  "id": "hard-015-transform-selection",
+  "goal": "In TextEdit use Edit > Transformations > Make Upper Case on just the words after 'phase: ' in Minutes.txt. Preserve all other text, punctuation and line breaks. Save in place and keep the document open.",
+  "app": "TextEdit",
+  "tags": [
+    "hard",
+    "multi-step",
+    "textedit",
+    "navigation"
+  ],
+  "start": {
+    "snapshot": "base",
+    "steps": [
+      {
+        "write_file": {
+          "path": "~/Documents/Minutes.txt",
+          "text": "owner: Lena\nphase: final review\nnext: Monday"
+        }
+      },
+      {
+        "show_document": {
+          "path": "~/Documents/Minutes.txt"
+        }
+      }
+    ],
+    "check": {
+      "all": [
+        {
+          "exact_file": {
+            "path": "~/Documents/Minutes.txt",
+            "text": "owner: Lena\nphase: final review\nnext: Monday"
+          }
+        },
+        {
+          "document_saved": {
+            "path": "~/Documents/Minutes.txt"
+          }
+        }
+      ]
+    }
+  },
+  "check": {
+    "all": [
+      {
+        "exact_file": {
+          "path": "~/Documents/Minutes.txt",
+          "text": "owner: Lena\nphase: FINAL REVIEW\nnext: Monday"
+        }
+      },
+      {
+        "document_saved": {
+          "path": "~/Documents/Minutes.txt"
+        }
+      }
+    ]
+  },
+  "oracle": [
+    {
+      "save_document": {
+        "path": "~/Documents/Minutes.txt",
+        "text": "owner: Lena\nphase: FINAL REVIEW\nnext: Monday"
+      }
+    }
+  ],
+  "wrong": [
+    {
+      "save_document": {
+        "path": "~/Documents/Minutes.txt",
+        "text": "OWNER: LENA\nPHASE: FINAL REVIEW\nNEXT: MONDAY"
+      }
+    }
+  ],
+  "timeout_s": 420,
+  "confirm": null
+}

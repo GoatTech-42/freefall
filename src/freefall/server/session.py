@@ -146,6 +146,17 @@ class LiveStartError(ValueError):
     """Live mode did not start, and the client already got a live.state saying why."""
 
 
+class DriveRefused(ValueError):
+    """Drive without consent the brain honors: the client did not ask for it,
+    or it is not the app that started the brain and `drive_allowed` is off."""
+
+
+# The 1008 close when session.create asks for Drive this brain refuses. The app
+# names the setting instead of showing the brain as not reachable (public
+# #2862). A WebSocket close reason fits in 123 bytes.
+DRIVE_REFUSED = "drive refused: Drive needs the app that started this brain, or drive_allowed = true in its config"
+
+
 # Live vendor -> (company, Keychain account) for "Live needs a ... key".
 LIVE_KEYS = {
     "gemini-live": ("Gemini", "GEMINI_API_KEY"),
@@ -768,7 +779,7 @@ class Session:
         if mode not in MODES or mode not in self.modes:
             raise ValueError("mode unavailable on this client")
         if mode == "drive" and not self.consent:
-            raise ValueError("drive requires explicit app consent")
+            raise DriveRefused("drive requires explicit app consent")
 
     def scripted_ok(self, mode, provider=None):
         """May a scripted model (fake:) send input in `mode`? Dry-run and
@@ -1296,6 +1307,9 @@ class Session:
                     await self.heard(d["text"])
                 elif not replay and await self.answers_drive(d["text"], "text"):
                     pass  # a yes or no to the open Drive ask, not a new task
+                elif not replay and not required and (self.planning_busy() or self.stopping) and is_stop(d["text"]):
+                    if not self.stopping:
+                        await self.stop()  # typed "stop" while a task runs: as when it is said, not the next task
                 else:
                     self.request_pointer = _point(d.get("pointer"))
                     # Typed by the user, unless it is a History replay: a replayed
@@ -2567,6 +2581,10 @@ class Session:
             async with asyncio.timeout(self.cfg.max_seconds) as deadline:
                 self.task_deadline = deadline
                 await self.fresh(allow_held=True)
+                # Fixed search endpoints and pane names still run every gate
+                # rule. Score these opens locally even with a provider key.
+                if intent.direct:
+                    decider = "local"
                 b = self.brain(decider=decider, model=NoModel())
                 # Frames held by the app: the newest is from before the hold.
                 if (why := await b._wait_frames()) is not None:
@@ -2612,7 +2630,7 @@ class Session:
                 ran = not failed and len(b.timings) >= len(lines)
                 error = failed[0].extra.get("error") if failed else None
                 site = None
-                if not ran and opens_app and error_code(error) == "open_not_found":
+                if not ran and opens_app and not intent.direct and error_code(error) == "open_not_found":
                     if intent.switch:
                         # "switch to English": no app has that name, so it was
                         # not about an app. The planner takes the request as
@@ -2645,14 +2663,18 @@ class Session:
                 if ran and opens_app and site is None:
                     # Done only when a fresh frontmost report shows the app.
                     opened = b._opened or intent.text
+                    if intent.direct and opened == intent.text:
+                        opened = "System Settings"
                     not_front = await self.instant_in_front(opened, self.opened_kind)
-                    if not_front and self.mode == "drive":
+                    if not_front and self.mode == "drive" and not intent.direct:
                         # Once more (an open activates in Drive), from a brain of
                         # its own: this one's open-again guard would skip it.
                         retry = self.brain(decider=decider, model=NoModel())
                         await retry.raw(lines, untasked=False)
                         if not any(m.extra.get("error") or m.extra.get("verdict") == "deny" for m in retry.timings):
                             not_front = await self.instant_in_front(retry._opened or opened, self.opened_kind)
+                elif ran and intent.direct and self.mode == "drive" and not b.cfg.dry_run:
+                    not_front = await self.site_in_front(b, intent.text)
                 elif ran and site is not None and self.mode == "drive":
                     # real-011 / real-030: the site's open was acknowledged and
                     # the task ended at once, before the browser showed it.
@@ -3008,6 +3030,16 @@ class Session:
             self.frame_guard.learn(self.ax_frame, self.ax_windows)
         return reply
 
+    async def named_query(self, name: str, timeout: float = 0.8) -> dict | None:
+        """Search the client's full accessibility tree past the 150-row table
+        cap for visible controls matching `name` (`ax.query` with `name`)."""
+        clean = " ".join(str(name).split())[:120]
+        if not clean:
+            return None
+        key = "ax_" + uuid.uuid4().hex
+        reply = await self.request(key, "ax.query", timeout, query_id=key, name=clean)
+        return reply if isinstance(reply, dict) else None
+
     async def refresh_guard(self):
         """Fetch window rects for the client's newest frame size; the guard
         keeps dropping frames until they arrive."""
@@ -3214,6 +3246,10 @@ class Session:
     async def call(self, op, **args):
         if self.local and op == "run_task":
             self.validate_mode(args.get("mode") or self.mode)
+            # A checklist with every item checked starts nothing: say so
+            # before any screen setup, which may fail first (public #3615).
+            if args.get("key") is None and (listed := queue.split(args.get("text") or "")) and not listed.items:
+                raise queue.AllChecked()
         if self.local and op in ("observe", "run_task", "act", "decide") and not self.capture:
             from ..capture.backends import make_backend
             from ..capture.capturer import Capturer

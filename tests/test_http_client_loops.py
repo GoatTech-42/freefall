@@ -131,3 +131,31 @@ def test_loopback_forms_that_skip_the_proxy():
             await aclose_all()
 
     asyncio.run(check())
+
+
+def test_pool_enables_http2_only_with_optional_support(monkeypatch):
+    from freefall.providers import _http
+
+    calls = []
+
+    class Client:
+        is_closed = False
+
+        def __init__(self, **kwargs):
+            calls.append(kwargs["http2"])
+
+        async def aclose(self):
+            pass
+
+    async def check():
+        try:
+            for available in (False, True):
+                monkeypatch.setattr(_http, "find_spec", lambda name, found=available: object() if found else None)
+                url = f"https://{available}.example.org"
+                assert client(url) is client(url)
+        finally:
+            await aclose_all()
+
+    monkeypatch.setattr(_http.httpx, "AsyncClient", Client)
+    asyncio.run(check())
+    assert calls == [False, True]

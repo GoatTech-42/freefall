@@ -500,6 +500,12 @@ public final class ClientSession {
             events.log("input tap off for this session")
         }
         connection.connect()
+        let wholeScreen = config.captureEnabled && config.captureMode == .screen && !config.isPrivate
+        if Thread.isMainThread {
+            overlay?.model.sharingWholeScreen = wholeScreen
+        } else {
+            DispatchQueue.main.async { [weak self] in self?.overlay?.model.sharingWholeScreen = wholeScreen }
+        }
         overlay?.model.onStop = { [weak self] in self?.userStop() }
         overlay?.model.onLog = { [weak self] line in self?.events.log(line) }
         overlay?.model.onConfirm = { [weak self] id, ok in
@@ -529,6 +535,11 @@ public final class ClientSession {
         capturing = true  // no more retries
         cancelCaptureRestart()
         capturer?.stop()
+        if Thread.isMainThread {
+            overlay?.model.sharingWholeScreen = false
+        } else {
+            DispatchQueue.main.async { [weak self] in self?.overlay?.model.sharingWholeScreen = false }
+        }
         // Electron apps and browsers asked for their accessibility tree go
         // back as they were: here, not on a capture restart inside the session.
         if capturer != nil { SecureFieldMask.restoreManualAccessibility() }
@@ -1181,6 +1192,10 @@ public final class ClientSession {
             answerFocus(q)
             return
         }
+        if let queryName = q.name, !queryName.isEmpty {
+            answerNamed(q, name: queryName)
+            return
+        }
         // A session with a target app answers about that target only (in
         // Private mode, the process the capture is bound to); the query's own
         // `app` is ignored.
@@ -1218,6 +1233,58 @@ public final class ClientSession {
                 self.send(EventType.axResult, AXResult(queryID: q.query_id, app: name, elements: els, windows: wins,
                                                           frame: mapping.map { [$0.shotW, $0.shotH] }, covers: covers))
                 self.events.axQuery(q, els.count, Date().timeIntervalSince(t0) * 1000)
+            }
+        }
+    }
+
+    /// Filter overflow named-lookup candidates on whole-screen sessions: drop
+    /// any element covered by another app's window (even for a task target app,
+    /// since `ax.result` carries no `covered` list and covered overflow controls
+    /// must never be pressed blindly). Pure helper for tests.
+    static func filterNamedEntries<Ref>(
+        _ entries: [ElementEntry<Ref>], targetSet: Bool, appPID: Int32?, windows: [ScreenTableFilter.Window]
+    ) -> [ElementEntry<Ref>] {
+        guard !targetSet, let pid = appPID else { return entries }
+        return entries.filter { ScreenTableFilter.uncovered($0.snapshot, layer: $0.info.layer, pid: pid, windows: windows) }
+    }
+
+    /// `ax.query` with `name`: search the app's full accessibility tree past
+    /// the 150-row table cap for visible controls matching `name`, register
+    /// the matches in `tables`, and reply with numbered `elements` + `table`.
+    func answerNamed(_ q: AXQuery, name queryName: String) {
+        let mapping = latest
+        let size = mapping.map { [$0.shotW, $0.shotH] }
+        if privateUnbound || mapping == nil {
+            send(EventType.axResult, AXResult(queryID: q.query_id, app: nil, elements: [], frame: size))
+            events.axQuery(q, 0, 0)
+            return
+        }
+        let t0 = Date()
+        let target = config.targetApp
+        let bound = config.isPrivate ? capturer?.bound : nil
+        let screenApp = target == nil ? screenTableApp() : nil
+        let hides = sourceHidden
+        let windows = screenWindows
+        let menuOpener = executor.openMenuOpener
+        axWork.async { [weak self] in
+            let app = target == nil ? screenApp.flatMap { hides($0) ? nil : $0 } : AXSearch.app(target: target, bound: bound)
+            let windowList = target == nil && app != nil ? windows() : []
+            let (appName, found) = AXSearch.findNamed(of: app, name: queryName, mapping: mapping, menuOpener: menuOpener)
+            let rawEntries: [ElementEntry<AXNode>] = found.compactMap { node, info in
+                guard let snap = ElementReader.snapshot(node) else { return nil }
+                return ElementEntry(info: info, actionable: ElementReader.actionable.contains(info.role),
+                                    snapshot: snap, ref: node)
+            }
+            let entries = Self.filterNamedEntries(rawEntries, targetSet: target != nil,
+                                                  appPID: app?.processIdentifier, windows: windowList)
+            let (numbered, _) = ElementOrdering.numbered(entries, limit: 24)
+            let ms = Date().timeIntervalSince(t0) * 1000
+            DispatchQueue.main.async {
+                guard let self else { return }
+                let tableID = numbered.isEmpty ? nil : self.tables.add(numbered)
+                self.send(EventType.axResult, AXResult(queryID: q.query_id, app: appName,
+                                                       elements: numbered.map(\.info), frame: size, table: tableID))
+                self.events.axQuery(q, numbered.count, ms)
             }
         }
     }
@@ -1276,7 +1343,7 @@ public final class ClientSession {
     // MARK: element tables (ax.elements)
 
     var tables = ElementTableStore<AXNode>()
-    var lastTable: (id: String, entries: [ElementEntry<AXNode>], size: [Int], app: String?, covered: [Int]?)?
+    var lastTable: (id: String, entries: [ElementEntry<AXNode>], size: [Int], app: String?, covered: [Int]?, menuBar: [String]?)?
     var readingElements = false
     var pendingElements: (seq: UInt32, mapping: Mapping)?
     public private(set) var elementReads: [Double] = []  // ms per table read, for logs and benches
@@ -1303,6 +1370,8 @@ public final class ClientSession {
         -> (entries: [ElementEntry<AXNode>], truncated: Bool) = { [weak self] app, mapping, keep in
             ElementReader.table(of: app, mapping: mapping, keep: keep, menuOpener: self?.executor.openMenuOpener)
         }
+    /// Top-level menu bar titles of the table's app, read off the main thread. Replaceable in tests.
+    var readMenuBar: (NSRunningApplication?) -> [String] = { AXSearch.menuBarTitles(of: $0) }
     /// Windows on screen now that can cover an element (normal ones and those
     /// above, such as a system prompt), front to back, Freefall's own left
     /// out (read off the main thread). Replaceable in tests.
@@ -1431,6 +1500,7 @@ public final class ClientSession {
                               opened: executor.openedApps)
         } ?? false)
         let read = readTable
+        let menuBarOf = readMenuBar
         let containersOf = readTableContainers
         let windows = screenWindows
         let clock = self.clock
@@ -1447,6 +1517,7 @@ public final class ClientSession {
                 if taskTarget { isCovered = covered } else { keep = { !covered($0, $1) } }
             }
             let (entries, truncated) = read(app, mapping, keep)
+            let menuBar = menuBarOf(app)
             let readT = clock.now()  // the app may have moved on since the frame: the brain pairs by this time
             let containers = containersOf(entries)
             let coveredRows = isCovered.map { f in entries.filter { f($0.snapshot, $0.info) }.compactMap(\.info.n) }
@@ -1459,7 +1530,8 @@ public final class ClientSession {
                 self.elementReads.append(ms)
                 if self.elementReads.count > 200 { self.elementReads.removeFirst(100) }
                 self.publishTable(seq: seq, mapping: mapping, entries: entries, truncated: truncated, app: name,
-                                  covered: coveredRows.flatMap { $0.isEmpty ? nil : $0 }, readT: readT)
+                                  covered: coveredRows.flatMap { $0.isEmpty ? nil : $0 }, readT: readT,
+                                  menuBar: menuBar.isEmpty ? nil : menuBar)
                 if let next = self.pendingElements {
                     self.pendingElements = nil
                     self.refreshElements(seq: next.seq, mapping: next.mapping)
@@ -1469,7 +1541,7 @@ public final class ClientSession {
     }
 
     func publishTable(seq: UInt32, mapping: Mapping, entries read: [ElementEntry<AXNode>], truncated: Bool, app: String? = nil,
-                      covered: [Int]? = nil, readT: Double? = nil) {
+                      covered: [Int]? = nil, readT: Double? = nil, menuBar: [String]? = nil) {
         // Password fields carry no text at all, covered or in view, in a
         // target app's table or a whole-screen one (the reader lists them by
         // role and frame; this holds whatever a reader gives).
@@ -1484,7 +1556,7 @@ public final class ClientSession {
         // when the table goes out as unchanged.
         recordFrameMenuItems(seq: seq, entries: entries)
         let size = [mapping.shotW, mapping.shotH]
-        if let last = lastTable, last.size == size, last.app == app, last.covered == covered,
+        if let last = lastTable, last.size == size, last.app == app, last.covered == covered, last.menuBar == menuBar,
            ElementOrdering.sameTable(last.entries, entries) {
             // No read_t: the brain keeps the first read's time, as these
             // contents were already on screen then.
@@ -1492,9 +1564,10 @@ public final class ClientSession {
             return
         }
         let id = tables.add(entries)
-        lastTable = (id, entries, size, app, covered)
+        lastTable = (id, entries, size, app, covered, menuBar)
         send(EventType.axElements, AXElements(table: id, frameSeq: seq, frame: size, elements: entries.map(\.info),
-                                              truncated: truncated ? true : nil, app: app, covered: covered, readT: readT))
+                                              truncated: truncated ? true : nil, app: app, covered: covered, readT: readT,
+                                              menuBar: menuBar))
         // The table changed after its frame was taken: a frame captured after
         // the read goes out now, so the brain's wait for one lasts about a
         // frame, not a heartbeat.

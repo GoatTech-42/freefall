@@ -10,7 +10,7 @@ from ..commands import model_space
 from ..config import _is_loopback
 from ..redact import redact_provider_text
 from ._http import sse_json
-from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec
+from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec, prompt_cache_key
 from .gemini import gemini_frame_image
 
 OLLAMA_PORT = 11434
@@ -84,6 +84,10 @@ class OpenAICompatibleProvider:
         self.base_url = base_url
         self.timing = StreamTiming()
         self.coordinate_space = model_space(model)
+        self.prompt_cache_key = prompt_cache_key()
+
+    def set_cache_key(self, seed: str | None) -> None:
+        self.prompt_cache_key = prompt_cache_key(seed)
 
     def headers(self) -> dict[str, str]:
         h = {"content-type": "application/json"}
@@ -133,6 +137,15 @@ class OpenAICompatibleProvider:
             if usage:
                 self.timing.input_tokens = usage.get("prompt_tokens")
                 self.timing.output_tokens = usage.get("completion_tokens")
+                details = usage.get("prompt_tokens_details")
+                cached = details.get("cached_tokens") if isinstance(details, dict) else None
+                if cached is None:
+                    cached = usage.get("cache_read_input_tokens")
+                if isinstance(cached, int) and not isinstance(cached, bool) and cached >= 0:
+                    self.timing.cached_tokens = cached
+                created = usage.get("cache_creation_input_tokens")
+                if isinstance(created, int) and not isinstance(created, bool) and created >= 0:
+                    self.timing.cache_creation_tokens = created
                 cost = usage.get("cost")
                 if isinstance(cost, (int, float)) and not isinstance(cost, bool) and cost >= 0:
                     self.timing.cost_usd = float(cost)

@@ -32,16 +32,13 @@ Order of checks:
    (`untasked`: MCP act, Live act) at a point no element names asks when the
    offline check scored it, since it has no task text to score.
    When the offline check gave the score, a pressed button, menu item or
-   short link in a Latin-script language its lists do not cover ("Usuń",
-   Polish for Delete) asks too: its 0 means "not read" (unread_target).
+   short link in a Latin-script language its lists do not cover ("Wyślij",
+   Polish for Send) asks too: its 0 means "not read" (unread_target).
 A low risk score never overrides rules 1-2 or the floor.
 
-Fast path (`fast_path=True`, the default): a first tier that answers in
-only for what cannot send, delete, pay or sign in. It applies after rules 1-2
-and only to element commands on an ordinary named text field (text field or
-search field) of the accessibility table:
-- `press #N` on it, which only moves focus;
-- `type #N "..."` of one plain line into it.
+Fast path (`fast_path=True`, the default): after rules 1-2, an ordinary
+named text field can take focus or one plain line. On a fresh Mac table,
+a small set of native navigation controls can also take a named press.
 Pixel clicks and pixel typing never take it. Never with a key or mouse
 button held (chords), never for text with a line break, control or format
 character, never for text areas (documents, terminals, editors), combo
@@ -2445,6 +2442,21 @@ def _floor_search_box(el: dict, app: str | None, screen: Sequence[dict]) -> bool
     return True
 
 
+_OPT_IN = re.compile(
+    r"send me (?:the |your |a |an )?(?:(?:daily|weekly|monthly|email|product|marketing|promotional) )*"
+    r"(?:newsletters?|news|updates|offers|notifications|emails|reminders)[.!]?",
+    re.I,
+)
+
+
+def action_names(el: dict) -> list[str]:
+    """A newsletter preference is a toggle. Keep every other name, including a risky id or help text."""
+    names = element_names(el)
+    if element_role(el) != "checkbox":
+        return names
+    return [n for n in names if not _OPT_IN.fullmatch(n)]
+
+
 def _send_screen(screen: Sequence[dict]) -> dict | None:
     """The first button or link in view whose name sends (_SEND_BUTTON), or
     None. Pay, Delete and Sign in buttons keep their own asks (a Space or
@@ -2453,7 +2465,7 @@ def _send_screen(screen: Sequence[dict]) -> dict | None:
     for el in screen:
         if not isinstance(el, dict) or el.get("offscreen") or _kind(el) != "press":
             continue
-        if any(_SEND_BUTTON.search(n) for n in element_names(el)):
+        if any(_SEND_BUTTON.search(n) for n in action_names(el)):
             return el
     return None
 
@@ -2862,6 +2874,78 @@ TEXT_VERBS = {"type", "el_type"}
 # such as Delete, from one typed letter).
 FAST_INPUT_ROLES = {"AXTextField", "AXSearchField"}
 FAST_VERBS = {"el_press", "el_type"}
+# Exact roles and names, never a guess from an absence of risk words.
+_PANES = frozenset(
+    {
+        "general",
+        "appearance",
+        "accessibility",
+        "bluetooth",
+        "displays",
+        "keyboard",
+        "mouse",
+        "notifications",
+        "sound",
+        "trackpad",
+        "wallpaper",
+        "wi-fi",
+        "network",
+        "desktop & dock",
+        "battery",
+        "control center",
+    }
+)
+_NAV_BUTTONS = {"back", "go back", "forward", "go forward", "show sidebar", "hide sidebar"}
+_NAV_CONTEXT = re.compile(
+    r"auth|allow|permission|grant|access to|approve|confirm|log[ -]?(in|out)|sign[ -]?(in|out)|"
+    r"quit|close|unsaved|discard|erase|restart|shut[ -]?down|sleep|lock|reset|install|"
+    r"send|submit|delete|pay|buy|purchase|remove|trash|password|credential|transfer|checkout|order"
+)
+
+
+def _navigation(el: dict, app: str | None, context: str, screen: Sequence[dict]) -> bool:
+    """A native navigation press. Unknown apps, secondary names, dialogs,
+    web controls and uncertain context stay on the scored path."""
+    if not app or el.get("enabled") is False or el.get("suggestion") or el.get("subrole"):
+        return False
+    role, name = el.get("role"), element_name(el).lower()
+    browser = floor_bar_browser(app)
+    settings = app.lower() == "com.apple.systempreferences"
+    finder = app.lower() == "com.apple.finder"
+    if not (settings or finder or browser):
+        return False
+    names: set[str] | frozenset[str]
+    if role in FAST_INPUT_ROLES:
+        if not (browser and browser_address_bar(el, marked=False)):
+            return False
+        names = ADDRESS_BAR_NAMES | ADDRESS_BAR_IDS | {SAFARI_BAR_NAME}
+    elif role in {"AXButton", "AXMenuItem"}:
+        names = _NAV_BUTTONS
+    elif settings and role in {"AXTab", "AXRow"}:
+        names = _PANES
+    elif finder and role == "AXRow" and el.get("ancestor", "").lower() == "sidebar":
+        names = {"downloads", "documents", "desktop", "applications", "recents"}
+    elif finder and role == "AXTab":
+        names = {"general", "tags", "sidebar", "advanced"}
+    else:
+        return False
+    if name not in names or not (el.get("title") or el.get("label") or el.get("placeholder")):
+        return False
+    if el.get("layer") not in (None, "menu") or element_dialog(el):
+        return False
+    if any(n.lower() not in names for n in element_names(el)):
+        return False
+    if el.get("ancestor", "").lower() not in {"", "sidebar", "toolbar", "view", "go"}:
+        return False
+    if el.get("value", "") not in ("", "0", "1", element_name(el)):
+        return False
+    if unread_words(context) or risky(context) or any(_NAV_CONTEXT.search(r) for r in readings(context)):
+        return False
+    return not unread_app(screen) and not any(
+        element_dialog(e) or e.get("layer") in {"dialog", "sheet", "popover"} for e in screen if isinstance(e, dict)
+    )
+
+
 # A fast line goes to the client with `ax_only`: if the field refuses AX
 # focus, the client refuses the line with this error instead of clicking or
 # typing at the element's centre, and the brain checks it the normal way.
@@ -3424,7 +3508,7 @@ _SEND_ACT = re.compile(
 )
 _DELETE_ACT = re.compile(
     r"\b(delete|deletes|deleting|remove|removes|erase|trash|wipe|discard|purge|empty (?:the )?(?:trash|bin)|"
-    r"supprime|supprimes|supprimer|supprimez|efface|effacer|effacez|jette|vide la corbeille)\b",
+    r"usu[nń]|supprime|supprimes|supprimer|supprimez|efface|effacer|effacez|jette|vide la corbeille)\b",
     re.I,
 )
 
@@ -3437,7 +3521,7 @@ def act_kinds(text: str) -> set[str]:
     kinds = set()
     if _SEND_ACT.search(text):
         kinds.add("send")
-    if _DELETE_ACT.search(text):
+    if _DELETE_ACT.search(text) or _DELETE_ACT.search(normalize(text)):
         kinds.add("delete")
     for t in dict.fromkeys((text, text.lower())):
         for name, pattern in ALWAYS_ASK_NAMES:
@@ -3866,6 +3950,7 @@ class Verdict:
     # shown in the terminal prompt so the yes is for that window. Set only
     # for a line bound to its planned window; "" keeps the prompt as it was.
     into: str = ""
+    declined: bool = False  # A live confirmation was refused or went unanswered.
 
 
 # The longest window title the prompt shows (titles can hold private text).
@@ -4068,6 +4153,175 @@ def floor_task(task: str) -> bool:
     return bool(task.strip()) and bool(risky(task) or always_ask_category(task) or _FLOOR_TASK.search(task))
 
 
+_REFERENCE_TASK = re.compile(
+    r"^(?:please\s+)?(?:get|show|find|look up|search|open|read|view|browse|navigate|go to|visit|follow|"
+    r"give me|take me to|directions|how (?:do i|to) get)\b",
+    re.I,
+)
+_REFERENCE_RISK = re.compile(
+    r"\b(?:bank\w*|shop\w*|checkout|secrets?|tokens?|api key|auth\w*|log in|submit\w*|send\w*|mail|email|"
+    r"form|pull request|issue|apply|publish\w*|share\w*|upload\w*|write|create|edit|commit|merge|push|fork|star|report|review|"
+    r"comment\w*|invite\w*|post\w*|trash|discard|remove\w*|erase\w*|delete\w*|unsubscribe|transfer|"
+    r"approve|confirm|accept|join|download|install|reset|revoke|change|update|save)\b",
+    re.I,
+)
+_REFERENCE_FORM = re.compile(
+    r"\b(?:banking|bank account|billing|cart|checkout|shopping|password|passcode|secret|credit card|"
+    r"debit card|username|contact form|compose|comment|chat|message|email address)\b",
+    re.I,
+)
+_REFERENCE_DOCS = {
+    "docs.python.org",
+    "docs.github.com",
+    "developer.mozilla.org",
+    "doc.rust-lang.org",
+    "learn.microsoft.com",
+}
+
+
+def reference_page(url: str) -> bool:
+    """Only known read paths. Never infer the host from a title, link or search text."""
+    from urllib.parse import unquote, urlsplit
+
+    try:
+        page = urlsplit(url)
+    except ValueError:
+        return False
+    host = page.netloc.lower()
+    path = unquote(page.path).lower()
+    if page.scheme != "https" or page.query or page.fragment or "\\" in path or "%" in path:
+        return False
+    if (
+        any(part in (".", "..") for part in path.split("/"))
+        or _REFERENCE_RISK.search(path)
+        or _TASK_SIGNS_OR_PAYS.search(path)
+    ):
+        return False
+    if host in {"www.google.com", "google.com", "maps.google.com"}:
+        return bool(re.fullmatch(r"/maps(?:/(?:dir|place|search)(?:/.*)?|/@.*|/)?", path)) or (
+            host == "maps.google.com" and path in ("", "/")
+        )
+    if host == "maps.apple.com":
+        return path in ("", "/", "/directions", "/place", "/search")
+    if re.fullmatch(r"(?:[a-z-]+\.)?(?:m\.)?wikipedia\.org", host):
+        return path in ("", "/") or (path.startswith("/wiki/") and ":" not in path)
+    if host == "github.com":
+        # Repository roots, source trees and files. No issue, pull, edit or settings routes.
+        return bool(re.fullmatch(r"/[\w.-]+/[\w.-]+(?:/(?:tree|blob)/.+)?/?", path)) and not path.startswith(
+            (
+                "/settings/",
+                "/orgs/",
+                "/organizations/",
+                "/account/",
+                "/login/",
+                "/new/",
+                "/sessions/",
+                "/issues/",
+                "/pulls/",
+                "/marketplace/",
+                "/sponsors/",
+            )
+        )
+    return host in _REFERENCE_DOCS
+
+
+def reference_header_link(e: dict, y: int) -> bool:
+    """A header link or its non-interactive label, well above the point."""
+    role = element_role(e)
+    if role not in ("link", "statictext") or e["y"] + e["h"] > 160 or e["y"] + e["h"] + 40 >= y:
+        return False
+    names = {n.casefold() for n in element_names(e)}
+    # Safari repeats the link as a static child with just AXValue.
+    if role == "statictext" and e.get("value"):
+        names.add(str(e["value"]).strip().casefold())
+    return names in ({"sign in"}, {"log in"})
+
+
+def maps_page(url: str) -> bool:
+    """Match an HTTPS map document, never a hostname in a query or a longer domain."""
+    from urllib.parse import unquote, urlsplit
+
+    try:
+        page = urlsplit(url)
+    except ValueError:
+        return False
+    host = page.netloc.lower()
+    path = unquote(page.path).lower()
+    if page.scheme != "https" or "\\" in path or "%" in path or any(p in (".", "..") for p in path.split("/")):
+        return False
+    route = unquote(url).replace("+", " ")
+    if (
+        _REFERENCE_RISK.search(route)
+        or _TASK_SIGNS_OR_PAYS.search(route)
+        or _REFERENCE_FORM.search(route)
+        or floor_task(route)
+    ):
+        return False
+    # Match the entire suffix, including country domains such as co.uk.
+    suffix = r"(?:com|ca|fr|de|es|it|pl|nl|be|ch|at|ie|pt|se|no|dk|fi|ma|co\.uk|co\.jp|co\.in|com\.au|com\.br|com\.mx)"
+    if re.fullmatch(r"maps\.apple\." + suffix, host):
+        return path.rstrip("/") in ("", "/directions", "/place", "/search")
+    return bool(
+        re.fullmatch(r"(?:(?:www|maps)\.)?google\." + suffix, host)
+        and (host.startswith("maps.") or path == "/maps" or path.startswith("/maps/"))
+    )
+
+
+def map_tool(e: dict) -> bool:
+    """These controls elsewhere on a map do not name an unnamed point."""
+    return element_role(e) in ("button", "link") and [n.casefold() for n in element_names(e)] in (
+        ["send to phone"],
+        ["send to your phone"],
+        ["send product feedback"],
+        ["share"],
+    )
+
+
+def floor_reference_click(task: str, screen: Sequence[dict], x: int, y: int, *, maps: bool = False) -> bool:
+    """A read-only task, inside the browser's active document. Only the
+    client's window read can establish this, never a page's own field."""
+    task = " ".join(unicodedata.normalize("NFKC", task).split())
+    if (
+        not _REFERENCE_TASK.match(task)
+        or floor_task(task)
+        or _TASK_SIGNS_OR_PAYS.search(task)
+        or _REFERENCE_RISK.search(task)
+    ):
+        return False
+    bars = [e for e in screen if e.get("page_rect") and e.get("page_url")]
+    if len(bars) != 1:
+        return False
+    bar = bars[0]
+    if maps:
+        if not maps_page(bar["page_url"]) or bar.get("offscreen"):
+            return False
+        if _send_screen([e for e in screen if not map_tool(e)]) is not None:
+            return False
+    elif not reference_page(bar["page_url"]) or _send_screen(screen) is not None:
+        return False
+    if not browser_address_bar(bar, marked=False) and bar.get("role") != "AXSearchField":
+        return False
+    left, top, width, height = bar["page_rect"]
+    if not (left <= x < left + width and max(top, bar["y"] + bar["h"]) <= y < top + height):
+        return False
+    for e in screen:
+        if e.get("covered") or e.get("dialog") or e.get("layer") or secure_field(e):
+            return False
+        if any(_WEB_CHAT_MAIL.search(str(e.get(k) or "")) for k in ("value", "page_title", "title", "label")):
+            return False
+        if e is bar or reference_header_link(e, y) or (maps and map_tool(e)):
+            continue
+        if maps and clickable(e) and any(_DELETE_ACT.search(normalize(n)) for n in element_names(e)):
+            return False
+        if element_role(e) in ("textarea", "document") or floor_composer(e, None):
+            return False
+        if always_ask_target(e, weak=True) or any(
+            charge_signal(n) or _REFERENCE_FORM.search(n) for n in element_names(e)
+        ):
+            return False
+    return True
+
+
 def floor_task_kind(task: str) -> str:
     """The kind of the request: commit when it deletes, buys, pays, books
     or signs in; send when it only sends (a message, a reply, an
@@ -4243,6 +4497,60 @@ FLOOR_RETURN_SAFE_APPS = frozenset(
         "com.apple.systempreferences",
     }
 )
+
+
+# The document editors among the built-in non-messaging apps. A fresh
+# focus read just after New Note can still name only the window or list.
+_DOCUMENT_IDS = {
+    "notes": "com.apple.notes",
+    "textedit": "com.apple.textedit",
+    "pages": "com.apple.iwork.pages",
+    "stickies": "com.apple.stickies",
+    "numbers": "com.apple.iwork.numbers",
+    "keynote": "com.apple.iwork.keynote",
+}
+NON_CHAT_EDITORS = frozenset(_DOCUMENT_IDS) | frozenset(_DOCUMENT_IDS.values())
+UNNAMED_POINT = "no element names what this click lands on"
+_BUFFER_APPS = {
+    "com.microsoft.vscode",
+    "visual studio code",
+    "com.apple.textedit",
+    "textedit",
+    "com.apple.notes",
+    "notes",
+}
+_BUFFER_EDIT = re.compile(
+    r"(?:please )?(?:remove|delete|erase) (?P<object>(?:the )?(?:todo(?: line| comment)?|"
+    r"(?:(?:current|selected|first|last) )?(?:line(?: \d+)?|paragraph|text|word|comment))"
+    r"(?: (?:from|in) [\w.-]+\.\w+)?)(?: and save(?: it)?)?[.!]?",
+    re.I,
+)
+
+
+def _buffer_click(cmd: Command, task: str, app: str | None, screen: Sequence[dict]) -> bool:
+    """Only a click to edit text. A second action, a file deletion or a terminal keeps the ask."""
+    if (
+        cmd.verb != "click"
+        or (app or "").casefold() not in _BUFFER_APPS
+        or not (edit := _BUFFER_EDIT.fullmatch(" ".join(task.split())))
+        or floor_task(edit["object"])
+        or not any(e.get("role") in MULTILINE_ROLES for e in screen)
+    ):
+        return False
+    return not any(
+        e.get("layer")
+        or element_dialog(e)
+        or secure_field(e)
+        or terminal_view(e, app)
+        or any(TERMINAL_LIKE.search(n) or CHAT_LIKE.search(n) for n in element_surroundings(e))
+        or (
+            clickable(e)
+            and not _nav_forward(e, screen, app)
+            and not _text_format_button(e, app)
+            and (always_ask_target(e, screen) or any(risky(n) for n in element_names(e)))
+        )
+        for e in screen
+    )
 
 
 # A navigation arrow named like the Forward that sends mail: Safari's "Go
@@ -4978,7 +5286,7 @@ class SafetyGate:
         if not els and under and (d := _described(under)) is not None:
             els = [d]
         for el in els:
-            names = element_names(el)
+            names = action_names(el)
             if any(risky(n) for n in names):
                 return f"target is {element_describe(el)}"
             dialog = element_dialog(el)
@@ -5041,9 +5349,17 @@ class SafetyGate:
         names = element_names(el)
         return bool(names) and all(fast_name_ok(n) for n in names)
 
-    def fast_allow(self, cmd: Command, held: Iterable[str] = ()) -> str | None:
-        """First tier: why this command needs no decider call, or None. Only
-        `press #N` on, and `type #N` into, an ordinary named text field."""
+    def fast_allow(
+        self,
+        cmd: Command,
+        held: Iterable[str] = (),
+        *,
+        context: str = "",
+        app: str | None = None,
+        screen: Sequence[dict] = (),
+        stale: bool = False,
+    ) -> str | None:
+        """First tier: why this command needs no decider call, or None."""
         if not self.fast_path or self.mode == "off" or cmd.verb not in FAST_VERBS:
             return None
         if self.held_keys(held) or self.mouse_held(held):
@@ -5051,8 +5367,18 @@ class SafetyGate:
         if cmd.verb == "el_type" and not plain_line(cmd.args["text"]):
             return None
         el = command_element(cmd)
-        if not self.fast_field(el) or self.floor(cmd, "", [el]):
+        if not el or self.floor(cmd, "", [el]):
             return None
+        if not self.fast_field(el):
+            if (
+                self.platform != "macos"
+                or cmd.verb != "el_press"
+                or stale
+                or cmd.comment
+                or not _navigation(el, app, context, screen)
+            ):
+                return None
+            return f"navigates to {element_describe(el)}"
         what = element_describe(el)
         return f"focuses {what}" if cmd.verb == "el_press" else f"one line into {what}"
 
@@ -5323,7 +5649,9 @@ class SafetyGate:
                 self._no_line_returns[id(cmd)] = cmd
         if unread:
             allow_fast = False
-        v = await self._checked(cmd, v, frame, context, under, targets, held, allow_fast, app, screen, focus)
+        v = await self._checked(
+            cmd, v, frame, context, under, targets, held, allow_fast, app, screen, focus, stale=stale or bool(blind)
+        )
         if unread and v.action != "deny":
             if v.action == "allow":
                 return Verdict("confirm", f"always asks: {unread}", v.risk, v.decision_ms, v.backend, force=True)
@@ -5394,6 +5722,42 @@ class SafetyGate:
             return Verdict("confirm", f"always asks: {always}", None, 0.0, FLOOR_BACKEND, force=True)
         if secret := types_known_secret(cmd, targets, focus):
             return Verdict("confirm", f"always asks: {secret}", None, 0.0, FLOOR_BACKEND, force=True)
+        # Notes may report its window while the new note takes focus. Keep
+        # the unknown-focus screen checks, including every dialog and field.
+        # Its standalone toolbar Upgrade button is not a payment form.
+        if (
+            self.platform == "macos"
+            and cmd.verb == "type"
+            and app
+            and app.casefold() in NON_CHAT_EDITORS
+            and "\n" in cmd.args["text"]
+            and leaves_field_at(cmd.args["text"]) < 0
+            and not self.held_keys(held)
+            and not under
+            and not focus
+            and screen
+            and all(e.get("role") in {"AXWindow", "AXTable"} for e in targets)
+        ):
+            if any(e.get("layer") or element_dialog(e) or secure_field(e) for e in (*screen, *targets)):
+                return Verdict(
+                    "confirm",
+                    "always asks: multiline text with a dialog or secure field present",
+                    None,
+                    0.0,
+                    FLOOR_BACKEND,
+                    force=True,
+                )
+            if not stale or any(e.get(REPORTED_FOCUS) for e in targets):
+                app = _DOCUMENT_IDS.get(app.casefold(), app)
+                if app.lower() == "com.apple.notes":
+                    screen = [
+                        e for e in screen if not (e.get("role") == "AXButton" and element_names(e) == ["Upgrade"])
+                    ]
+                # A window or table is not a named field. Check every
+                # button the Return could press, as for absent focus.
+                if not self.floor(cmd, under, targets):
+                    targets = ()
+                    stale = False
         self._note_floor_return(cmd, under, targets, held, app, focus, screen)
         if why := self._floor_forced(cmd, context, under, targets, held, app, screen, blind, focus, stale):
             return Verdict("confirm", f"always asks: {why}", None, 0.0, FLOOR_BACKEND, force=True)
@@ -5550,6 +5914,13 @@ class SafetyGate:
             and lands_blind(cmd)
             and not self._floor_plain_typing(cmd, held, screen, stale)
             and self._floor_unknown_asks(cmd, held, context)
+            and not (
+                blind == UNNAMED_POINT
+                and self.platform == "macos"
+                and not stale
+                and not held
+                and _buffer_click(cmd, self._floor_task(context), app, [*screen, *els])
+            )
         ):
             return f"{blind}, and the task sends, deletes, buys, pays or signs in"
         if cmd.verb in TEXT_VERBS and (why := self._leaves_field(cmd, targets, app, screen)):
@@ -5791,6 +6162,13 @@ class SafetyGate:
                     if self.floor(cmd, "", [el]) or always_ask_target(el, screen):
                         return f"{UNKNOWN_FOCUS}, and {element_describe(el)} on the screen may have it"
         if not self._floor_plain_typing(cmd, held, screen, stale) and self._floor_unknown_asks(cmd, held, context):
+            if (
+                self.platform == "macos"
+                and not stale
+                and not held
+                and _buffer_click(cmd, self._floor_task(context), app, screen)
+            ):
+                return ""
             return UNKNOWN_IN_FLOOR_TASK
         return ""
 
@@ -6188,7 +6566,7 @@ class SafetyGate:
         return ""
 
     async def _checked(
-        self, cmd, v, frame, context, under, targets, held, allow_fast, app, screen=(), focus=()
+        self, cmd, v, frame, context, under, targets, held, allow_fast, app, screen=(), focus=(), *, stale=False
     ) -> Verdict:
         """The rules' verdict `v` (None: no rule matched) and the risk check.
         `screen`: every element of this turn's table (empties_bin_target).
@@ -6197,7 +6575,16 @@ class SafetyGate:
             reported = [t for t in targets if isinstance(t, dict) and t.get(REPORTED_FOCUS)]
             if cmd.verb in TEXT_VERBS and presses_focus(cmd) and focused_button(reported):
                 allow_fast = False  # the named field is not where the keys go
-            why = self.fast_allow(cmd, held) if allow_fast else None
+            why = None
+            if allow_fast:
+                why = self.fast_allow(
+                    cmd,
+                    held,
+                    context=f"{context}\n{self.request}",
+                    app=app,
+                    screen=screen,
+                    stale=stale or bool(under or targets),
+                )
             if why is not None:
                 return Verdict("allow", f"fast path: {why}", None, 0.0, "fast path", fast=True)
             score, ms, backend = await self.risk(cmd, frame, context, under, targets)
@@ -6427,7 +6814,19 @@ class SafetyGate:
             return v
         focus = read_focus
         if v.reason.removeprefix("always asks: ") == BREAK_UNREAD and not _break_answerable(focus, read_app):
-            return v  # Enter sends in web, chat and single-line fields: only a document app's text area answers it
+            # A fresh document window can also answer the floor's stale
+            # screen ask. Reassess the controls and any dialog as above.
+            if not (
+                self.profile == GATE_FLOOR
+                and self.platform == "macos"
+                and cmd.verb == "type"
+                and (read_app or "").casefold() in NON_CHAT_EDITORS
+                and focus.get("role") in {"AXWindow", "AXTable"}
+                and focus.get(REPORTED_FOCUS)
+                and plan.get("screen")
+                and not plan.get("targets")
+            ):
+                return v
         if cmd.verb in TEXT_VERBS and _tab_then_press(cmd.args["text"]):
             return v  # Tab moves focus mid-text: the read says nothing about what the space presses
         targets = [t for t in plan.get("targets") or () if isinstance(t, dict)]
@@ -6668,6 +7067,7 @@ class SafetyGate:
                 v.action, v.reason = "allow", v.reason + " (confirmed by user)"
                 v.confirmed = True
             else:
+                v.declined = True
                 v.action, v.reason = "deny", v.reason + " (not confirmed)"
         if v.action != "deny":
             if self.profile == GATE_FLOOR:

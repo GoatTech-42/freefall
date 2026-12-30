@@ -148,6 +148,7 @@ class GeminiInteractionsBackend:
         self._keepalive: asyncio.Task | None = None
         self._last_audio = -1e9
         self._closed = False
+        self._paused = False
         self._system = ""
         self._tools: tuple[ToolSpec, ...] = ()
         self.interaction_id: str | None = None
@@ -172,6 +173,17 @@ class GeminiInteractionsBackend:
     @property
     def idle_s(self) -> float:
         return 0.0  # the keepalive never lets the session go idle
+
+    @property
+    def paused(self) -> bool:
+        """True while the Live stream valve is closed (idle or safety pause)."""
+        return self._paused
+
+    async def set_paused(self, paused: bool) -> None:
+        """Pause or resume media egress and zero-PCM keepalive."""
+        self._paused = bool(paused)
+        if not self._paused:
+            self._last_audio = self._clock()
 
     async def _open(self) -> None:
         ctx = ssl.create_default_context(cafile=certifi.where()) if self.url.startswith("wss://") else None
@@ -269,20 +281,22 @@ class GeminiInteractionsBackend:
         silence = base64.b64encode(bytes(int(IN_RATE * KEEPALIVE_S) * 2)).decode()
         while not self._closed:
             await asyncio.sleep(KEEPALIVE_S)
-            if self._clock() - self._last_audio >= KEEPALIVE_S and self._ws is not None:
+            if not self._paused and self._clock() - self._last_audio >= KEEPALIVE_S and self._ws is not None:
                 try:
                     await self._send({"event_type": "input.audio.append", "data": silence})
                 except Exception:
                     pass
 
     async def send_audio(self, pcm: bytes, rate: int) -> None:
-        if not pcm:
+        if not pcm or self._paused:
             return
         self._last_audio = self._clock()
         data = base64.b64encode(resample_pcm16(pcm, rate, IN_RATE)).decode()
         await self._send({"event_type": "input.audio.append", "data": data})
 
     async def send_frame(self, frame: Frame, note: str = "") -> bool:
+        if self._paused:
+            return False
         jpeg = fit_frame(frame)
         await self._send(
             {

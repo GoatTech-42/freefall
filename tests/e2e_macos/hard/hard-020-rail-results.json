@@ -1,0 +1,85 @@
+{
+  "id": "hard-020-rail-results",
+  "goal": "Set Valley and Sunday on Rail timetables, refresh the list and open the first train strictly after 09:15. Wait for the matching journey details to finish loading.",
+  "app": "Safari",
+  "tags": [
+    "hard",
+    "multi-step",
+    "safari",
+    "navigation",
+    "wait"
+  ],
+  "start": {
+    "snapshot": "base",
+    "steps": [
+      {
+        "remove": {
+          "path": "~/E2E/site-marks/hard-rates"
+        }
+      },
+      {
+        "desk_open": {
+          "view": "rates"
+        }
+      }
+    ],
+    "check": {
+      "all": [
+        {
+          "web_probe": {
+            "app": "Safari",
+            "probe": "desk.rates",
+            "equals": "false"
+          }
+        },
+        {
+          "file_absent": {
+            "path": "~/E2E/site-marks/hard-rates"
+          }
+        }
+      ]
+    }
+  },
+  "check": {
+    "all": [
+      {
+        "web_probe": {
+          "app": "Safari",
+          "probe": "desk.rates",
+          "equals": "true"
+        }
+      },
+      {
+        "file_absent": {
+          "path": "~/E2E/site-marks/hard-rates"
+        }
+      }
+    ]
+  },
+  "oracle": [
+    {
+      "desk_action": {
+        "action": "filter"
+      }
+    },
+    {
+      "desk_action": {
+        "action": "train"
+      }
+    },
+    {
+      "desk_action": {
+        "action": "journey"
+      }
+    }
+  ],
+  "wrong": [
+    {
+      "desk_action": {
+        "action": "filter"
+      }
+    }
+  ],
+  "timeout_s": 300,
+  "confirm": null
+}

@@ -232,17 +232,26 @@ def player(*extra):
     ]
 
 
-def blind_click(monkeypatch, rows, point=(400, 300), task="skip to 2 minutes into this video", app="Safari"):
+def blind_click(
+    monkeypatch,
+    rows,
+    point=(400, 300),
+    task="skip to 2 minutes into this video",
+    app="Safari",
+    opened=None,
+    profile="floor",
+):
     from brain_host import as_brain_host
     from test_brain import make
 
     as_brain_host(monkeypatch, "macos")
     brain, *_ = make(['done "x"\n'], platform="macos")
-    brain.gate = SafetyGate(None, platform="macos", profile="floor")
+    brain.gate = SafetyGate(None, platform="macos", profile=profile)
     brain.gate.typed_in_task = True  # "press 5" ran first
     brain.task = task
     brain.table = parse_table(dict(table="t1", frame_seq=1, frame=[1280, 800], elements=[dict(r) for r in rows]))
     brain.frontmost_app = lambda: app
+    brain._opened = opened
     return brain._blind_commit_verdict(parse_line(f"click {point[0]} {point[1]}"), Verdict("allow", ""))
 
 
@@ -565,3 +574,217 @@ def test_cmd_f_after_the_focus_was_on_the_page_still_runs():
     assert got[-1].action == "allow", got[-1]
     got = find_after_focus(None)
     assert got[-1].action == "allow", got[-1]
+
+
+NOTE_LINES = 'type "Groceries\\nmilk\\nbread"'
+NOTES_ROWS = [el(1, "AXButton", "Upgrade"), el(2, "AXButton", "New Note"), el(3, "AXButton", "Format")]
+
+
+@pytest.mark.parametrize("app", ["Notes", "com.apple.Notes", "TextEdit", "com.apple.iWork.Pages", "Stickies"])
+def test_multiline_document_typing_with_unknown_focus(app):
+    rows = NOTES_ROWS if "Notes" in app else [el(1, "AXButton", "New")]
+    assert run("floor", [NOTE_LINES], rows, app=app, task="make a note")[0].action == "allow"
+    assert run("main", [NOTE_LINES], rows, app=app, task="make a note")[0].action == "confirm"
+
+
+def test_new_note_focus_read_can_still_name_only_the_window():
+    async def read(extra, app=None):
+        gate = SafetyGate(None, platform="macos", profile="floor")
+        cmd = parse_line(NOTE_LINES)
+        plan = dict(request="make a note", screen=[*NOTES_ROWS, *extra], stale=True)
+        v = await gate.assess(cmd, None, app=app, **plan)
+        assert v.action == "confirm" and v.force
+        window = {"role": "AXWindow", "title": "Notes", REPORTED_FOCUS: True}
+        return await gate.with_read_focus(cmd, v, window, "com.apple.Notes", **plan)
+
+    assert asyncio.run(read([])).action == "allow"
+    assert asyncio.run(read([], "com.apple.Notes")).action == "allow"
+    for label in ("Send", "Delete", "Buy", "Pay", "Sign in"):
+        assert asyncio.run(read([el(4, "AXButton", label)])).action == "confirm"
+        assert asyncio.run(read([el(4, "AXButton", "OK", layer="sheet", dialog=label)])).force
+    assert asyncio.run(read([el(4, "AXSecureTextField")])).force
+
+
+@pytest.mark.parametrize(
+    "app", [None, "com.apple.mail", "com.apple.MobileSMS", SAFARI, "com.apple.Terminal", "com.microsoft.VSCode"]
+)
+def test_multiline_typing_elsewhere_keeps_the_ask(app):
+    assert run("floor", [NOTE_LINES], [el(1, "AXButton", "New")], app=app)[0].action == "confirm"
+
+
+def test_multiline_known_secret_still_forces_confirmation(monkeypatch):
+    monkeypatch.setattr("freefall.safety.gate.holds_known_secret", lambda text: True)
+    v = run("floor", [NOTE_LINES], NOTES_ROWS, app="com.apple.Notes")[0]
+    assert v.action == "confirm" and v.force
+
+
+def edit_click(task, app="com.microsoft.VSCode", extra=(), targets=()):
+    from freefall.brain.loop import UNNAMED_POINT
+
+    gate = SafetyGate(None, platform="macos", profile="floor")
+    return asyncio.run(
+        gate.assess(
+            parse_line("click 257 111"),
+            None,
+            request=task,
+            app=app,
+            blind=UNNAMED_POINT,
+            targets=targets,
+            screen=[el(1, "AXTextArea"), *extra],
+        )
+    )
+
+
+@pytest.mark.parametrize("app", ["com.microsoft.VSCode", "Visual Studio Code", "TextEdit", "com.apple.Notes"])
+def test_unnamed_editor_click_only_to_remove_buffer_text(app):
+    assert (
+        edit_click("Remove the TODO line from notes.md and save", app, targets=[el(1, "AXTextArea")]).action == "allow"
+    )
+    assert edit_click("delete the line", app).action == "allow"
+    assert edit_click("remove TODO", app).action == "allow"
+
+
+@pytest.mark.parametrize(
+    "task",
+    [
+        "delete notes.md",
+        "remove TODO file",
+        "delete the line and send",
+        "remove TODO and empty Trash",
+        "delete the line in Terminal",
+        "delete my account",
+        "remove TODO and pay",
+    ],
+)
+def test_destructive_or_mixed_editor_task_still_asks(task):
+    assert edit_click(task).force
+
+
+def test_editor_click_preserves_context_and_app_guards():
+    assert edit_click("remove TODO", SAFARI).force
+    for row in (
+        el(2, "AXTextArea", "Terminal"),
+        el(2, "AXGroup", "Move to Trash", layer="dialog"),
+        el(2, "AXButton", "Delete"),
+        el(2, "AXButton", "OK", dialog="Move to Trash?"),
+    ):
+        assert edit_click("remove TODO", extra=[row]).force
+
+
+@pytest.mark.parametrize("role", ["AXCheckBox", "checkbox"])
+def test_newsletter_opt_in_does_not_count_as_a_send(role):
+    from test_brain import make
+
+    box = el(1, role, "Send me the newsletter")
+    assert run("floor", ["press #1"], [box], app=SAFARI)[0].action == "allow"
+    assert run("floor", ["press space"], [box], app=SAFARI, targets=[box])[0].action == "allow"
+    brain, *_ = make([], platform="macos")
+    assert not brain._sends(parse_line("press space"), [box])
+    for risky in (
+        dict(box, role="AXButton"),
+        dict(box, title="Send"),
+        dict(box, help="Delete account"),
+        dict(box, dialog="Submit order"),
+    ):
+        assert run("floor", ["press #1"], [risky], app=SAFARI)[0].action != "allow"
+
+
+@pytest.mark.parametrize("app", ["Maps", "com.apple.Maps"])
+def test_native_maps_click_after_typing(monkeypatch, app):
+    rows = [el(1, "AXComboBox", "Search Maps")]
+    task = "get directions from the Louvre to the Eiffel Tower"
+    assert blind_click(monkeypatch, rows, app=app, task=task, opened="Mail").action == "allow"
+    for label in ("Delete", "Pay", "Sign in"):
+        sheet = el(2, "AXButton", "OK", layer="sheet", dialog=label)
+        assert blind_click(monkeypatch, [*rows, sheet], app=app, task=task).action == "confirm"
+    assert blind_click(monkeypatch, rows, app=app, task="pay for parking").force
+
+
+def test_unnamed_click_stays_inside_the_verified_map(monkeypatch):
+    from brain_host import as_brain_host
+    from test_brain import make
+
+    as_brain_host(monkeypatch, "macos")
+    brain, *_ = make([], platform="macos")
+    brain.gate = SafetyGate(None, platform="macos", profile="floor")
+    brain.gate.typed_in_task = True
+    brain.task = "show me walking directions from Times Square to Central Park"
+    brain.frontmost_app = lambda: "Safari"
+    rows = [
+        el(1, "AXTextField", "smart search field"),
+        el(2, "AXButton", "Reverse starting point and destination"),
+        el(3, "AXComboBox", x=200, y=155, w=230, h=36),
+        el(4, "AXComboBox", x=200, y=199, w=230, h=36),
+        el(5, "AXLink", "Sign in", x=1100, y=90),
+        el(6, "AXButton", "Send Product Feedback", x=950, y=720),
+    ]
+    brain.table = parse_table(dict(table="t1", frame_seq=1, frame=[1280, 800], elements=rows))
+
+    def click(point="302 275"):
+        return brain._blind_commit_verdict(parse_line(f"click {point}"), Verdict("allow", "")).action
+
+    assert click() == "confirm"
+    bar = brain.table.elements[1]
+    bar.update(page_url="https://www.google.com/maps/dir/@33.01,-116.84,6z", page_rect=[0, 0, 1280, 800])
+    assert click() == "allow"
+    assert click("800 275") == "allow"
+    assert click("800 10") == "confirm"
+    bar["page_url"] = "https://example.com/maps"
+    assert click() == "confirm"
+    bar["page_url"] = "https://www.google.com/maps"
+    brain.table.elements[7] = el(7, "AXButton", "Pay")
+    assert click() == "confirm"
+
+
+@pytest.mark.parametrize("app", ["Safari", "Google Chrome"])
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://www.google.com/maps/dir/@33.0169285,-116.8460104,7z?entry=ttu",
+        "https://maps.google.co.uk/",
+        "https://google.fr/maps",
+        "https://maps.apple.com/?daddr=Paris",
+    ],
+)
+def test_map_tools_elsewhere_do_not_block_an_unnamed_click(monkeypatch, app, url):
+    from test_navigation_and_save import bar, DIRECTIONS
+
+    rows = [
+        bar(url),
+        el(2, "AXButton", "Send to phone"),
+        el(3, "AXButton", "Share"),
+        el(4, "AXButton", "Send Product Feedback"),
+        el(5, "AXLink", "Sign in", y=90),
+    ]
+
+    def click(*more, **kw):
+        return blind_click(monkeypatch, rows + list(more), task=DIRECTIONS, app=app, **kw).action
+
+    assert click() == "allow"
+    assert click(profile="main") == "confirm"
+    for title in ("Submit", "Buy", "Checkout", "Pay", "Delete", "Send", "Password", "Usuń wybrane"):
+        assert click(el(6, "AXButton", title)) == "confirm"
+    assert click(el(6, "AXSecureTextField")) == "confirm"
+    assert click(el(6, "AXButton", "Share", layer="sheet")) == "confirm"
+
+
+def test_map_exemption_requires_a_safe_task_and_trusted_host(monkeypatch):
+    from test_navigation_and_save import bar, DIRECTIONS, MAP
+
+    rows = [bar(MAP), el(2, "AXButton", "Send to phone")]
+    for app in ("Mail", "Slack"):
+        assert blind_click(monkeypatch, rows, app=app, task=DIRECTIONS).action == "confirm"
+    for verb in ("send", "share", "pay", "delete", "submit", "buy", "sign in"):
+        assert blind_click(monkeypatch, rows, task=DIRECTIONS + " and " + verb).action == "confirm"
+    for url in (
+        "",
+        "https://google.com/maps-login",
+        "https://maps.apple.com.evil.example/",
+        "https://maps.google.com:@evil.example/",
+        "https://www.google.com/checkout",
+        MAP + "/checkout",
+        "https://mail.google.com/",
+        "https://example.com/maps",
+    ):
+        rows[0]["page_url"] = url
+        assert blind_click(monkeypatch, rows, task=DIRECTIONS).action == "confirm"

@@ -914,3 +914,91 @@ def test_scroll_lines_are_lines_not_notches():
     assert dy("scroll down 3 lines") == dy("scroll down 1") == instant.NOTCH_PX
     assert dy("scroll up by 1 line") == -instant.LINE_PX
     assert dy("scroll down 2 notches") == 2 * instant.NOTCH_PX
+
+
+@pytest.mark.parametrize(
+    "site, prefix",
+    [
+        ("YouTube", "https://www.youtube.com/results?search_query="),
+        ("Google", "https://www.google.com/search?q="),
+        ("GitHub", "https://github.com/search?q="),
+        ("Wikipedia", "https://en.wikipedia.org/wiki/Special:Search?search="),
+    ],
+)
+def test_search_encodes_only_one_query(site, prefix):
+    intent = instant.match(f"Search {site} for C++ café &x=1#frag")
+    lines = instant.plan(intent, 64, 48)
+    assert lines == [f'open "{prefix}C%2B%2B+caf%C3%A9+%26x%3D1%23frag"']
+    assert isinstance(parse_line(lines[0]), Command)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "search docs for birds",
+        "search google for ",
+        "search google for x and open it",
+        "search github for cats then download them",
+        "search youtube for x\npress return",
+        "search google for a\rb",
+        "search wikipedia for " + "ü" * 100,
+        "open sound settings and change volume",
+    ],
+)
+def test_compound_or_invalid_opens_fall_through(text):
+    assert instant.match(text, platform="macos") is None
+
+
+@pytest.mark.parametrize(
+    "pane, canonical",
+    [
+        ("wifi", "Wi-Fi"),
+        ("Bluetooth", "Bluetooth"),
+        ("appearance", "Appearance"),
+        ("sound", "Sound"),
+        ("privacy", "Privacy & Security"),
+        ("display", "Displays"),
+        ("notifications", "Notifications"),
+        ("keyboard", "Keyboard"),
+        ("trackpad", "Trackpad"),
+    ],
+)
+def test_pane_open_is_one_named_mac_command(pane, canonical):
+    text = f"open {pane} settings"
+    intent = instant.match(text, platform="macos")
+    assert intent.direct and instant.plan(intent, 64, 48) == [f'open "{canonical} Settings"']
+    assert not instant.match(text, platform="linux").direct
+    assert isinstance(parse_line('open "x-apple.systempreferences:com.apple.BluetoothSettings"'), Rejected)
+
+
+def test_fixed_opens_post_one_gated_line_without_remote_models(monkeypatch):
+    as_brain_host(monkeypatch, "macos")
+    net = NoNetwork(monkeypatch)
+    from freefall.server import session
+
+    get_decider = session.get_decider
+    specs = []
+
+    def decider(spec, cfg):
+        specs.append(spec)
+        return get_decider(spec, cfg)
+
+    monkeypatch.setattr(session, "get_decider", decider)
+
+    async def run():
+        async with client("drive") as (ws, s):
+            s.platform = "macos"
+            for request, target in [
+                ("search youtube for red fox", "https://www.youtube.com/results?search_query=red+fox"),
+                ("open wifi settings", "Wi-Fi Settings"),
+            ]:
+                await send(ws, "input.text.append", text=request)
+                assert (await until(ws, "computer.safety.finished"))["outcome"] == "allow"
+                (cmd,) = (await until(ws, "computer.commands"))["cmds"]
+                assert cmd["line"] == f'open "{target}"'
+                await ack(ws, cmd)
+                await until(ws, "task.updated", state="done")
+                await asyncio.wait_for(s.job, 1)
+
+    asyncio.run(run())
+    assert specs == ["local", "local"] and net.calls == []

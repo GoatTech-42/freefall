@@ -116,9 +116,19 @@ public struct CompanionNotice: Equatable, Sendable {
     }
 
     /// Back after a lost connection.
-    public static let reconnected = CompanionNotice(
-        short: "Back online",
-        full: "Freefall is connected to the brain again. A task that was running when the connection dropped was stopped; ask again to run it.")
+    public static let reconnected = backOnline(after: "")
+
+    /// Back after a lost connection, saying why it dropped (public #3540):
+    /// `reason` is the drop reason the reconnecting notice showed (the close
+    /// code and reason, or the network error), on one line. Never task,
+    /// typed or screen text: the app has none in it.
+    public static func backOnline(after reason: String) -> CompanionNotice {
+        let why = fit(reason, limit: 160)
+        return CompanionNotice(
+            short: "Back online",
+            full: "Freefall is connected to the brain again" + (why.isEmpty ? "" : " (it dropped: \(why))")
+                + ". A task that was running when the connection dropped was stopped; ask again to run it.")
+    }
 
     /// Every try failed: the user decides what next.
     public static func gaveUp(reason: String, tries: Int) -> CompanionNotice {

@@ -144,6 +144,8 @@ class LocalMac(TartVM):
     # --trace-gate: the brain runs through helpers/brain_trace.py, which adds
     # gate verdicts and client.state arrivals to each session's run log.
     trace: bool = False
+    # The hard pack needs the checkpoint reader from the same checkout.
+    checkout_trace: bool = False
     # --drive-allow (MODE=default): the traced brain answers each task's first
     # Drive ask card Allow; every reset sets driveConsent false first.
     drive_allow: bool = False
@@ -197,6 +199,8 @@ class LocalMac(TartVM):
         stale = []
         for f in sorted(checkout.iterdir()):
             if f.is_file():
+                if self.checkout_trace and f.name == "brain_trace.py":
+                    continue  # start() uses this checkout's file directly
                 there = installed / f.name
                 if not there.is_file() or there.read_bytes() != f.read_bytes():
                     stale.append(f.name)
@@ -243,7 +247,8 @@ class LocalMac(TartVM):
                 ["/bin/bash", str(self.home / "E2E" / "helpers" / "agent_service.sh")], env, logs / "service.log"
             )
         )
-        entry = [str(self.home / "E2E" / "helpers" / "brain_trace.py")] if self.trace else ["-m", "freefall.cli"]
+        helpers = CHECKOUT_HELPERS if self.checkout_trace else self.home / "E2E" / "helpers"
+        entry = [str(helpers / "brain_trace.py")] if self.trace else ["-m", "freefall.cli"]
         brain = [self.python, *entry, "serve", "--runs-dir", str(self.home / "E2E" / "app-runs")]
         self.processes.append(self.launch(brain, env, logs / "brain.log"))
         self.focus = self.set_focus("on")
@@ -309,6 +314,57 @@ class LocalMac(TartVM):
         r = self.exec("defaults read ai.freefall.app mode", timeout=30, check=False)
         return r.stdout.strip() if r.returncode == 0 else ""
 
+    def ensure_hard_site(self) -> None:
+        """Install the three checkout assets on a standard test image.
+        The standard loopback server reads files per request. Restart only
+        its LaunchAgent if it does not serve the expected bytes.
+        """
+        from http.client import HTTPConnection, HTTPException
+
+        site = self.home / "E2E" / "site"
+        site.mkdir(parents=True, exist_ok=True)
+        assets = {}
+        for name in ("hard-board.html", "hard-desk.html", "hard-desk.js"):
+            data = (CHECKOUT_HELPERS.parent / "site" / name).read_bytes()
+            assets[name] = data
+            target = site / name
+            if not target.is_file() or target.read_bytes() != data:
+                tmp = target.with_suffix(target.suffix + ".tmp")
+                tmp.write_bytes(data)
+                tmp.replace(target)
+
+        def missing():
+            for name, data in assets.items():
+                conn = HTTPConnection("127.0.0.1", 8080, timeout=2)
+                try:
+                    conn.request("GET", "/" + name, headers={"Cache-Control": "no-cache"})
+                    response = conn.getresponse()
+                    if response.status != 200 or response.read(len(data) + 1) != data:
+                        return name
+                except (OSError, HTTPException):
+                    return name
+                finally:
+                    conn.close()
+            return None
+
+        if not missing():
+            return
+        label = "ai.freefall.e2e.site"
+        domain = "gui/$(id -u)"
+        service = f"{domain}/{label}"
+        self.exec(
+            f"launchctl kickstart -k {service} || "
+            f'launchctl bootstrap {domain} "$HOME/Library/LaunchAgents/{label}.plist"',
+            timeout=15,
+            check=False,
+        )
+        for _ in range(20):
+            time.sleep(0.5)
+            bad = missing()
+            if not bad:
+                return
+        raise RuntimeError(f"harness: {label} did not serve this checkout's http://127.0.0.1:8080/{bad}")
+
     def reset(self) -> None:
         """Back to the base state: what a fresh clone of the base image is for Tart.
 
@@ -319,6 +375,8 @@ class LocalMac(TartVM):
         and the case it followed), and the case fails as harness only when that
         does not hold; without it the case fails here, naming the mode it found."""
         self.web_probe = None
+        if self.next_case and "hard" in self.next_case.get("tags", []) and "safari" in self.next_case["tags"]:
+            self.ensure_hard_site()
         if is_web_case(self.next_case):
             self.check_web_before_reset()
         self.exec(f"{HELPERS}/local_reset.sh restore", timeout=600)

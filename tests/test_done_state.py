@@ -210,6 +210,40 @@ def test_the_asked_day_comes_from_the_schedule_words_only():
     assert done_state.asked_day("remind me about tomorrow's call") is None
 
 
+def test_the_day_after_tomorrow_is_two_days_on_not_tomorrow():
+    # Public #3618: on Monday "the day after tomorrow" is Wednesday; its last
+    # word was read as tomorrow, so Tuesday stood and Wednesday was sent back.
+    task = "Remind me the day after tomorrow at 9 am to call mum"
+    assert done_state.asked_day(task) == "the day after tomorrow"
+    for shown in ("Tomorrow", "Tuesday", "Today"):
+        assert done_state.reminder_wrong_day(task, reminder_table(shown), today=MONDAY) == (
+            "the reminder shows another day than the day after tomorrow"
+        ), shown
+    assert done_state.reminder_wrong_day(task, reminder_table("Wednesday"), today=MONDAY) is None
+    # Counted from the day it runs, across a year end: Thursday Dec 31 -> Saturday.
+    thursday = datetime.date(2026, 12, 31)
+    assert done_state.reminder_wrong_day(task, reminder_table("Saturday"), today=thursday) is None
+    assert done_state.reminder_wrong_day(task, reminder_table("Friday"), today=thursday) is not None
+    # With or without "the", in any case and spacing.
+    assert done_state.asked_day("remind me Day  After tomorrow to call mum") == "the day after tomorrow"
+    # Plain tomorrow is unchanged; two different days or a possessive are not judged.
+    assert done_state.asked_day(REMIND) == "tomorrow"
+    assert done_state.asked_day("remind me tomorrow or the day after tomorrow") is None
+    assert done_state.asked_day("remind me about the day after tomorrow's meeting") is None
+
+
+def test_the_day_after_tomorrow_is_not_part_of_the_title():
+    task = "Remind me to call mum the day after tomorrow at 9 am"
+    assert done_state.reminder_words(task) == ["call", "mum"]
+    row = dict(role="AXCell", label="Incomplete, Call mum, Reminders, Wednesday at 9:00 AM")
+    assert done_state.reminder_untitled(task, [row], today=MONDAY) is None
+    # Another title on that day is still sent back.
+    other = dict(row, label="Incomplete, Buy milk, Reminders, Wednesday at 9:00 AM")
+    assert done_state.reminder_untitled(task, [other], today=MONDAY) == (
+        'no reminder for the day after tomorrow has "call mum" in its title'
+    )
+
+
 def test_a_dated_reminder_or_a_reminder_with_no_time_asked_stands():
     assert done_state.against_task(REMIND, [scheduled(1)]) is None
     assert done_state.against_task(REMIND, [scheduled(3)]) is None
@@ -256,7 +290,7 @@ def run(after, *, early=None, p=0.95):
 
 
 def told(planner):
-    return "\n".join(c["messages"][1].content for c in planner.calls[1:])
+    return "\n".join(c["messages"][-1].content for c in planner.calls[1:])
 
 
 def test_a_written_done_on_a_15_minute_timer_is_sent_back_then_ends_not_done():

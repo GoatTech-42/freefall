@@ -189,4 +189,28 @@ struct ProviderSwitchConsentTests {
         #expect(!s.live && s.liveDetail == nil && s.overlay.model.state != .listening)
         #expect(calls.specs.isEmpty)
     }
+
+    @Test func decliningDisclosureSendsNoFramesAndKeepsConsentUnchanged() {
+        let (s, calls) = localUser()
+        pick("Anthropic", s)
+        #expect(s.needsDisclosure && !s.disclosureAccepted)
+        s.declineDisclosure()
+        #expect(!s.disclosureAccepted)
+        #expect(s.session == nil && s.status == .off)
+        #expect(!s.overlay.model.sharingWholeScreen)
+        #expect(calls.specs.isEmpty)
+    }
+
+    @Test func wholeScreenIndicatorReflectsCaptureModeOnSessionStart() {
+        let (s, _) = localUser()
+        s.autoStartBrain = false
+        s.captureMode = .screen
+        s.openSession(at: URL(string: "ws://127.0.0.1:8765/v1/session")!)
+        #expect(s.overlay.model.sharingWholeScreen)
+        // Switching to Private mode clears the whole-screen indicator.
+        s.captureMode = .app
+        s.privateApp = "Safari"
+        s.openSession(at: URL(string: "ws://127.0.0.1:8765/v1/session")!)
+        #expect(!s.overlay.model.sharingWholeScreen)
+    }
 }

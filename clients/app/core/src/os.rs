@@ -198,6 +198,7 @@ impl BackendFactory for OsFactory {
                 control: None,
                 opener: None,
                 base_url: None,
+                window_changed: real.window_changed,
             },
         })
     }
@@ -279,6 +280,7 @@ impl BackendFactory for OsFactory {
                 control: None,
                 opener: Some(Box::new(freefall_windows::win::open::open_line)),
                 base_url: None,
+                window_changed: None,
             },
         })
     }

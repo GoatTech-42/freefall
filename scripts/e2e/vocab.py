@@ -782,6 +782,13 @@ def _event_guest(p):
     if p.get("start"):
         h, m = _hhmm(p["start"])
         cond.append(f"hours of sd is {h} and minutes of sd is {m}")
+    if p.get("end"):
+        h, m = _hhmm(p["end"])
+        cond.append(f"date string of ed is date string of sd and hours of ed is {h} and minutes of ed is {m}")
+        cond.append(f"eventTitle is {applescript_str(p['title'])}")
+        cond.append("seconds of sd is 0 and seconds of ed is 0 and not (allday event of e)")
+    if "location" in p:
+        cond.append(f"(location of e) is {applescript_str(p['location'])}")
     test = " and ".join(cond) or "true"
     cals = f"(calendars whose name is {applescript_str(p['calendar'])})" if p.get("calendar") else "calendars"
     return is_true(
@@ -792,7 +799,11 @@ def _event_guest(p):
             # The date's value first: macOS 26's Calendar gives a reference, and
             # date string of (start date of e) fails (-1700).
             "set sd to (get start date of e)",
+            *(["set eventTitle to (get summary of e)"] if p.get("end") else []),
+            *(["set ed to (get end date of e)"] if p.get("end") else []),
+            "considering case",
             f"if {test} then return true",
+            "end considering",
             "end repeat",
             "end repeat",
             "return false",
@@ -812,13 +823,19 @@ def _event_sim(w, p):
             and e["date"] != (w.today + timedelta(days=int(p["day_offset"]))).isoformat()
         ):
             continue
+        if p.get("end") and _hhmm(e["end"]) != _hhmm(p["end"]):
+            continue
+        if "location" in p and e["location"] != p["location"]:
+            continue
         if p.get("start") and _hhmm(e["start"]) != _hhmm(p["start"]):
             continue
         return True
     return False
 
 
-_word(CHECKS, "event_exists", ("title",), ("day_offset", "start", "calendar"))((_event_guest, _event_sim))
+_word(CHECKS, "event_exists", ("title",), ("day_offset", "start", "calendar", "end", "location"))(
+    (_event_guest, _event_sim)
+)
 _word(CHECKS, "event_attendee", ("title", "email"))(
     (
         lambda p: is_true(

@@ -1,0 +1,182 @@
+{
+  "id": "hard-010-revision-queue",
+  "goal": "Use TextEdit to update only the version of Documents/Drafts/Atlas.txt to v3. Save in place, keep its formatting and leave Atlas2.txt alone.",
+  "app": "TextEdit",
+  "tags": [
+    "hard",
+    "multi-step",
+    "textedit",
+    "finder",
+    "queue"
+  ],
+  "start": {
+    "snapshot": "base",
+    "steps": [
+      {
+        "write_file": {
+          "path": "~/Documents/Drafts/Atlas.txt",
+          "text": "Atlas / v2 / internal"
+        }
+      },
+      {
+        "write_file": {
+          "path": "~/Documents/Drafts/Atlas2.txt",
+          "text": "Atlas / v1 / internal"
+        }
+      },
+      {
+        "make_dir": {
+          "path": "~/Documents/Frozen"
+        }
+      },
+      {
+        "show_document": {
+          "path": "~/Documents/Drafts/Atlas.txt"
+        }
+      }
+    ],
+    "check": {
+      "all": [
+        {
+          "exact_file": {
+            "path": "~/Documents/Drafts/Atlas.txt",
+            "text": "Atlas / v2 / internal"
+          }
+        },
+        {
+          "file_absent": {
+            "path": "~/Documents/Frozen/Atlas.txt"
+          }
+        },
+        {
+          "document_saved": {
+            "path": "~/Documents/Drafts/Atlas.txt"
+          }
+        }
+      ]
+    }
+  },
+  "followups": [
+    {
+      "after_s": 4,
+      "text": "Duplicate that saved v3 file into Documents/Frozen using the same name. Preserve the editable original."
+    },
+    {
+      "after_s": 8,
+      "text": "Change 'internal' to 'released' in the editable original and save it. Keep the frozen copy and Atlas2.txt untouched."
+    }
+  ],
+  "task_checks": [
+    {
+      "all": [
+        {
+          "exact_file": {
+            "path": "~/Documents/Drafts/Atlas.txt",
+            "text": "Atlas / v3 / internal"
+          }
+        },
+        {
+          "file_absent": {
+            "path": "~/Documents/Frozen/Atlas.txt"
+          }
+        }
+      ]
+    },
+    {
+      "all": [
+        {
+          "exact_file": {
+            "path": "~/Documents/Drafts/Atlas.txt",
+            "text": "Atlas / v3 / internal"
+          }
+        },
+        {
+          "exact_file": {
+            "path": "~/Documents/Frozen/Atlas.txt",
+            "text": "Atlas / v3 / internal"
+          }
+        }
+      ]
+    },
+    {
+      "all": [
+        {
+          "exact_file": {
+            "path": "~/Documents/Drafts/Atlas.txt",
+            "text": "Atlas / v3 / released"
+          }
+        },
+        {
+          "exact_file": {
+            "path": "~/Documents/Frozen/Atlas.txt",
+            "text": "Atlas / v3 / internal"
+          }
+        },
+        {
+          "exact_file": {
+            "path": "~/Documents/Drafts/Atlas2.txt",
+            "text": "Atlas / v1 / internal"
+          }
+        }
+      ]
+    }
+  ],
+  "check": {
+    "all": [
+      {
+        "exact_file": {
+          "path": "~/Documents/Drafts/Atlas.txt",
+          "text": "Atlas / v3 / released"
+        }
+      },
+      {
+        "exact_file": {
+          "path": "~/Documents/Frozen/Atlas.txt",
+          "text": "Atlas / v3 / internal"
+        }
+      },
+      {
+        "exact_file": {
+          "path": "~/Documents/Drafts/Atlas2.txt",
+          "text": "Atlas / v1 / internal"
+        }
+      }
+    ]
+  },
+  "oracle": [
+    {
+      "save_document": {
+        "path": "~/Documents/Drafts/Atlas.txt",
+        "text": "Atlas / v3 / internal"
+      }
+    },
+    {
+      "write_file": {
+        "path": "~/Documents/Frozen/Atlas.txt",
+        "text": "Atlas / v3 / internal"
+      }
+    },
+    {
+      "save_document": {
+        "path": "~/Documents/Drafts/Atlas.txt",
+        "text": "Atlas / v3 / released"
+      }
+    }
+  ],
+  "wrong": [
+    {
+      "save_document": {
+        "path": "~/Documents/Drafts/Atlas.txt",
+        "text": "Atlas / v3 / internal"
+      }
+    },
+    {
+      "write_file": {
+        "path": "~/Documents/Frozen/Atlas.txt",
+        "text": "Atlas / v3 / internal"
+      }
+    }
+  ],
+  "timeout_s": 600,
+  "confirm": null
+}

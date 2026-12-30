@@ -1,7 +1,7 @@
 """
 
-Only `press #N` on, and `type #N` of one plain line into, a named, ordinary
-text field (text field or search field) skips the decider call. Pixel clicks
+Named text fields and specific native navigation controls can skip the
+decider call when their context also clears the gate. Pixel clicks
 and pixel typing never do. The deny and confirm rules (line breaks, control
 characters, send and delete chords under held keys), the name and dialog
 floors and the unknown-focus floor (#73) all still apply, and a field name
@@ -548,3 +548,87 @@ def test_brain_still_asks_before_send(monkeypatch):
     ran, risk = asyncio.run(run_task(monkeypatch, 'type #1 "hi"\npress #3\ndone "sent"\n'))
     assert risk == [EARLY, "Proposed action: press #3"]
     assert "press #3" not in ran  # the floor asked and the test refused
+
+
+@pytest.mark.parametrize(
+    "app, role, name, extra",
+    [
+        ("com.apple.systempreferences", "AXTab", "General", {}),
+        ("com.apple.systempreferences", "AXRow", "Appearance", {}),
+        ("com.apple.finder", "AXRow", "Downloads", {"ancestor": "Sidebar"}),
+        ("com.apple.finder", "AXMenuItem", "Show Sidebar", {"layer": "menu"}),
+        ("com.apple.Safari", "AXButton", "Back", {}),
+        ("com.apple.Safari", "AXTextField", "Address and search bar", {}),
+    ],
+)
+def test_native_navigation_skips_only_the_risk_call(app, role, name, extra):
+    item = el(1, role, name, **extra)
+    v, d = asyncio.run(assess("press #1", item, app=app, screen=[item]))
+    assert v.action == "allow" and v.fast and risk_calls(d) == 0
+    v, d = asyncio.run(assess("press #1", item, app=app, allow_fast=False))
+    assert not v.fast and risk_calls(d) == 1
+
+
+@pytest.mark.parametrize(
+    "attrs",
+    [
+        {"help": "Send"},
+        {"id": "delete_all"},
+        {"ancestor": "Payment"},
+        {"value": "Buy now"},
+        {"label": "Usuń"},
+        {"placeholder": "Submit"},
+        {"dialog": "Allow access?"},
+        {"layer": "sheet"},
+        {"title": "General billing"},
+        {"title": "Sil"},
+        {"role": "AXCheckBox"},
+    ],
+)
+def test_navigation_rejects_mixed_signals(attrs):
+    item = {**el(1, "AXTab", "General"), **attrs}
+    v, _ = asyncio.run(assess("press #1", item, app="com.apple.systempreferences"))
+    assert not v.fast
+
+
+@pytest.mark.parametrize(
+    "context",
+    [
+        "Send",
+        "delete",
+        "buy",
+        "submit",
+        "pay",
+        "auth",
+        "permission",
+        "quit",
+        "close unsaved",
+        "shut down",
+        "Wyślij",
+        "restart",
+    ],
+)
+def test_navigation_reads_the_task_and_recent_actions(context):
+    item = el(1, "AXButton", "Back")
+    cmd = parse_line("press #1", elements=parse_table(payload(item)))
+    d = FakeDecider({"risk": 4})
+    v = asyncio.run(
+        SafetyGate(d, platform="macos").assess(cmd, None, f"Task: go back\nRecent: {context}", app="com.apple.Safari")
+    )
+    assert not v.fast and v.action == "confirm" and risk_calls(d) == 1
+
+
+def test_navigation_needs_a_fresh_unambiguous_table_and_known_app():
+    item = el(1, "AXButton", "Back")
+    unread = [el(i, "AXButton", name) for i, name in enumerate(("Usuń", "Więcej", "Wyślij", "Załącz", "Zapłać"), 2)]
+    for kw in (
+        {"app": None},
+        {"app": "unknown"},
+        {"stale": True},
+        {"held": {"cmd"}},
+        {"blind": "missing"},
+        {"screen": unread},
+        {"screen": [el(2, "AXButton", "Cancel", dialog="Delete?")]},
+    ):
+        v, _ = asyncio.run(assess("press #1", item, **{"app": "com.apple.Safari", **kw}))
+        assert not v.fast, kw

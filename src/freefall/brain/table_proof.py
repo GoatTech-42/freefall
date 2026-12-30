@@ -406,6 +406,10 @@ def pause_proved(task: str, lines: list[Ran], rows_after: list[dict], turn: int 
     )
 
 
+MAP_VIEW = re.compile(r"\b(?:3[ -]?d|satellite|map[ -]view|street[ -]view|flyover)\b", re.I)
+MAP_VIEW_CHECK = "verify the requested map view visually before finishing"
+
+
 def prove(
     task: str,
     lines: list[Ran],
@@ -424,6 +428,9 @@ def prove(
     `clean` is False when a line of the task was refused, denied or skipped;
     `same_task` False when the task text changed during the run;
     `decider_ok` False when the decision model failed in this run."""
+    # A label such as "3D mode" also appears when the mode is off.
+    if MAP_VIEW.search(task):
+        return MAP_VIEW_CHECK
     tw = words(task)
     content = [w for w in dict.fromkeys(tw) if w not in SKIP]
     if not content:

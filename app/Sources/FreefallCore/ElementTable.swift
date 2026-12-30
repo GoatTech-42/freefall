@@ -293,9 +293,19 @@ public enum ElementOrdering {
     /// then disabled ones, then text and images), each group in reading
     /// order; capped at `limit` and numbered from 1. Returns the entries and
     /// whether any were cut.
+    /// Grid and list rows/cells rank after primary controls (buttons, fields,
+    /// tabs, menus) so dense calendars or file lists never push toolbar
+    /// controls past the 150-row cap.
+    static let listItemRoles: Set<String> = ["AXCell", "AXRow"]
+
     public static func numbered<Ref>(_ items: [ElementEntry<Ref>], limit: Int = defaultLimit) -> ([ElementEntry<Ref>], Bool) {
         func group(_ e: ElementEntry<Ref>) -> Int {
-            (e.info.layer == nil ? 3 : 0) + (e.actionable ? (e.snapshot.enabled ? 0 : 1) : 2)
+            let base = e.info.layer == nil ? 4 : 0
+            if e.actionable {
+                if !e.snapshot.enabled { return base + 2 }
+                return listItemRoles.contains(e.info.role) ? base + 1 : base
+            }
+            return base + 3
         }
         let sorted = items.enumerated().sorted { a, b in
             let ka = (group(a.element), a.element.info.y / 8, a.element.info.x, a.offset)

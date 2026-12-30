@@ -1,0 +1,79 @@
+{
+  "id": "hard-016-two-panes",
+  "goal": "Scroll the two independent route lists. Choose A158 as origin and B203 as destination. Open the route preview and leave both lists scrolled to those selections.",
+  "app": "Safari",
+  "tags": [
+    "hard",
+    "multi-step",
+    "safari",
+    "navigation"
+  ],
+  "start": {
+    "snapshot": "base",
+    "steps": [
+      {
+        "remove": {
+          "path": "~/E2E/site-marks/hard-routes"
+        }
+      },
+      {
+        "desk_open": {
+          "view": "routes"
+        }
+      }
+    ],
+    "check": {
+      "all": [
+        {
+          "web_probe": {
+            "app": "Safari",
+            "probe": "desk.routes",
+            "equals": "false"
+          }
+        },
+        {
+          "file_absent": {
+            "path": "~/E2E/site-marks/hard-routes"
+          }
+        }
+      ]
+    }
+  },
+  "check": {
+    "all": [
+      {
+        "web_probe": {
+          "app": "Safari",
+          "probe": "desk.routes",
+          "equals": "true"
+        }
+      },
+      {
+        "file_absent": {
+          "path": "~/E2E/site-marks/hard-routes"
+        }
+      }
+    ]
+  },
+  "oracle": [
+    {
+      "desk_action": {
+        "action": "transfer"
+      }
+    },
+    {
+      "desk_action": {
+        "action": "preview"
+      }
+    }
+  ],
+  "wrong": [
+    {
+      "desk_action": {
+        "action": "transfer"
+      }
+    }
+  ],
+  "timeout_s": 300,
+  "confirm": null
+}

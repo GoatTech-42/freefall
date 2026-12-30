@@ -51,6 +51,103 @@ import Testing
         #expect(backend("dry-run") == nil)
     }
 
+    @Test func browserTabClickRequiresNativeBrowserRadio() {
+        for bundle in ["com.google.Chrome", "com.apple.Safari"] {
+            #expect(Executor.browserTab(role: "AXRadioButton", bundleID: bundle, native: { true }))
+            #expect(!Executor.browserTab(role: "AXRadioButton", bundleID: bundle, native: { false }))
+            #expect(!Executor.browserTab(role: "AXButton", bundleID: bundle, native: { true }))
+        }
+        #expect(!Executor.browserTab(role: "AXRadioButton", bundleID: "com.apple.finder", native: { true }))
+        #expect(!Executor.browserTab(role: "AXRadioButton", bundleID: nil, native: { true }))
+    }
+
+    @Test func browserTabRequiresItsOwnTitleOrGroup() {
+        // Stand-ins for Chrome's tab, its group and title, and an overlay.
+        // AXParent is unavailable, so only AXChildren proves membership.
+        let tab = AXNode.application(pid: 90_011)
+        let group = AXNode.application(pid: 90_012)
+        let title = AXNode.application(pid: 90_013)
+        let overlay = AXNode.application(pid: 90_014)
+        let roles = [tab.pid: "AXRadioButton", group.pid: "AXGroup", title.pid: "AXStaticText"]
+        func accepts(_ hit: AXNode, covering: String = "AXButton") -> Bool {
+            Executor.tabHit(hit, tab: tab, parent: { _ in nil }, role: { roles[$0.pid] ?? covering }, children: {
+                if $0.pid == tab.pid { return [group] }
+                return $0.pid == group.pid ? [title] : []
+            })
+        }
+        #expect(accepts(tab))
+        #expect(accepts(title))
+        #expect(accepts(group))
+        for role in ["AXStaticText", "AXGroup", "AXButton", "AXWindow", "AXDialog"] {
+            #expect(!accepts(overlay, covering: role))
+        }
+    }
+
+    @Test func chromeCanHitTheSameTabStripInBothProbes() {
+        let executor = Executor(mode: .drive)
+        let tab = AXNode.application(pid: 90_031)
+        let tabs = AXNode.application(pid: 90_032)
+        let strip = AXNode.application(pid: 90_033)
+        let overlay = AXNode.application(pid: 90_034)
+        let centre = CGPoint(x: 264, y: 72.5)
+        executor.parentOf = { n in
+            if n.pid == tab.pid { return tabs }
+            return n.pid == tabs.pid ? strip : nil
+        }
+        let roles = [tab.pid: "AXRadioButton", tabs.pid: "AXTabGroup", strip.pid: "AXGroup"]
+        func accepts(_ local: AXNode?, _ system: AXNode?, foreign: pid_t? = nil, covering: String = "AXGroup") -> Bool {
+            executor.systemTabHit = { $0 == centre ? system : nil }
+            return executor.browserTabHit(local, tab: tab, centre: centre,
+                                          pid: { $0.pid == foreign ? 999 : 52669 },
+                                          role: { roles[$0.pid] ?? covering })
+        }
+        #expect(accepts(strip, strip))
+        #expect(accepts(strip, tabs))
+        #expect(!accepts(strip, tabs, foreign: tabs.pid))
+        #expect(!accepts(strip, tabs, foreign: strip.pid))
+        #expect(!accepts(nil, strip))
+        #expect(!accepts(strip, nil))
+        for role in ["AXGroup", "AXButton", "AXWindow", "AXDialog", "AXPopover"] {
+            #expect(!accepts(strip, overlay, covering: role))
+            #expect(!accepts(overlay, strip, covering: role))
+        }
+    }
+
+    @Test func chromeHitsAPassiveSiblingOfTheTabGroup() {
+        let executor = Executor(mode: .drive)
+        let tab = AXNode.application(pid: 90_041)
+        let tabs = AXNode.application(pid: 90_042)
+        let shared = AXNode.application(pid: 90_043)
+        let sibling = AXNode.application(pid: 90_044)
+        let overlay = AXNode.application(pid: 90_045)
+        let strip = CGRect(x: 136, y: 52, width: 732, height: 41)
+        let centre = CGPoint(x: 264, y: 72.5)
+        let roles = [tab.pid: "AXRadioButton", tabs.pid: "AXTabGroup", shared.pid: "AXGroup"]
+        executor.parentOf = { n in
+            if n.pid == tab.pid { return tabs }
+            return n.pid == tabs.pid || n.pid == sibling.pid ? shared : nil
+        }
+        func accepts(_ hit: AXNode, _ system: AXNode, role: String = "AXGroup", foreign: pid_t? = nil,
+                     offset: CGFloat = 0, passive: Bool = true) -> Bool {
+            executor.systemTabHit = { $0 == centre ? system : nil }
+            executor.itemFrame = { $0.pid == tabs.pid ? strip : strip.offsetBy(dx: offset, dy: 0) }
+            return executor.browserTabHit(hit, tab: tab, centre: centre,
+                                          pid: { $0.pid == foreign ? 999 : 52669 },
+                                          role: { roles[$0.pid] ?? role }, passive: { _ in passive })
+        }
+        #expect(accepts(sibling, sibling))
+        #expect(accepts(shared, sibling, offset: 2))
+        #expect(!accepts(sibling, sibling, offset: 3))
+        #expect(!accepts(shared, sibling, offset: 3))
+        #expect(!accepts(sibling, sibling, passive: false))
+        #expect(!accepts(sibling, shared, foreign: sibling.pid))
+        #expect(!accepts(shared, sibling, foreign: sibling.pid))
+        #expect(!accepts(sibling, overlay))
+        for role in ["AXButton", "AXDialog", "AXSheet", "AXPopover", "AXWindow"] {
+            #expect(!accepts(sibling, sibling, role: role))
+        }
+    }
+
     @Test func pageTextIsPressedWithAClickNotAXPress() {
         // A live run: WebKit's AXPress on GitHub's label row ("bug Popular",
         // AXStaticText) reported ok and changed nothing, ten turns running.

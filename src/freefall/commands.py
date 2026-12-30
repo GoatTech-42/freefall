@@ -325,6 +325,41 @@ def _clean(line: str) -> str:
     return s
 
 
+# Options copied with the prompt's brackets: `click X Y [left] [x2]`, `hold
+# mouse [left]` (public #3630, #2397). Only on a point, #N or mouse line, so a
+# quoted label (`click "Align [left]"`) is never read as options.
+_OPTION_HEAD = re.compile(
+    rf"(?:((?:right_?)?click)\s+(?:{_NUM}[\s,]+{_NUM}|#\d+)|(?:hold|release)\s+mouse)(?![\w.])", re.I
+)
+_BRACKETED_OPTION = re.compile(r"\[\s*(left|right|middle|x[1-3])\s*\]", re.I)
+
+
+def _unbracket_options(s: str) -> str:
+    """`click 10 20 [left]` -> `click 10 20 left`: the brackets go only when
+    every option after the point is one button and one count at most (one
+    button for a mouse line, `right` for a right click), so conflicting
+    (`[left][right]`, `left [right]`), repeated or leftover options are
+    refused as written. Unbracketed lines are unchanged."""
+    m = _OPTION_HEAD.match(s)
+    tail = s[m.end() :] if m else ""
+    if not ("[" in tail or "]" in tail) or '"' in tail or "'" in tail:
+        return s
+    tail = _BRACKETED_OPTION.sub(r" \1 ", tail)
+    if "[" in tail or "]" in tail:
+        return s
+    options = [t.lower() for t in re.split(r"[\s,]+", tail) if t]
+    buttons = [t for t in options if t in {"left", "right", "middle"}]
+    counts = [t for t in options if re.fullmatch(r"x[1-3]", t)]
+    click = m.group(1)
+    ok = (
+        len(buttons) <= 1
+        and len(counts) <= (1 if click else 0)
+        and len(buttons) + len(counts) == len(options)
+        and (click is None or click.lower() == "click" or buttons in ([], ["right"]))
+    )
+    return " ".join((s[: m.end()] + tail).split()) if ok else s
+
+
 def _strip_notes(text: str) -> str:
     """Remove balanced [bracket] and (parenthesis) notes, respecting nested
     brackets and quotes (an element name may itself contain parentheses)."""
@@ -616,7 +651,9 @@ def parse_line(
     if not s or s.startswith("#") or s.startswith("//"):
         return None
     cut = _drop_comment(s)
-    out = _parse_cut(cut, width=width, height=height, index=index, elements=elements, grid=grid, named=named)
+    out = _parse_cut(
+        _unbracket_options(cut), width=width, height=height, index=index, elements=elements, grid=grid, named=named
+    )
     if isinstance(out, Command) and cut != s:
         # The gate reads the comment too: `click 100 200 # the Delete
         # account button` is asked about with its comment, as written.

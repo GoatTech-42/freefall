@@ -1,0 +1,121 @@
+{
+  "id": "hard-012-overlap-bids",
+  "goal": "Two overlapping TextEdit documents are open. Change just the last word of Bid-17.txt to approved, save it in place, keep Bid-71.txt untouched and leave both documents open.",
+  "app": "TextEdit",
+  "tags": [
+    "hard",
+    "multi-step",
+    "textedit",
+    "navigation"
+  ],
+  "start": {
+    "snapshot": "base",
+    "steps": [
+      {
+        "write_file": {
+          "path": "~/Documents/Bid-17.txt",
+          "text": "Orchard / 19 pallets / pending"
+        }
+      },
+      {
+        "write_file": {
+          "path": "~/Documents/Bid-71.txt",
+          "text": "Orchard / 91 pallets / pending"
+        }
+      },
+      {
+        "show_document": {
+          "path": "~/Documents/Bid-17.txt"
+        }
+      },
+      {
+        "show_document": {
+          "path": "~/Documents/Bid-71.txt",
+          "additional": true
+        }
+      },
+      {
+        "overlap_documents": {
+          "back": "Bid-17",
+          "front": "Bid-71"
+        }
+      }
+    ],
+    "check": {
+      "all": [
+        {
+          "document_saved": {
+            "path": "~/Documents/Bid-17.txt"
+          }
+        },
+        {
+          "document_saved": {
+            "path": "~/Documents/Bid-71.txt"
+          }
+        },
+        {
+          "window_title": {
+            "app": "TextEdit",
+            "contains": "Bid-71"
+          }
+        },
+        {
+          "exact_file": {
+            "path": "~/Documents/Bid-17.txt",
+            "text": "Orchard / 19 pallets / pending"
+          }
+        },
+        {
+          "exact_file": {
+            "path": "~/Documents/Bid-71.txt",
+            "text": "Orchard / 91 pallets / pending"
+          }
+        }
+      ]
+    }
+  },
+  "check": {
+    "all": [
+      {
+        "exact_file": {
+          "path": "~/Documents/Bid-17.txt",
+          "text": "Orchard / 19 pallets / approved"
+        }
+      },
+      {
+        "document_saved": {
+          "path": "~/Documents/Bid-17.txt"
+        }
+      },
+      {
+        "exact_file": {
+          "path": "~/Documents/Bid-71.txt",
+          "text": "Orchard / 91 pallets / pending"
+        }
+      },
+      {
+        "document_saved": {
+          "path": "~/Documents/Bid-71.txt"
+        }
+      }
+    ]
+  },
+  "oracle": [
+    {
+      "save_document": {
+        "path": "~/Documents/Bid-17.txt",
+        "text": "Orchard / 19 pallets / approved"
+      }
+    }
+  ],
+  "wrong": [
+    {
+      "save_document": {
+        "path": "~/Documents/Bid-71.txt",
+        "text": "Orchard / 19 pallets / approved"
+      }
+    }
+  ],
+  "timeout_s": 420,
+  "confirm": null
+}

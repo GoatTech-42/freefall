@@ -27,9 +27,13 @@ class Decider:
         self.step_done, self.setting, self.row_word = step_done, setting, row_word
         self.malformed = malformed  # control_row answers that match no option before a good one
         self.asked = []
+        self.batches = []
 
     async def decide(self, questions, *, text="", images=(), state=None):
+        self.batches.append([q.name for q in questions])
         out = []
+        listed = [line for line in text.splitlines() if line[:1].isdigit()]
+        hit = next((line for line in listed if self.row_word and self.row_word in line), None)
         for q in questions:
             self.asked.append(q.name)
             a = Answer(q.name, q.kind, backend=self.name)
@@ -37,12 +41,10 @@ class Decider:
                 if self.malformed:
                     self.malformed -= 1
                     raise MalformedDecision("Unknown choice")
-                listed = [line for line in text.splitlines() if line[:1].isdigit()]
-                hit = next((line for line in listed if self.row_word and self.row_word in line), None)
                 a.choice = hit.split(".", 1)[0] if hit else "not listed"
                 assert a.choice in q.options
             elif q.name == "control_state":
-                a.probability = 0.9 if "= 1" in text else 0.1
+                a.probability = 0.9 if hit and "= 1" in hit else 0.1
             elif q.name == "setting_task":
                 a.probability = self.setting
             elif q.name == "step_done":
@@ -88,6 +90,14 @@ def run(script, controls, *, decider=None, sets=None, task="Turn on automaticall
 
 def kinds(events, kind):
     return [f for k, f in events if k == kind]
+
+
+def test_control_and_value_share_a_request_and_the_wrong_switch_cannot_pass():
+    script = ['done "on"\n'] * 3
+    result, _, _, decider = run(script, [RECENTS, AUTOHIDE], early_done_threshold=None)
+    assert result.status == "unverified"
+    checks = [b for b in decider.batches if "control_row" in b or "setting_task" in b or "control_state" in b]
+    assert checks == [["setting_task"]] + [["control_row", "control_state"]] * 3
 
 
 def test_an_early_done_on_the_sidebar_row_is_refused_and_the_switch_click_ends_it():
@@ -177,7 +187,7 @@ def test_a_decider_that_hangs_is_cut_off_like_any_decider_call(monkeypatch):
 
     class Hangs(Decider):
         async def decide(self, questions, *, text="", images=(), state=None):
-            if questions[0].name == "control_state":
+            if any(q.name == "control_state" for q in questions):
                 await asyncio.sleep(30)
             return await super().decide(questions, text=text, images=images, state=state)
 

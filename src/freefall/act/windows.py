@@ -218,6 +218,24 @@ def virtual_key(key: str | None) -> int:
     return vk
 
 
+# A line break or tab is always its own press: _clusters would glue one onto
+# a joiner before it or a combining mark after it.
+_KEY_BREAKS = re.compile(r"([\n\r\t])")
+
+
+def typing_clusters(text: str) -> list[str]:
+    """What one SendInput call types each: a whole grapheme cluster (ZWJ
+    emoji, flag, skin tone, keycap, accented letter; events._clusters), or a
+    lone line break or tab (public #3609, #3626)."""
+    out: list[str] = []
+    for part in _KEY_BREAKS.split(text):
+        if part in ("\n", "\r", "\t"):
+            out.append(part)
+        elif part:
+            out.extend(_clusters(part))
+    return out
+
+
 class WindowsBackend:
     name = "sendinput"
     # The longest `type` line it takes: one character per TYPE_GAP_S makes
@@ -434,27 +452,27 @@ class WindowsBackend:
             # One character per SendInput call, TYPE_GAP_S apart (public #1260, as
             # the Windows client since public #939): one burst of KEYEVENTF_UNICODE
             # records dropped and repeated characters in Windows 11 Notepad while
-            # SendInput accepted every record. A surrogate pair stays in one call.
+            # SendInput accepted every record. A grapheme cluster of several code
+            # points (ZWJ emoji, flag, skin tone, combining accent) stays in one
+            # call, as a surrogate pair does (public #3609, #3626); it never takes
+            # the real-key path, which needs a single BMP character.
             # Plain and Shift characters go as real virtual keys where that is
             # safe (_real_key_inputs); never with Caps Lock on, which would
             # invert letter case, nor while any modifier is held.
             text = (e.text or "").replace("\r\n", "\n")
             hkl = None if self._caps_lock_on() else self._foreground_hkl()
-            # An emoji of several code points stays in one call too, else the
-            # app draws its parts. A line break or tab is always its own key.
-            parts = [p for line in re.split(r"([\n\r\t])", text) for p in _clusters(line)]
-            for n, ch in enumerate(parts):
+            for n, cluster in enumerate(typing_clusters(text)):
                 if n:
                     time.sleep(TYPE_GAP_S)
                 inputs = []
-                vk = VK_NAMES["return"] if ch in ("\n", "\r") else VK_NAMES["tab"] if ch == "\t" else None
+                vk = VK_NAMES["return"] if cluster in ("\n", "\r") else VK_NAMES["tab"] if cluster == "\t" else None
                 if vk is not None:
                     inputs.extend(self._vk_inputs(vk, up=False))
                     inputs.extend(self._vk_inputs(vk, up=True))
-                elif hkl is not None and not self._modifier_held(e) and (real := self._real_key_inputs(ch, hkl)):
+                elif hkl is not None and not self._modifier_held(e) and (real := self._real_key_inputs(cluster, hkl)):
                     inputs = real
                 else:
-                    units = ch.encode("utf-16-le")
+                    units = cluster.encode("utf-16-le")
                     for i in range(0, len(units), 2):
                         code_unit = units[i] | (units[i + 1] << 8)
                         inputs.append(_key_input(scan=code_unit, flags=KEYEVENTF_UNICODE))

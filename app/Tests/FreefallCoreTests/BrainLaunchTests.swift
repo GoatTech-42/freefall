@@ -223,4 +223,19 @@ import Testing
         #expect(BrainLaunch.explain(logTail: "boom\nValueError: bad provider\n\n", port: 1) == "The brain stopped: ValueError: bad provider")
         #expect(BrainLaunch.explain(logTail: "", port: 1).contains("brain.log"))
     }
+
+    /// The brain's Drive refusal for a client that did not start it (public #2862).
+    @Test func driveRefusalIsRecognizedFromTheCloseReason() {
+        let payload = "drive refused: Drive needs the app that started this brain, or drive_allowed = true in its config"
+        #expect(BrainLaunch.isDriveRefusal("closed by the brain (1008): \(payload)"))
+        #expect(BrainLaunch.isDriveRefusal("closed (1008): \(payload)"))
+        #expect(!BrainLaunch.isDriveRefusal("closed by the brain (1008): invalid session.create or missing consent"))
+        #expect(!BrainLaunch.isDriveRefusal("closed (1008): invalid session.create or missing consent"))
+        #expect(!BrainLaunch.isDriveRefusal("closed by the brain (1000): \(payload)"))
+        #expect(!BrainLaunch.isDriveRefusal("Drive requires Input Monitoring"))
+        #expect(!BrainLaunch.isDriveRefusal("closed by the brain (1006)"))
+        #expect(!BrainLaunch.isDriveRefusal("closed (1006)"))
+        #expect(BrainLaunch.driveRefusedNote.contains("Start the brain automatically"))
+        #expect(BrainLaunch.driveRefusedNote.contains("drive_allowed = true"))
+    }
 }

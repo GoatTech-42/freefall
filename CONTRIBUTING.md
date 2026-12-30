@@ -4,10 +4,10 @@ Thanks for helping. A few rules keep this project safe to run on people's machin
 
 ## What a PR needs
 
-We're looking for high-impact contributions that fix core bottlenecks.
-Show us a task that fails, runs slowly or puts someone's data at risk,
-then show how your change fixes it. Please skip small tweaks that leave
-the task unchanged.
+We welcome changes that make Freefall noticeably better at hard real-world
+tasks. If you use an AI coding agent, run the workflow yourself before
+opening a PR. We close small edge-case fixes that make no difference to
+users so reviewers can focus on changes that do.
 
 ### What we take
 
@@ -34,14 +34,21 @@ for each of these:
 1. **Agent log**: every prompt and message you sent to your AI or coding
    agent for this change. Paste it in a code block, add it as a file, or link
    a gist. Remove keys and personal data first.
-2. **Every code or behavior change requires a real demo video.** Link a Loom
-   or upload a screen recording directly to GitHub under **Demo video**.
-   You can also link a YouTube, Vimeo or Streamable recording or a video file
-   such as MP4, MOV or WebM. Show the same task end to end on main and on
-   your branch, then show the tests. For a backend fix, record the commands
-   and results. Hide keys and personal data. Screenshots, GIFs and logs
-   alone do not count. The check looks for a video link. Maintainers watch
-   the recording to verify what changed.
+2. **Every PR needs a real screen recording** under **Demo video**. Link a
+   Loom, upload an MP4 to GitHub, or link a video on YouTube, Vimeo or
+   Streamable. Hide keys and personal data. Record both parts in real apps
+   or sites, even for backend fixes.
+
+   - **Before (main)** Show where the workflow breaks and why it matters
+     to the user. For example, show Freefall dropping rows when copying
+     a multi-page report into a spreadsheet.
+   - **After (your branch)** Show Freefall completing the same hard real-world
+     task end to end. Check the result on screen, such as comparing the row
+     count and totals with the original report.
+
+   Synthetic tests, toy terminal demos, screenshots, GIFs and logs cannot
+   replace the recording. The check looks for a video link. Maintainers
+   watch the recording to verify the result.
 3. **Before and after proof**: a test in the PR that fails on main and passes
    on the PR, with both outputs.
 4. **Impact**: which of the four kinds above it is, with the raw output, and

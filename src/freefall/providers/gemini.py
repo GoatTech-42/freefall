@@ -270,6 +270,9 @@ class GeminiProvider:
                     if usage:
                         self.timing.input_tokens = usage.get("promptTokenCount")
                         self.timing.output_tokens = usage.get("candidatesTokenCount")
+                        cached = usage.get("cachedContentTokenCount")
+                        if isinstance(cached, int) and not isinstance(cached, bool) and cached >= 0:
+                            self.timing.cached_tokens = cached
             except ProviderError as exc:
                 # Some models reject a thinking setting with HTTP 400: drop it
                 # once and retry, reusing the frames encoded for this turn.

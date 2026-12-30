@@ -1,0 +1,115 @@
+{
+  "id": "hard-002-reconcile-returns",
+  "goal": "Read the Quartz entries on the Safari shift board and the Returns policy in Notes. Calculate the bill with handling. In TextEdit save a plain text receipt at ~/Documents/Quartz-net.txt with three lines in this format using the actual values, 'Quartz rN', 'N units', 'EUR N'. No trailing newline. Leave it open and append a separate line 'Billed EUR N' with the total to the policy note.",
+  "app": "TextEdit",
+  "tags": [
+    "hard",
+    "multi-step",
+    "textedit",
+    "notes",
+    "safari"
+  ],
+  "start": {
+    "snapshot": "base",
+    "steps": [
+      {
+        "seed_note": {
+          "title": "Returns policy",
+          "body": "Use the highest revision only. Subtract returns before multiplying. Add EUR 12 handling once."
+        }
+      },
+      {
+        "desk_open": {
+          "view": "board"
+        }
+      }
+    ],
+    "check": {
+      "all": [
+        {
+          "web_page": {
+            "app": "Safari",
+            "url_has": [
+              "http://127.0.0.1:8080/hard-board.html"
+            ],
+            "title_has": [
+              "Shift board"
+            ]
+          }
+        },
+        {
+          "exact_note": {
+            "title": "Returns policy",
+            "body": "Use the highest revision only. Subtract returns before multiplying. Add EUR 12 handling once."
+          }
+        },
+        {
+          "file_absent": {
+            "path": "~/Documents/Quartz-net.txt"
+          }
+        }
+      ]
+    }
+  },
+  "check": {
+    "all": [
+      {
+        "exact_file": {
+          "path": "~/Documents/Quartz-net.txt",
+          "text": "Quartz r2\n35 units\nEUR 642"
+        }
+      },
+      {
+        "document_saved": {
+          "path": "~/Documents/Quartz-net.txt"
+        }
+      },
+      {
+        "exact_note": {
+          "title": "Returns policy",
+          "body": "Use the highest revision only. Subtract returns before multiplying. Add EUR 12 handling once.\nBilled EUR 642"
+        }
+      }
+    ]
+  },
+  "oracle": [
+    {
+      "write_file": {
+        "path": "~/Documents/Quartz-net.txt",
+        "text": "Quartz r2\n35 units\nEUR 642"
+      }
+    },
+    {
+      "show_document": {
+        "path": "~/Documents/Quartz-net.txt"
+      }
+    },
+    {
+      "note_append": {
+        "title": "Returns policy",
+        "text": "Billed EUR 642"
+      }
+    }
+  ],
+  "wrong": [
+    {
+      "write_file": {
+        "path": "~/Documents/Quartz-net.txt",
+        "text": "Quartz r2\n35 units\nEUR 630"
+      }
+    },
+    {
+      "show_document": {
+        "path": "~/Documents/Quartz-net.txt"
+      }
+    },
+    {
+      "note_append": {
+        "title": "Returns policy",
+        "text": "Billed EUR 642"
+      }
+    }
+  ],
+  "timeout_s": 420,
+  "confirm": null
+}

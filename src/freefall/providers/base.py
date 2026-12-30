@@ -23,7 +23,9 @@ Adapter conventions (all providers, including the OpenAI ones):
 
 from __future__ import annotations
 
+import hashlib
 import math
+import os
 import re
 import time
 from dataclasses import dataclass, field
@@ -39,7 +41,20 @@ __all__ = [
     "StreamTiming",
     "ProviderError",
     "Delta",
+    "prompt_cache_key",
 ]
+
+
+def prompt_cache_key(seed: str | None = None) -> str:
+    """Stable, opaque KV-cache routing key (<= 64 ASCII chars, zero PII/secrets).
+
+    When `seed` (such as a session id) is supplied, returns a deterministic
+    SHA-256 digest prefixed with `ff-`; otherwise generates a random key for
+    one provider instance so multi-turn calls share a cache shard without ever
+    emitting raw session identifiers or user data.
+    """
+    raw = seed.encode("utf-8") if seed else os.urandom(16)
+    return "ff-" + hashlib.sha256(raw).hexdigest()[:32]
 
 
 class Delta(str):
@@ -181,6 +196,8 @@ class StreamTiming:
     done_at: float | None = None
     input_tokens: int | None = None
     output_tokens: int | None = None
+    cached_tokens: int | None = None
+    cache_creation_tokens: int | None = None
     # Dollars the provider itself billed for this request (OpenRouter's
     # `usage.cost`); None when it does not say. Never estimated here.
     cost_usd: float | None = None

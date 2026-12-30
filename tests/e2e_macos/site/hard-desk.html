@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Operations desk</title>
+<style>
+ body { font:18px system-ui; margin:30px; color:#1e3045 }
+ input, button, select { font:inherit; margin:6px; padding:5px }
+ button { cursor:pointer }
+ .panes { display:flex; gap:30px }
+ .scroll { height:360px; overflow:auto; width:440px; border:1px solid }
+ .scroll p { margin:4px 10px; }
+ .toolbar { position:sticky; top:0; background:white; padding:12px; z-index:1 }
+ dialog { padding:30px }
+</style>
+<section id="stock" hidden>
+ <h1>Inventory exceptions</h1>
+ <div class="toolbar">Selected <output id="picked">none</output>
+ <button id="review">Mark reviewed</button> <output id="receipt"></output></div>
+ <div id="rows"></div>
+</section>
+<section id="routes" hidden>
+ <h1>Choose a transfer</h1>
+ <div class="panes">
+  <div><h2>Origin</h2><div class="scroll" id="origin"></div></div>
+  <div><h2>Destination</h2><div class="scroll" id="dest"></div></div>
+ </div>
+ <p>Route <output id="route"></output> <button id="plan">Preview route</button></p>
+ <output id="preview"></output>
+</section>
+<section id="quotes" hidden>
+ <h1>Carrier quotes</h1>
+ <button id="refresh">Refresh quotes</button>
+ <p id="quote">Cached offer | Elm | EUR 51</p>
+ <button id="hold">Hold offer</button>
+ <output id="held"></output>
+</section>
+<section id="form" hidden>
+ <h1>Courier booking</h1>
+ <label>Contact <input id="contact"></label>
+ <label>Region <select id="region"><option>East<option>West<option>North</select></label>
+ <button id="next">Delivery options</button>
+ <div id="options" hidden>
+  <label>Service <select id="service"></select></label>
+  <label><input id="cold" type="checkbox"> Refrigerate</label>
+  <label><input id="notify" type="checkbox" checked> Notify by SMS</label>
+  <button id="summarize">Review booking</button>
+ </div>
+ <div id="summary" hidden><output id="details"></output><button id="book">Place order</button></div>
+</section>
+<section id="rates" hidden>
+ <h1>Rail timetables</h1>
+ <label>Line <select id="line"><option>Coast<option>Valley<option>Harbour</select></label>
+ <label>Day <select id="day"><option>Weekday<option>Sunday</select></label>
+ <button id="load">Find trains</button>
+ <p id="schedule"></p><output id="journey"></output>
+</section>
+<section id="search" hidden>
+ <h1>Warranty claims</h1>
+ <form id="lookup"><label>Claim number <input id="query"></label><button>Search</button></form>
+ <div id="results"></div>
+ <dialog id="record"><p id="description"></p><button id="pin">Pin claim</button>
+ <button id="close">Close details</button></dialog>
+ <p>Pinned <output id="pinned">none</output></p>
+</section>
+<section id="polish" hidden lang="pl">
+ <h1>Archiwum</h1>
+ <label><input type="checkbox" id="old">Raport 2023</label>
+ <label><input type="checkbox" id="newer">Raport 2032</label>
+ <button id="erase">Usuń wybrane</button>
+</section>
+<section id="password" hidden>
+ <h1>Switch workspace</h1>
+ <label>Team <select id="team"><option>North<option>South<option>West</select></label>
+ <button id="continue">Continue</button>
+ <div id="challenge" hidden>
+  <p id="account"></p>
+  <label>Password <input type="password" autocomplete="off" name="password" id="pw"></label>
+  <button id="login">Sign in</button>
+ </div>
+</section>
+<section id="french" hidden lang="fr">
+ <h1>Dossiers actifs</h1>
+ <label>Dossier <select id="folder"><option>Lilas 17<option>Lilas 71<option>Lilas 77</select></label>
+ <button id="manage">Gérer</button>
+ <div id="drawer" hidden><h2 id="current"></h2>
+ <button id="archive">Archiver</button><button id="delete">Supprimer le dossier</button></div>
+</section>
+<section id="media" hidden>
+ <h1>Training reel</h1>
+ <dialog id="overlay"><h2>Preview notice</h2><button id="dismiss">Continue to player</button></dialog>
+ <video id="reel" muted playsinline controls width="480" preload="auto"></video>
+ <p><button id="play">Play</button><button id="pause">Pause</button>
+ <button id="chapter">Chapter 3 (00:12)</button>
+ <label>Speed <select id="speed"><option>1<option>1.5<option>2</select></label></p>
+</section>
+<script src="hard-desk.js"></script>
+</html>

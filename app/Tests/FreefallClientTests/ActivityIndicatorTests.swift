@@ -330,4 +330,28 @@ import Testing
     @Test func stopHasAWordAndA24PointTarget() {
         #expect(LabelPill.stopHit == 24)
     }
+
+    @Test func wholeScreenBadgeShowsWhileSharingWholeScreenIsActive() {
+        #expect(ActivityIndicator.wholeScreenBadge == "Whole screen")
+        #expect(ActivityIndicator.wholeScreenAccessibilityLabel == "Freefall is sharing your whole screen")
+        for s in [BuddyState.listening, .thinking, .working, .waiting, .paused] {
+            #expect(ActivityIndicator.showsWholeScreenBadge(sharingWholeScreen: true, state: s))
+            #expect(!ActivityIndicator.showsWholeScreenBadge(sharingWholeScreen: false, state: s))
+        }
+        for s in [BuddyState.idle, .done, .error] {
+            #expect(!ActivityIndicator.showsWholeScreenBadge(sharingWholeScreen: true, state: s))
+        }
+        // Companion off while Live listens in whole-screen mode: capsule stays visible with Stop.
+        #expect(ActivityIndicator.kind(state: .listening, companionOn: false, sharingWholeScreen: true) == .capsule)
+        #expect(ActivityIndicator.kind(state: .listening, companionOn: false, sharingWholeScreen: false) == .none)
+
+        let model = BuddyModel()
+        model.sharingWholeScreen = true
+        model.set(state: .working, text: "Working")
+        #expect(model.showsWholeScreenBadge)
+        let pill = LabelPill(state: .working, text: "Working", sharingWholeScreen: true, onStop: {})
+        #expect(pill.showsWholeScreenBadge)
+        model.sharingWholeScreen = false  // Private mode
+        #expect(!model.showsWholeScreenBadge)
+    }
 }

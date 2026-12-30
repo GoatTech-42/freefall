@@ -27,6 +27,23 @@ import Testing
         return e
     }
 
+    @Test func settingsOpensOneFixedPaneInTheSystemApp() {
+        let opens = Opens()
+        let e = executor(.drive, opens: opens)
+        let settings = URL(fileURLWithPath: "/System/Applications/System Settings.app")
+        let url = URL(string: "x-apple.systempreferences:com.apple.wifi-settings-extension")!
+        let result = e.execute(.open(target: "Wi-Fi Settings"), mapping: nil)
+        #expect(result.ok && result.observed["open"] == "app")
+        #expect(opens.calls.count == 1)
+        #expect(opens.calls.first?.0 == .link(url: url, browser: settings))
+        #expect(opens.calls.first?.1 == true)
+        let scoped = executor(.drive, target: "Safari", opens: opens)
+        #expect(scoped.execute(.open(target: "Wi-Fi Settings"), mapping: nil).error == "off_target_app")
+        #expect(e.execute(.open(target: url.absoluteString), mapping: nil).error == "open_scheme_refused")
+        #expect(!e.execute(.open(target: "Wi-Fi Settings?extra"), mapping: nil).ok)
+        #expect(opens.calls.count == 1)
+    }
+
     @Test func onlyAnOpenThatTimedOutMayHaveHappened() {
         for (error, via) in [("open_timeout", "workspace"), ("open_failed", "none")] {
             let e = executor(.drive, opens: Opens())

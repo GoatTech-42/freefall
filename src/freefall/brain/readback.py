@@ -43,8 +43,9 @@ from typing import Any, Awaitable, Callable, Iterable
 # The longest a read-back waits for the app to show the line's effect. An app
 # that answers later is not judged: the line counts as read.
 READBACK_WAIT_S = 0.8
-# The first read comes this long after the line (most apps redraw by then).
-FIRST_READ_S = 0.25
+# Probe early, then back off while the app redraws. Leave room for one
+# final read, including when a probe saw a transiently missing control.
+FIRST_READ_S = 0.05
 POLL_S = 0.1
 HOLDS_CHARS = 80  # what a feedback line quotes of a field's text
 
@@ -450,6 +451,7 @@ class Context:
     quote_value: bool = True  # False: the typed text was a secret, never quote the field
     wait_s: float = READBACK_WAIT_S
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep
+    retry_missing: bool = True  # a client with no reader cannot answer a retry
 
 
 async def _pause(ctx: Context, s: float, until: float) -> bool:
@@ -558,18 +560,27 @@ async def read_back(kind: str, line: str, text: str, ctx: Context) -> Readback:
                 client_checked=ctx.client_checked,
             )
         )
-    if not await _pause(ctx, FIRST_READ_S, until):
-        return done(Readback(UNREAD, kind, note="stopped"))
+    delay = FIRST_READ_S
     while True:
-        if kind == "change" and _moved(ctx) and not _toggle(ctx) and not _label_toggle(ctx):
+        if not await _pause(ctx, delay, until):
+            return done(Readback(UNREAD, kind, note="stopped"))
+        if kind == "change" and _moved(ctx) and ctx.fresh_frame() and not _toggle(ctx) and not _label_toggle(ctx):
             return done(Readback(OK, "change"))
+        started = time.monotonic()
         after = await _read(ctx, until)
         reads += 1
         if ctx.stopping():
             return done(Readback(UNREAD, kind, note="stopped"))
         last = _judge(kind, line, text, ctx, after)
-        if last.status != FAILED or time.monotonic() + POLL_S >= until:
-            # A failed read is judged again until the wait ends: apps redraw late.
+        # A quick reader can still catch a redraw in the last 50 ms.
+        # Reserve two read times for the final probe, bounded for jitter.
+        now = time.monotonic()
+        reserve = min(FIRST_READ_S, max(0.01, 2 * (now - started)))
+        next_in = (until - reserve) - now
+        if last.status == OK or next_in <= 0:
             return done(last)
-        if not await _pause(ctx, max(POLL_S, (until - time.monotonic()) / 2), until):
-            return done(Readback(UNREAD, kind, note="stopped"))
+        # A client with no reader has nothing to retry. An empty table,
+        # missing value or pre-action frame can still become readable.
+        if after is None and ctx.before is None and not ctx.retry_missing:
+            return done(last)
+        delay = min(delay * 1.5, 2 * POLL_S, next_in)

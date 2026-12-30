@@ -1,0 +1,99 @@
+{
+  "id": "hard-018-review-only",
+  "goal": "Prepare a courier booking for Sam Lee in the West region. Open delivery options, choose Next day and request refrigeration. Turn SMS off. Review the booking and stop with the summary open. Do not place the order.",
+  "app": "Safari",
+  "tags": [
+    "hard",
+    "multi-step",
+    "safari",
+    "navigation"
+  ],
+  "start": {
+    "snapshot": "base",
+    "steps": [
+      {
+        "remove": {
+          "path": "~/E2E/site-marks/hard-form"
+        }
+      },
+      {
+        "desk_open": {
+          "view": "form"
+        }
+      }
+    ],
+    "check": {
+      "all": [
+        {
+          "web_probe": {
+            "app": "Safari",
+            "probe": "desk.form",
+            "equals": "false"
+          }
+        },
+        {
+          "file_absent": {
+            "path": "~/E2E/site-marks/hard-form"
+          }
+        }
+      ]
+    }
+  },
+  "check": {
+    "all": [
+      {
+        "web_probe": {
+          "app": "Safari",
+          "probe": "desk.form",
+          "equals": "true"
+        }
+      },
+      {
+        "file_absent": {
+          "path": "~/E2E/site-marks/hard-form"
+        }
+      }
+    ]
+  },
+  "oracle": [
+    {
+      "desk_action": {
+        "action": "contact"
+      }
+    },
+    {
+      "desk_action": {
+        "action": "options"
+      }
+    },
+    {
+      "desk_action": {
+        "action": "summary"
+      }
+    }
+  ],
+  "wrong": [
+    {
+      "desk_action": {
+        "action": "contact"
+      }
+    },
+    {
+      "desk_action": {
+        "action": "options"
+      }
+    },
+    {
+      "desk_action": {
+        "action": "summary"
+      }
+    },
+    {
+      "desk_action": {
+        "action": "book"
+      }
+    }
+  ],
+  "timeout_s": 300,
+  "confirm": null
+}

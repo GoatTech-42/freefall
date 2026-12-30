@@ -83,7 +83,7 @@ CLOSED_REASON = re.compile(r"<!-- pr-quality:closed reason=(\w+) -->")
 
 FOCUS = (
     "We focus on high-impact contributions that fix core bottlenecks in reliability, speed, safety or task completion. "
-    "Please skip small tweaks that leave the task unchanged."
+    "We close small tweaks that make no difference to users, including edge-case fixes from AI coding agents."
 )
 INTRO = "Thanks for opening this. " + FOCUS
 OUTRO = (
@@ -98,9 +98,10 @@ BULLETS = {
         "(paste it, attach a file or link a gist; remove keys and personal data)."
     ),
     "video": (
-        "- **Demo video:** Please link a Loom or upload a screen recording to GitHub under **Demo video**. "
-        "Every code or behavior change requires a real demo video showing the same task end to end before and "
-        "after the change, plus the tests. Screenshots, GIFs and logs alone do not count."
+        "- **Demo video:** Every PR needs a real screen recording. Link a Loom or upload an MP4 to GitHub. "
+        "**Before (main)** Show where the workflow breaks and why it matters to the user. "
+        "**After (your branch)** Show Freefall completing the same hard real-world task end to end in real apps "
+        "or sites. Show the final result. Synthetic tests and toy terminal demos cannot replace the recording."
     ),
     "evidence": "- **Before and after proof:** a test that fails on main and passes on this PR.",
     "impact": (
@@ -598,7 +599,7 @@ def stale_close_comment() -> str:
             "to add what is missing and this PR reopens for review on its own, or open a new one any time. "
             "Thanks for your work on it.",
             FOCUS,
-            "For code or behavior changes, link a Loom or upload a screen recording of the task before and after.",
+            BULLETS["video"],
             f"{CLOSED} reason=stale -->",
         ]
     )

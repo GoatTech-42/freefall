@@ -1,0 +1,227 @@
+{
+  "id": "hard-008-route-queue",
+  "goal": "Use Finder to move only june.csv from Documents/Incoming into Documents/Filed. Leave the old copy alone.",
+  "app": "Finder",
+  "tags": [
+    "hard",
+    "multi-step",
+    "finder",
+    "textedit",
+    "queue"
+  ],
+  "start": {
+    "snapshot": "base",
+    "steps": [
+      {
+        "write_file": {
+          "path": "~/Documents/Incoming/june.csv",
+          "text": "route,units\nB62,19"
+        }
+      },
+      {
+        "write_file": {
+          "path": "~/Documents/Incoming/june-old.csv",
+          "text": "route,units\nA26,21"
+        }
+      },
+      {
+        "make_dir": {
+          "path": "~/Documents/Filed"
+        }
+      },
+      {
+        "open_file": {
+          "path": "~/Documents/Incoming"
+        }
+      }
+    ],
+    "check": {
+      "all": [
+        {
+          "exact_file": {
+            "path": "~/Documents/Incoming/june.csv",
+            "text": "route,units\nB62,19"
+          }
+        },
+        {
+          "file_absent": {
+            "path": "~/Documents/Filed/june.csv"
+          }
+        },
+        {
+          "file_absent": {
+            "path": "~/Documents/Route.txt"
+          }
+        },
+        {
+          "file_absent": {
+            "path": "~/Documents/Filed/B62.csv"
+          }
+        }
+      ]
+    }
+  },
+  "followups": [
+    {
+      "after_s": 4,
+      "text": "Read the moved file and save just its route code in ~/Documents/Route.txt in TextEdit as plain text with no newline."
+    },
+    {
+      "after_s": 8,
+      "text": "In Finder rename the moved CSV to the code in Route.txt, keeping its .csv extension exactly once. Keep the route file."
+    }
+  ],
+  "task_checks": [
+    {
+      "all": [
+        {
+          "file_absent": {
+            "path": "~/Documents/Incoming/june.csv"
+          }
+        },
+        {
+          "exact_file": {
+            "path": "~/Documents/Filed/june.csv",
+            "text": "route,units\nB62,19"
+          }
+        },
+        {
+          "file_absent": {
+            "path": "~/Documents/Route.txt"
+          }
+        },
+        {
+          "file_absent": {
+            "path": "~/Documents/Filed/B62.csv"
+          }
+        }
+      ]
+    },
+    {
+      "all": [
+        {
+          "file_absent": {
+            "path": "~/Documents/Incoming/june.csv"
+          }
+        },
+        {
+          "exact_file": {
+            "path": "~/Documents/Filed/june.csv",
+            "text": "route,units\nB62,19"
+          }
+        },
+        {
+          "exact_file": {
+            "path": "~/Documents/Route.txt",
+            "text": "B62"
+          }
+        },
+        {
+          "file_absent": {
+            "path": "~/Documents/Filed/B62.csv"
+          }
+        }
+      ]
+    },
+    {
+      "all": [
+        {
+          "file_absent": {
+            "path": "~/Documents/Incoming/june.csv"
+          }
+        },
+        {
+          "file_absent": {
+            "path": "~/Documents/Filed/june.csv"
+          }
+        },
+        {
+          "exact_file": {
+            "path": "~/Documents/Filed/B62.csv",
+            "text": "route,units\nB62,19"
+          }
+        },
+        {
+          "exact_file": {
+            "path": "~/Documents/Route.txt",
+            "text": "B62"
+          }
+        },
+        {
+          "exact_file": {
+            "path": "~/Documents/Incoming/june-old.csv",
+            "text": "route,units\nA26,21"
+          }
+        }
+      ]
+    }
+  ],
+  "check": {
+    "all": [
+      {
+        "file_absent": {
+          "path": "~/Documents/Incoming/june.csv"
+        }
+      },
+      {
+        "file_absent": {
+          "path": "~/Documents/Filed/june.csv"
+        }
+      },
+      {
+        "exact_file": {
+          "path": "~/Documents/Filed/B62.csv",
+          "text": "route,units\nB62,19"
+        }
+      },
+      {
+        "exact_file": {
+          "path": "~/Documents/Route.txt",
+          "text": "B62"
+        }
+      },
+      {
+        "exact_file": {
+          "path": "~/Documents/Incoming/june-old.csv",
+          "text": "route,units\nA26,21"
+        }
+      }
+    ]
+  },
+  "oracle": [
+    {
+      "move": {
+        "src": "~/Documents/Incoming/june.csv",
+        "dst": "~/Documents/Filed/june.csv"
+      }
+    },
+    {
+      "write_file": {
+        "path": "~/Documents/Route.txt",
+        "text": "B62"
+      }
+    },
+    {
+      "move": {
+        "src": "~/Documents/Filed/june.csv",
+        "dst": "~/Documents/Filed/B62.csv"
+      }
+    }
+  ],
+  "wrong": [
+    {
+      "move": {
+        "src": "~/Documents/Incoming/june.csv",
+        "dst": "~/Documents/Filed/june.csv"
+      }
+    },
+    {
+      "write_file": {
+        "path": "~/Documents/Route.txt",
+        "text": "B62"
+      }
+    }
+  ],
+  "timeout_s": 600,
+  "confirm": null
+}

@@ -36,6 +36,7 @@ pub const SETTLE_TIMEOUT_MS: u32 = 2_000;
 pub const WM_KEYDOWN: u32 = 0x0100;
 pub const WM_KEYUP: u32 = 0x0101;
 pub const WM_CHAR: u32 = 0x0102;
+pub const EM_REPLACESEL: u32 = 0x00C2;
 pub const WM_MOUSEMOVE: u32 = 0x0200;
 pub const WM_LBUTTONDOWN: u32 = 0x0201;
 pub const WM_LBUTTONUP: u32 = 0x0202;
@@ -593,6 +594,41 @@ pub fn normalize_newlines(s: &str) -> String {
     s.replace("\r\n", "\n").replace('\r', "\n")
 }
 
+/// Strip at most one trailing `\r` (RichEdit's end-of-document mark) and
+/// normalize line endings for read-back comparison only. The text written to
+/// a control is never modified by this helper.
+fn readback_compare(s: &str) -> String {
+    normalize_newlines(s.strip_suffix('\r').unwrap_or(s))
+}
+
+/// True when `after` is `before` with one occurrence of `selected` replaced
+/// by `typed` (or `typed` inserted at one character boundary when `selected`
+/// is empty). Steps only on UTF-8 character boundaries.
+fn replaced_selection(before: &str, selected: &str, typed: &str, after: &str) -> bool {
+    if after.len().checked_add(selected.len()) != before.len().checked_add(typed.len()) {
+        return false;
+    }
+    let prefix = before
+        .chars()
+        .zip(after.chars())
+        .take_while(|(a, b)| a == b)
+        .map(|(a, _)| a.len_utf8())
+        .sum::<usize>();
+    let mut k = 0;
+    loop {
+        if before[k..].starts_with(selected)
+            && after[k..].starts_with(typed)
+            && before[k + selected.len()..] == after[k + typed.len()..]
+        {
+            return true;
+        }
+        if k == prefix {
+            return false;
+        }
+        k += before[k..].chars().next().map_or(0, char::len_utf8);
+    }
+}
+
 /// True when the batch is a `click` or `double` line: one move, then one or
 /// more presses and releases of the same button with nothing in between. Only
 /// these set the last clicked window, as the core sets `clicked` only for
@@ -665,6 +701,117 @@ pub fn check_without_readback(why: &'static str) -> Option<TypedCheck> {
     (why != PASSWORD).then_some(TypedCheck::Unverified(why))
 }
 
+/// The error of a typed line whose control still shows its old text after
+/// the wait and the settle (`verify_typed`): nothing arrived.
+pub const NOT_DELIVERED: &str =
+    "type_not_delivered: the target control's text did not change; look at a new screenshot before typing it again";
+
+/// Whether a plain text line that posted and did not arrive (`NOT_DELIVERED`)
+/// is written once more through a non-activating `EM_REPLACESEL` message on
+/// that same control (public #3454). Windows 11 Notepad and some RichEdit
+/// document controls behind another window take posted `WM_CHAR` messages and
+/// show none of them; their text area is a document control. Only then: a
+/// target in front takes posted characters, so text that did not arrive there
+/// was refused; an edit control takes them in the background too, so its
+/// unchanged text is the field refusing it (a length limit). The field is the
+/// one the posted line went to, checked again before the write
+/// (`replace_sel_refusal`).
+pub fn replace_sel_fallback(target_in_front: bool, control_type: i32) -> bool {
+    !target_in_front && control_type == control::DOCUMENT
+}
+
+/// What the real backend read about the key target right before writing to it
+/// through `EM_REPLACESEL`. Each flag fails closed: the backend sets it to the
+/// refusing value whenever it could not be read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReplaceSelField {
+    /// UI Automation control type of the key target.
+    pub control_type: i32,
+    /// Win32 class (or real class) is `Edit` or `RichEdit*`, which handles
+    /// `EM_REPLACESEL`.
+    pub text_control: bool,
+    /// `ES_PASSWORD`, or UI Automation `IsPassword` on it, inside it or on a
+    /// same-process ancestor, or any of these could not be read.
+    pub password: bool,
+    /// `ES_READONLY`, or UI Automation ValuePattern `IsReadOnly`, or it could
+    /// not be read.
+    pub read_only: bool,
+    /// The element belongs to the bound target instance (pid and start time).
+    pub same_instance: bool,
+}
+
+/// Why an `EM_REPLACESEL` write did not start; the posted line's
+/// `NOT_DELIVERED` then stands, as before.
+pub mod replace_sel_refused {
+    /// The control is read-only (by `ES_READONLY` or UI Automation).
+    pub const READ_ONLY: &str = "read_only";
+    /// The window class is not an `Edit` or `RichEdit*` control.
+    pub const NOT_EDIT_CONTROL: &str = "not_edit_control";
+}
+
+/// Why the key target cannot be written through `EM_REPLACESEL` (`None`: it
+/// can). A password field is never written this way, whatever else is true:
+/// `PASSWORD` comes first, so no other check can let it through.
+pub fn replace_sel_refusal(field: &ReplaceSelField) -> Option<&'static str> {
+    if field.password {
+        Some(PASSWORD)
+    } else if !field.same_instance {
+        Some(unverified::OTHER_PROCESS)
+    } else if !reads_back_control(field.control_type) {
+        Some(unverified::NOT_A_TEXT_CONTROL)
+    } else if !field.text_control {
+        Some(replace_sel_refused::NOT_EDIT_CONTROL)
+    } else if field.read_only {
+        Some(replace_sel_refused::READ_ONLY)
+    } else {
+        None
+    }
+}
+
+/// Encode `text` verbatim as NUL-terminated UTF-16 for `EM_REPLACESEL`.
+/// Refuses empty text, control characters (including NUL) and oversized text;
+/// never modifies the text itself.
+pub fn replace_sel_utf16(text: &str) -> Option<Vec<u16>> {
+    if text.is_empty() || text.chars().any(char::is_control) || text.chars().count() > MAX_READBACK_CHARS {
+        return None;
+    }
+    Some(text.encode_utf16().chain(Some(0)).collect())
+}
+
+/// The check of an `EM_REPLACESEL` write, from the same control read back
+/// right after it. Only the read-back comparison drops one trailing `\r`
+/// (RichEdit's end-of-document mark); the written text itself stays verbatim.
+/// A read that failed: unverified. The text unchanged from before: nothing
+/// arrived, so the line fails (typing it again cannot double it). Exact match
+/// for inserting `text` (or replacing `before.selection`): verified. Anything
+/// else (a length limit, a mask, autocorrect): unverified, as `verify_typed`
+/// does, because part of it may be there and a "not delivered" would invite
+/// typing it again. Messages never carry field or typed text.
+pub fn replace_sel_check(before: &FieldSnapshot, text: &str, observed: Option<&str>) -> Result<TypedCheck, String> {
+    let Some(observed) = observed else {
+        return Ok(TypedCheck::Unverified(unverified::READ_FAILED));
+    };
+    let before_cmp = readback_compare(&before.text);
+    let observed_cmp = readback_compare(observed);
+    let typed = normalize_newlines(text);
+    if observed_cmp == before_cmp {
+        return Err(NOT_DELIVERED.into());
+    }
+    let exact = match before.selection.as_deref() {
+        Some(sel) => {
+            replaced_selection(&before_cmp, &normalize_newlines(sel), &typed, &observed_cmp)
+                || (sel.ends_with('\r')
+                    && replaced_selection(&before_cmp, &readback_compare(sel), &typed, &observed_cmp))
+        }
+        None => replaced_selection(&before_cmp, "", &typed, &observed_cmp),
+    };
+    if exact {
+        Ok(TypedCheck::Verified)
+    } else {
+        Ok(TypedCheck::Unverified(unverified::TEXT_DIFFERS))
+    }
+}
+
 /// Poll the target control's text after background typing (public #1155,
 /// #3454). The line is verified once a fresh read shows the text changed and
 /// holds what was typed. A change that does not hold it (autocomplete that
@@ -696,43 +843,55 @@ pub fn verify_typed(
     if unchanged_is_plausible(before, expected) {
         return Ok(TypedCheck::Unverified(unverified::UNCHANGED));
     }
-    let before_text = normalize_newlines(&before.text);
+    let before_text = readback_compare(&before.text);
     let typed = normalize_newlines(expected);
-    let shows = |after: &str| {
-        if after.contains(typed.as_str()) {
-            TypedCheck::Verified
-        } else {
-            TypedCheck::Unverified(unverified::TEXT_DIFFERS)
-        }
-    };
-    // None: the read failed. Some(None): unchanged for `limit`. Some(Some(t)): changed to t.
-    let mut changed_within = |limit: u64| -> Option<Option<String>> {
+    // Poll until the text shows `typed`, fails to read, or `limit` elapses.
+    // Once the text has changed without yet holding `typed` (e.g. a multi-char
+    // posted line still draining from the UI thread's queue), wait at most
+    // `READBACK_SETTLE_MS` more for the rest of the characters to land before
+    // concluding `TEXT_DIFFERS`.
+    // Returns: None (read failed), Some(Some(true)) (verified),
+    // Some(Some(false)) (changed but never matched `typed`), Some(None) (unchanged).
+    let mut poll_within = |limit: u64| -> Option<Option<bool>> {
         let mut waited = 0u64;
+        let mut changed_at: Option<u64> = None;
         loop {
-            let after = normalize_newlines(&read_after()?);
+            let after = readback_compare(&read_after()?);
             if after != before_text {
-                return Some(Some(after));
+                if after.contains(typed.as_str()) {
+                    return Some(Some(true));
+                }
+                let since = *changed_at.get_or_insert(waited);
+                if waited.saturating_sub(since) >= READBACK_SETTLE_MS {
+                    return Some(Some(false));
+                }
             }
             if waited >= limit {
-                return Some(None);
+                return Some(changed_at.map(|_| false));
             }
-            let step = READBACK_STEP_MS.min(limit - waited);
+            let cap = match changed_at {
+                Some(since) => limit.min(since.saturating_add(READBACK_SETTLE_MS)),
+                None => limit,
+            };
+            let step = READBACK_STEP_MS.min(cap - waited);
             sleep(step);
             waited += step;
         }
     };
-    match changed_within(READBACK_WAIT_MS) {
+    match poll_within(READBACK_WAIT_MS) {
         None => return Ok(TypedCheck::Unverified(unverified::READ_FAILED)),
-        Some(Some(after)) => return Ok(shows(&after)),
+        Some(Some(true)) => return Ok(TypedCheck::Verified),
+        Some(Some(false)) => return Ok(TypedCheck::Unverified(unverified::TEXT_DIFFERS)),
         Some(None) => {}
     }
     if !settle() {
         return Ok(TypedCheck::Unverified(unverified::UI_THREAD_BUSY));
     }
-    match changed_within(READBACK_SETTLE_MS) {
+    match poll_within(READBACK_SETTLE_MS) {
         None => Ok(TypedCheck::Unverified(unverified::READ_FAILED)),
-        Some(Some(after)) => Ok(shows(&after)),
-        Some(None) => Err("type_not_delivered: the target control's text did not change; look at a new screenshot before typing it again".into()),
+        Some(Some(true)) => Ok(TypedCheck::Verified),
+        Some(Some(false)) => Ok(TypedCheck::Unverified(unverified::TEXT_DIFFERS)),
+        Some(None) => Err(NOT_DELIVERED.into()),
     }
 }
 
@@ -1363,6 +1522,15 @@ mod tests {
             verify(&snap("", Some("")), "new y", &[Some("new york")]).0,
             Ok(TypedCheck::Verified)
         );
+        // A posted multi-char line still draining from the UI thread's queue
+        // is verified once the remaining characters land.
+        let (r, waited) = verify(
+            &snap("", Some("")),
+            "hello store notepad",
+            &[Some("hel"), Some("hello store "), Some("hello store notepad")],
+        );
+        assert_eq!(r, Ok(TypedCheck::Verified));
+        assert_eq!(waited, 2 * READBACK_STEP_MS);
         // Autocorrect rewrites the typed word: it arrived, but does not show as typed.
         let differs = Ok(TypedCheck::Unverified(unverified::TEXT_DIFFERS));
         assert_eq!(verify(&snap("I ", Some("")), "teh", &[Some("I the")]).0, differs);
@@ -1491,5 +1659,182 @@ mod tests {
             PlannedEvent::MouseDown { button: l },
         ]));
         assert!(!is_click_batch(&[]));
+    }
+
+    // public #3454: Windows 11 Notepad and some RichEdit document controls
+    // behind another window drop posted WM_CHAR messages.
+    #[test]
+    fn text_that_did_not_reach_a_document_behind_uses_replace_sel_fallback() {
+        assert!(replace_sel_fallback(false, control::DOCUMENT));
+        // In front, posted characters arrive: text that did not was refused.
+        assert!(!replace_sel_fallback(true, control::DOCUMENT));
+        // An edit takes posted characters in the background: unchanged text
+        // is the field refusing it, and stays an error.
+        assert!(!replace_sel_fallback(false, control::EDIT));
+        assert!(!replace_sel_fallback(false, control::COMBO_BOX));
+        assert!(!replace_sel_fallback(false, control::BUTTON));
+    }
+
+    #[test]
+    fn the_fallback_starts_only_from_the_not_delivered_error() {
+        let before = FieldSnapshot {
+            text: "old".into(),
+            selection: Some(String::new()),
+        };
+        let e = verify_typed(&before, "banana", &mut || Some("old".into()), &mut || true, &mut |_| {}).unwrap_err();
+        assert_eq!(e, NOT_DELIVERED);
+        let e = replace_sel_check(&before, "banana", Some("old")).unwrap_err();
+        assert_eq!(
+            e, NOT_DELIVERED,
+            "a write that left the text as it was fails the same way"
+        );
+    }
+
+    fn notepad_field() -> ReplaceSelField {
+        ReplaceSelField {
+            control_type: control::DOCUMENT,
+            text_control: true,
+            password: false,
+            read_only: false,
+            same_instance: true,
+        }
+    }
+
+    #[test]
+    fn a_text_field_of_the_target_can_be_written() {
+        assert_eq!(replace_sel_refusal(&notepad_field()), None);
+        let edit = ReplaceSelField {
+            control_type: control::EDIT,
+            ..notepad_field()
+        };
+        assert_eq!(replace_sel_refusal(&edit), None);
+    }
+
+    #[test]
+    fn a_password_field_is_never_written_through_replace_sel() {
+        let password = ReplaceSelField {
+            password: true,
+            ..notepad_field()
+        };
+        assert_eq!(replace_sel_refusal(&password), Some(PASSWORD));
+        // No other fact can let a password field through.
+        for control_type in [control::EDIT, control::DOCUMENT, control::COMBO_BOX, control::BUTTON] {
+            for text_control in [false, true] {
+                for read_only in [false, true] {
+                    for same_instance in [false, true] {
+                        let f = ReplaceSelField {
+                            control_type,
+                            text_control,
+                            password: true,
+                            read_only,
+                            same_instance,
+                        };
+                        assert_eq!(replace_sel_refusal(&f), Some(PASSWORD), "{f:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn other_processes_read_only_fields_and_non_edit_controls_are_refused() {
+        let other = ReplaceSelField {
+            same_instance: false,
+            ..notepad_field()
+        };
+        assert_eq!(replace_sel_refusal(&other), Some(unverified::OTHER_PROCESS));
+        let button = ReplaceSelField {
+            control_type: control::BUTTON,
+            ..notepad_field()
+        };
+        assert_eq!(replace_sel_refusal(&button), Some(unverified::NOT_A_TEXT_CONTROL));
+        let non_edit = ReplaceSelField {
+            text_control: false,
+            ..notepad_field()
+        };
+        assert_eq!(
+            replace_sel_refusal(&non_edit),
+            Some(replace_sel_refused::NOT_EDIT_CONTROL)
+        );
+        let read_only = ReplaceSelField {
+            read_only: true,
+            ..notepad_field()
+        };
+        assert_eq!(replace_sel_refusal(&read_only), Some(replace_sel_refused::READ_ONLY));
+    }
+
+    #[test]
+    fn replace_sel_utf16_encodes_verbatim_and_rejects_control_or_huge_text() {
+        assert_eq!(
+            replace_sel_utf16("café😀").unwrap(),
+            "café😀".encode_utf16().chain(Some(0)).collect::<Vec<u16>>()
+        );
+        assert_eq!(replace_sel_utf16(""), None);
+        assert_eq!(replace_sel_utf16("a\0b"), None);
+        assert_eq!(replace_sel_utf16("a\rb"), None);
+        let huge = "x".repeat(MAX_READBACK_CHARS + 1);
+        assert_eq!(replace_sel_utf16(&huge), None);
+        let full = "x".repeat(MAX_READBACK_CHARS);
+        assert!(replace_sel_utf16(&full).is_some());
+    }
+
+    #[test]
+    fn a_replace_sel_write_drops_only_one_trailing_cr_on_readback_compare() {
+        // RichEdit ValuePattern returns "\r" when empty and "<text>\r" after write.
+        assert_eq!(
+            replace_sel_check(&snap("\r", None), "banana", Some("banana\r")),
+            Ok(TypedCheck::Verified)
+        );
+        assert_eq!(
+            replace_sel_check(&snap("", Some("")), "banana", Some("banana\r")),
+            Ok(TypedCheck::Verified)
+        );
+        // Only ONE trailing \r is dropped in the compare: two trailing \r stay different.
+        assert_eq!(
+            replace_sel_check(&snap("", Some("")), "banana", Some("banana\r\r")),
+            Ok(TypedCheck::Unverified(unverified::TEXT_DIFFERS))
+        );
+        // Existing text with caret at end, start, middle, or selection replaced.
+        assert_eq!(
+            replace_sel_check(&snap("I like \r", Some("")), "banana", Some("I like banana\r")),
+            Ok(TypedCheck::Verified)
+        );
+        assert_eq!(
+            replace_sel_check(&snap("world", Some("")), "hello ", Some("hello world\r")),
+            Ok(TypedCheck::Verified)
+        );
+        assert_eq!(
+            replace_sel_check(&snap("hello world", Some("world")), "there", Some("hello there\r")),
+            Ok(TypedCheck::Verified)
+        );
+        // Non-ASCII UTF-8 insertion never panics.
+        assert_eq!(
+            replace_sel_check(&snap("für test", Some("")), "ü😀", Some("für ü😀test\r")),
+            Ok(TypedCheck::Verified)
+        );
+        // Line endings may come back as the control stores them.
+        assert_eq!(
+            replace_sel_check(&snap("a\r\n", Some("")), "b", Some("a\nb\r")),
+            Ok(TypedCheck::Verified)
+        );
+        // Nothing arrived (including empty "" vs "\r"): fails without leaking text.
+        let e = replace_sel_check(&snap("\r", None), "banana", Some("\r")).unwrap_err();
+        assert_eq!(e, NOT_DELIVERED);
+        let e = replace_sel_check(&snap("I like ", Some("")), "banana", Some("I like \r")).unwrap_err();
+        assert!(e.starts_with("type_not_delivered: "), "{e}");
+        assert!(
+            !e.contains("banana") && !e.contains("like"),
+            "no field or typed text: {e}"
+        );
+        // Truncated (e.g. length limit): unverified, not retried.
+        assert_eq!(
+            replace_sel_check(&snap("", Some("")), "banana", Some("ban\r")),
+            Ok(TypedCheck::Unverified(unverified::TEXT_DIFFERS))
+        );
+        // The read after failed: unverified, never verified.
+        assert_eq!(
+            replace_sel_check(&snap("", Some("")), "banana", None),
+            Ok(TypedCheck::Unverified(unverified::READ_FAILED))
+        );
     }
 }

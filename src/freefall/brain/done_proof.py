@@ -59,7 +59,7 @@ from ..named_press import AD_MARK
 from ..safety.gate import has_line_break
 from . import table_proof
 
-# How long after the judged frame the second look is taken.
+# Maximum wait for a fresh frame after the one already judged.
 SECOND_FRAME_S = 1.0
 # How long a written done's check waits for a frame captured after the turn's
 # last input when the newest one came before it (loop._written_done_check).
@@ -1403,6 +1403,62 @@ _BACK_TASK = re.compile(r"\bgo\s+back\b|\bprevious\s+page\b|\bback\s+to\s+the\s+
 _PAGE_ROLES = frozenset({"AXWebArea", "webarea"})
 
 
+_SWITCH_TAB = re.compile(
+    r"\b(?:switch(?:\s+(?:back\s+)?to)?|go\s+(?:back\s+)?to|open|select)\s+"
+    r"(?!(?:a\s+)?new\s+tab\b)(?P<target>(?:(?!command\b|cmd\b|in\b)\S+\s+){0,8})tabs?\b",
+    re.I,
+)
+_PREFERENCE = re.compile(
+    r"\b(hidden files|(?:all )?file extensions|natural scrolling|dark mode|light mode|24[- ]hour time|"
+    r"dock magnification|automatically hide and show the dock|reduce motion|night shift|do not disturb)\b",
+    re.I,
+)
+_SET_PREF = re.compile(r"\b(?:show|hide|turn|toggle|enable|disable|switch|change|set|use|activate|deactivate)\b", re.I)
+TAB_CHECK = "verify the requested tab is still active before finishing"
+PREFERENCE_UNREAD = "the requested preference was not verified after the action"
+
+
+def tab_target(task: str) -> str | None:
+    match = _SWITCH_TAB.search(task)
+    if not match:
+        return None
+    target = match["target"].casefold().strip().removeprefix("the ").strip('"“”')
+    return "" if target in {"next", "previous", "first", "last", "other", "browser"} else target
+
+
+def switch_task(task: str) -> bool:
+    return bool(_SWITCH_TAB.search(task) or (_SET_PREF.search(task) and _PREFERENCE.search(task)))
+
+
+def switch_unconfirmed(task: str, after: list[dict], controls: list[dict] | None = None) -> str | None:
+    """Only for an early step_done. A shortcut or a confident screenshot does not prove a switch."""
+    if _SWITCH_TAB.search(task):
+        # Chrome can briefly report the requested URL and selected radio
+        # button during a switch. Let the next planner turn verify the tab.
+        return TAB_CHECK
+    if not _SET_PREF.search(task) or not (prefs := _PREFERENCE.findall(task)):
+        return None
+    # Without an explicit direction (toggle), the planner must compare states.
+    if len(prefs) != 1:
+        return PREFERENCE_UNREAD
+    name = prefs[0].casefold().replace("-", " ")
+    values = [
+        str(r.get("value", "")).strip().casefold()
+        for r in controls or after
+        if r.get("role") in TOGGLE_ROLES
+        and not r.get("covered")
+        and not r.get("offscreen")
+        and _name(r).strip().casefold().replace("-", " ") in {name, "show " + name, "use " + name}
+    ]
+    on, off = bool(_GOAL_ON.search(task)), bool(_GOAL_OFF.search(task))
+    if not (on or off):
+        off = bool(re.search(r"\b(?:hide|off)\b", task, re.I))
+        on = bool(re.search(r"\b(?:show|use|on)\b", task, re.I))
+    if on == off or len(values) != 1 or values[0] not in (_ON_VALUES if on else _OFF_VALUES):
+        return PREFERENCE_UNREAD
+    return None
+
+
 def _page(rows: list[dict]) -> tuple[str, ...]:
     """What names the page shown: the address fields' values and the web areas' titles."""
     out = []
@@ -1483,7 +1539,14 @@ def address_unchanged(task: str, rows_after: list[dict], rows_before: list[dict]
     either time (not a browser) says nothing."""
     if not _NAV_TASK.search(task) or rows_before is None:
         return None
+    from . import done_state
+
     before, after = _address(rows_before), _address(rows_after)
+    if before and before == after and done_state.open_target(task) is not None:
+        # A browser can show only the host. A different page title or
+        # document URL still has to match the target in navigation_reason.
+        if done_state.active_page(rows_before) != done_state.active_page(rows_after):
+            return None
     if before and before == after:
         return f"the address is still {after[0][:80]}, where the run started: no other page was opened"
     return None

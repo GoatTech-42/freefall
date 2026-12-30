@@ -241,11 +241,15 @@ impl PaintTracker {
         }
     }
 
-    /// MapNotify or UnmapNotify: the pixmap is new or gone.
-    pub fn on_map_change(&mut self, frame: u32) {
-        if let Some(p) = self.frames.get_mut(&frame) {
-            Self::reset(p);
-        }
+    /// MapNotify or UnmapNotify: the pixmap is new or gone. True for a
+    /// tracked frame (the target's): minimized, moved to another desktop or
+    /// back, so the run captures at once (public #3401).
+    pub fn on_map_change(&mut self, frame: u32) -> bool {
+        let Some(p) = self.frames.get_mut(&frame) else {
+            return false;
+        };
+        Self::reset(p);
+        true
     }
 
     /// ConfigureNotify: a new size means a new pixmap; a move does not.
@@ -431,8 +435,9 @@ mod tests {
         assert!(!t.painted(7), "resized: new pixmap");
         t.on_damage(7, [0, 0, 500, 320]);
         assert!(t.painted(7));
-        t.on_map_change(7);
+        assert!(t.on_map_change(7), "the target's frame: the run captures at once");
         assert!(!t.painted(7), "remapped after a minimize");
+        assert!(!t.on_map_change(8), "another app's window is not watched");
         t.on_damage(7, [0, 0, 500, 320]);
         t.update_client(7, [0, 20, 400, 300]);
         assert!(t.painted(7), "same client area");

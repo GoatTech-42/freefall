@@ -6,6 +6,8 @@ for the time (done_state.reminder_wrong_time).
 Fake provider; no screen, model or input.
 """
 
+import datetime
+
 from freefall.brain import done_state
 
 TASK = "remind me to call mum tomorrow at 9 am"
@@ -47,3 +49,40 @@ def test_the_asked_time_or_no_time_shown_is_not_refused():
         done_state.reminder_wrong_time(TASK, [ok, {"role": "AXCell", "label": "Incomplete, gym, Today at 6:00 PM"}])
         is None
     )
+
+
+def reminder(title, when):
+    return {"role": "AXCell", "label": f"Incomplete, {title}, Reminders, {when}"}
+
+
+def test_another_reminders_time_does_not_clear_the_asked_one():
+    # Public #3619: an unrelated 9 AM reminder hid the asked one at 10 AM.
+    late = reminder("Call mum", "Tomorrow at 10:00 AM")
+    gym = reminder("Gym", "Tomorrow at 9:00 AM")
+    why = "the reminder shows another time than 9:00 AM"
+    assert done_state.against_task(TASK, [late]) == why
+    assert done_state.against_task(TASK, [late, gym]) == why
+    assert done_state.against_task(TASK, [gym, late]) == why
+    # The same title at 9 AM on another day is another reminder.
+    assert done_state.reminder_wrong_time(TASK, [reminder("Call mom", "Today at 9:00 AM"), late]) == why
+    # No day asked: every row titled with the task's words is the asked reminder.
+    task = "remind me to call mum at 9 am"
+    assert done_state.reminder_wrong_time(task, [late, reminder("Gym", "Today at 9:00 AM")]) == why
+    # Weekday rows are read against the day it runs (Monday: Tuesday is tomorrow).
+    monday = datetime.date(2026, 12, 28)
+    rows = [reminder("Call mum", "Tuesday at 10:00 AM"), reminder("Gym", "Tuesday at 9:00 AM")]
+    assert done_state.reminder_wrong_time(TASK, rows, today=monday) == why
+
+
+def test_the_asked_reminder_at_the_asked_time_still_stands():
+    late, gym = reminder("Call mum", "Tomorrow at 10:00 AM"), reminder("Gym", "Today at 9:00 AM")
+    for clear in (
+        reminder("Call mum", "Tomorrow at 9:00 AM"),  # one of its rows shows the asked time
+        reminder("Call mum", "Tomorrow"),  # one of its rows shows no time
+        {"role": "AXTextField", "placeholder": "Add Time", "value": "9:00 AM"},  # its time field agrees
+    ):
+        assert done_state.against_task(TASK, [late, gym, clear]) is None, clear
+    # No title in the task, or no row of the asked reminder: the pooled times decide.
+    assert done_state.reminder_wrong_time("remind me at 9 am tomorrow", [late, gym]) is None
+    assert done_state.reminder_wrong_time(TASK, [reminder("Call mum", "12/29/26 at 10:00 AM"), gym]) is None
+    assert done_state.reminder_wrong_time(TASK, [gym]) is None

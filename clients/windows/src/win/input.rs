@@ -1,7 +1,11 @@
 //! Input. Background mode: window messages posted to the bound target only
 //! (the window under the point, or the target's focused window), checked
 //! against the target's pid and start time; the pointer never moves. Where the
-//! app ignores mouse messages, the control at the point (`at_point`).
+//! app ignores mouse messages, the control at the point (`at_point`). A plain
+//! text line that did not reach a document of a target behind another window
+//! is written to that same control with a non-activating `EM_REPLACESEL`
+//! message instead (public #3454), never activating the foreground window and
+//! never into a password field.
 //! Drive mode: SendInput records tagged with EVENT_TAG in dwExtraInfo,
 //! refused while the user holds a modifier (keys the agent holds aside), kept
 //! on the target's window in Private mode; what the agent holds is tracked
@@ -166,6 +170,12 @@ fn key_window(target: TargetBinding, task: &TaskWindow) -> Result<KeyWindow, Str
         thread = [HWND::default(); 3];
     }
     Ok(KeyWindow { top, thread, elsewhere })
+}
+
+/// The bound instance owns the foreground window (for a Store app, its frame).
+fn in_front(target: TargetBinding) -> bool {
+    // SAFETY: GetForegroundWindow takes no arguments; the result is checked.
+    takes_input(unsafe { GetForegroundWindow() }, target)
 }
 
 fn class_name(h: HWND) -> String {
@@ -468,6 +478,8 @@ enum TextSource {
 struct Readback {
     hwnd: HWND,
     element: IUIAutomationElement,
+    /// UI Automation control type of `element`, read before typing.
+    control_type: i32,
     source: TextSource,
     before: background::FieldSnapshot,
 }
@@ -567,7 +579,7 @@ impl Readback {
         .0 != 0
     }
 
-    fn read_after(&self, uia: &IUIAutomation, target: TargetBinding) -> Option<String> {
+    fn read_snapshot(&self, uia: &IUIAutomation, target: TargetBinding) -> Option<background::FieldSnapshot> {
         // SAFETY: plain validity/ownership/privacy checks before reading.
         unsafe {
             if !IsWindow(Some(self.hwnd)).as_bool() || !owned_by(self.hwnd, target) || is_password_style(self.hwnd) {
@@ -589,10 +601,16 @@ impl Readback {
                         .GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
                 }
                 .ok()?;
-                read_text_pattern(&tp).map(|(text, _)| text)
+                read_text_pattern(&tp).map(|(text, selection)| background::FieldSnapshot { text, selection })
             }
-            TextSource::ValuePattern => read_value_pattern(&self.element),
+            TextSource::ValuePattern => {
+                read_value_pattern(&self.element).map(|text| background::FieldSnapshot { text, selection: None })
+            }
         }
+    }
+
+    fn read_after(&self, uia: &IUIAutomation, target: TargetBinding) -> Option<String> {
+        self.read_snapshot(uia, target).map(|s| s.text)
     }
 }
 
@@ -784,6 +802,7 @@ impl WinInput {
             return Ok(Readback {
                 hwnd: h,
                 element: el,
+                control_type,
                 source: TextSource::TextPattern,
                 before: background::FieldSnapshot { text, selection },
             });
@@ -792,6 +811,7 @@ impl WinInput {
         Ok(Readback {
             hwnd: h,
             element: el,
+            control_type,
             source: TextSource::ValuePattern,
             before: background::FieldSnapshot { text, selection: None },
         })
@@ -826,6 +846,86 @@ impl WinInput {
             has_focus,
         };
         Ok(h)
+    }
+
+    /// The posted line `text` did not reach `rb`'s control, a document of a
+    /// target behind another window (`background::replace_sel_fallback`): write
+    /// it to that same control with a non-activating `EM_REPLACESEL` message
+    /// (public #3454). The control is the one the posted line went to
+    /// (`key_target`, with its password and ambiguity rules), never one picked
+    /// by size. Its password and read-only state are checked again right before
+    /// the write, failing closed: a password field, a read-only field, or one
+    /// whose state cannot be read is never written here. `Ok(None)`: no write
+    /// started, and the posted line's error stands. The same control is read
+    /// back after the write.
+    fn write_replace_sel(
+        uia: &IUIAutomation,
+        rb: &Readback,
+        text: &str,
+        target: TargetBinding,
+    ) -> Result<Option<TypedCheck>, String> {
+        let h = rb.hwnd;
+        // SAFETY: read-only Win32/UIA checks run before one EM_REPLACESEL
+        // message to the verified non-password text control of the bound
+        // target; `wide` outlives `SendMessageTimeoutW`.
+        unsafe {
+            // A hung app answers no UIA call: its password state is unknown.
+            if !IsWindow(Some(h)).as_bool() || !IsWindowEnabled(h).as_bool() || IsHungAppWindow(h).as_bool() {
+                return Ok(None);
+            }
+            let el = &rb.element;
+            let pid = el.CurrentProcessId().ok().map(|p| p as u32);
+            let same_instance = owned_by(h, target)
+                && pid == Some(target.pid)
+                && probe::start_time(target.pid) == Some(target.start_time);
+            let password = is_password_style(h)
+                || uia_holds_password(Some(uia), h)
+                || pid.is_none_or(|p| is_password_or_under(uia, el, p));
+            let control_type = el.CurrentControlType().map(|c| c.0).unwrap_or(0);
+            let text_control = is_text_control(h);
+            // EM_REPLACESEL can bypass ES_READONLY on RichEdit controls, so
+            // check both the Win32 style bit and UIA ValuePattern.IsReadOnly
+            // (failing closed whenever read-only cannot be read).
+            let uia_read_only = el
+                .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                .and_then(|p| p.CurrentIsReadOnly())
+                .map(|b| b.as_bool())
+                .unwrap_or(true);
+            let read_only = (edit_style(h) & winlist::ES_READONLY) != 0 || uia_read_only;
+            let field = background::ReplaceSelField {
+                control_type,
+                text_control,
+                password,
+                read_only,
+                same_instance,
+            };
+            if background::replace_sel_refusal(&field).is_some() {
+                return Ok(None);
+            }
+            let Some(wide) = background::replace_sel_utf16(text) else {
+                return Ok(None);
+            };
+            let Some(before) = rb.read_snapshot(uia, target) else {
+                return Ok(None);
+            };
+            let mut result = 0usize;
+            let sent = SendMessageTimeoutW(
+                h,
+                background::EM_REPLACESEL,
+                WPARAM(1),
+                LPARAM(wide.as_ptr() as isize),
+                SMTO_ABORTIFHUNG,
+                background::SETTLE_TIMEOUT_MS,
+                Some(&mut result),
+            );
+            if sent.0 == 0 {
+                return Err("type_not_delivered: could not write the target control; \
+                     look at a new screenshot before typing it again"
+                    .to_string());
+            }
+            let observed = rb.read_after(uia, target);
+            background::replace_sel_check(&before, text, observed.as_deref()).map(Some)
+        }
     }
 
     fn background(&mut self, events: &[PlannedEvent], target: TargetBinding) -> Result<&'static str, String> {
@@ -987,13 +1087,27 @@ impl WinInput {
             self.last_clicked = Some((target, h));
         }
         if let (Some(expected), Some(rb), Some(uia)) = (expected.as_deref(), readback, self.uia.as_ref()) {
-            typed_check = Some(background::verify_typed(
+            let posted = background::verify_typed(
                 &rb.before,
                 expected,
                 &mut || rb.read_after(uia, target),
                 &mut || rb.thread_answers(),
                 &mut |ms| std::thread::sleep(Duration::from_millis(ms)),
-            )?);
+            );
+            typed_check = Some(match posted {
+                // Nothing arrived at a document behind another window: write
+                // to that same control with EM_REPLACESEL instead (public #3454).
+                Err(e)
+                    if e == background::NOT_DELIVERED
+                        && background::replace_sel_fallback(in_front(target), rb.control_type) =>
+                {
+                    match Self::write_replace_sel(uia, &rb, expected, target)? {
+                        Some(check) => check,
+                        None => return Err(e),
+                    }
+                }
+                posted => posted?,
+            });
         }
         self.typed_check = typed_check;
         Ok("pid-events")

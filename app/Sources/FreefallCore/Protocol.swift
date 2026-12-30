@@ -271,6 +271,10 @@ public struct AXQuery: Codable, Equatable, Sendable {
     /// command `after_cmd` finished; the answer's `focus`, no elements.
     public var focus: Bool?
     public var after_cmd: String?
+    /// Search the app's full accessibility tree past the 150-row table cap for
+    /// visible controls matching `name`; answered with numbered `elements` and
+    /// their registered `table` id.
+    public var name: String?
 }
 
 /// The answer to an `ax.query` with `focus` (capability `ax.focus`): the
@@ -324,6 +328,15 @@ public struct AXElementInfo: Codable, Equatable, Sendable {
     /// combo box's "Where from?" list): static text that takes AXPress, right
     /// under a list. Omitted otherwise.
     public var suggestion: Bool?
+    /// Focused browser bar or a hit on its canvas. No query or fragment.
+    public var page_url: String?
+    public var page_title: String?
+    public var page_rect: [Int]?
+    /// Only on the focused editor. A missing dirty flag means unknown.
+    public var editor_file: String?
+    public var editor_dirty: Bool?
+    /// Finder preference read for its focused window. Absent when unknown.
+    public var finder_shows_hidden: Bool?
     public init(role: String, title: String? = nil, label: String? = nil, placeholder: String? = nil, id: String? = nil, value: String? = nil,
                 x: Int, y: Int, w: Int, h: Int, n: Int? = nil, enabled: Bool? = nil,
                 help: String? = nil, ancestor: String? = nil, dialog: String? = nil, layer: String? = nil,
@@ -366,9 +379,13 @@ public struct AXResult: Codable, Equatable, Sendable {
     /// The answer to a query with `focus`; nil when the client had not
     /// finished `after_cmd`, could not read focus or two reads disagreed.
     public var focus: AXFocusRead?
+    /// The answer to a query with `name`: the element table id registered for
+    /// the returned `elements` so `press #N` can act on them.
+    public var table: String?
     public init(queryID: String, app: String?, elements: [AXElementInfo], windows: [[Int]]? = nil, frame: [Int]? = nil,
-                covers: [[Int]]? = nil, hit: AXElementInfo? = nil, focus: AXFocusRead? = nil) {
+                covers: [[Int]]? = nil, hit: AXElementInfo? = nil, focus: AXFocusRead? = nil, table: String? = nil) {
         self.focus = focus
+        self.table = table
         query_id = queryID
         self.app = app
         self.elements = elements
@@ -399,9 +416,13 @@ public struct AXElements: Codable, Equatable, Sendable {
     /// app can have moved on: the brain pairs the table with a frame
     /// captured at or after this time. Sent with elements only.
     public var read_t: Double?
+    /// Top-level menu bar titles of the listed app (e.g. File, Edit, View,
+    /// Format, Window, Help). Sent with elements; an unchanged table keeps them.
+    public var menu_bar: [String]?
     public init(
         table: String, frameSeq: UInt32, frame: [Int], elements: [AXElementInfo]?, truncated: Bool? = nil,
-        unchanged: Bool? = nil, app: String? = nil, covered: [Int]? = nil, readT: Double? = nil
+        unchanged: Bool? = nil, app: String? = nil, covered: [Int]? = nil, readT: Double? = nil,
+        menuBar: [String]? = nil
     ) {
         self.table = table
         frame_seq = frameSeq
@@ -412,6 +433,7 @@ public struct AXElements: Codable, Equatable, Sendable {
         self.truncated = truncated
         self.unchanged = unchanged
         read_t = readT
+        menu_bar = menuBar
     }
 }
 
@@ -923,13 +945,13 @@ public struct ErrorEvent: Codable, Equatable, Sendable {
 }
 
 public enum Freefall {
-    public static let version = "0.4.0"
-    public static let clientName = "Freefall.app/0.4"
+    public static let version = "0.5.0"
+    public static let clientName = "Freefall.app/0.5"
     /// Value put in kCGEventSourceUserData on every event Freefall posts, so the
     /// listen-only tap can tell agent input from user input. Same as the Python core.
     public static let eventTag: Int64 = 0x05C7_D1FE
     public static let defaultBrainURL = "ws://127.0.0.1:8765/v1/session"
-    /// Freefall speaks back: spoken replies and Live's voice. Off in v0.4.0:
+    /// Freefall speaks back: spoken replies and Live's voice. Off in v0.5.0:
     /// answers are written on screen only. With it off the client never
     /// claims voice.out, never asks Live for its voice, and makes no speaker
     /// (no SystemSpeech, OpenAISpeech or VoicePlayer).

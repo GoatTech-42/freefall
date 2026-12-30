@@ -51,11 +51,12 @@ def unconfirmed(controls, partial, choice=setting_value.NOT_LISTED):
         return controls
 
     async def decide(questions, text):
-        return [Answer(name=questions[0].name, kind=questions[0].kind, choice=choice, probability=0.0)]
+        return [Answer(name=q.name, kind=q.kind, choice=choice, probability=0.0) for q in questions]
 
     brain = SimpleNamespace(
         decider=SimpleNamespace(decide=decide),
         cfg=SimpleNamespace(dry_run=False),
+        gate=SimpleNamespace(platform="windows"),
         task="Turn on Bluetooth",
         read_controls=read_controls,
         controls_partial=partial,

@@ -1349,6 +1349,237 @@ fn background_typing_delivers_to_unfocused_child_controls_and_catches_drops() {
     assert!(!err.contains("456"), "error must not leak typed text: {err}");
 }
 
+/// Public #3454: when a background document control (`RICHEDIT50W`) drops
+/// posted `WM_CHAR` messages, background typing falls back to a non-activating
+/// `EM_REPLACESEL` on that same control without changing the foreground window,
+/// and still refuses read-only and password controls fail-closed.
+#[test]
+fn background_typing_falls_back_to_em_replacesel_without_activating() {
+    if !enabled() {
+        return;
+    }
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use freefall_client_core::backend::TypedCheck;
+    use freefall_client_core::plan::PlannedEvent;
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::Graphics::Gdi::{COLOR_WINDOW, HBRUSH};
+    use windows::Win32::System::LibraryLoader::{GetModuleHandleW, LoadLibraryW};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, ES_MULTILINE, ES_PASSWORD,
+        GWL_STYLE, GWLP_WNDPROC, GetForegroundWindow, GetMessageW, GetWindowLongPtrW, GetWindowTextW, MSG,
+        PostMessageW, PostQuitMessage, RegisterClassW, SW_SHOWNOACTIVATE, SendMessageW, SetWindowLongPtrW, ShowWindow,
+        TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CHAR, WM_CLOSE, WM_DESTROY, WNDCLASSW, WNDPROC, WS_BORDER,
+        WS_CHILD, WS_POPUP, WS_VISIBLE,
+    };
+    use windows::core::w;
+
+    const EM_SETREADONLY: u32 = 0x00CF;
+    const EM_SETPASSWORDCHAR: u32 = 0x00CC;
+
+    static mut ORIG_RICH_PROC: WNDPROC = None;
+    static DROPPED_CHARS: AtomicUsize = AtomicUsize::new(0);
+    static FLIP_READONLY: AtomicBool = AtomicBool::new(false);
+    static FLIP_PASSWORD: AtomicBool = AtomicBool::new(false);
+
+    extern "system" fn drop_char_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        if msg == WM_CHAR {
+            DROPPED_CHARS.fetch_add(1, Ordering::SeqCst);
+            if FLIP_READONLY.load(Ordering::SeqCst) {
+                // SAFETY: toggles read-only on our own test RichEdit control.
+                unsafe {
+                    let _ = SendMessageW(hwnd, EM_SETREADONLY, Some(WPARAM(1)), Some(LPARAM(0)));
+                }
+            }
+            if FLIP_PASSWORD.load(Ordering::SeqCst) {
+                // SAFETY: toggles password style on our own test RichEdit control.
+                unsafe {
+                    let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+                    let _ = SetWindowLongPtrW(hwnd, GWL_STYLE, style | ES_PASSWORD as isize);
+                    let _ = SendMessageW(hwnd, EM_SETPASSWORDCHAR, Some(WPARAM('*' as usize)), Some(LPARAM(0)));
+                }
+            }
+            return LRESULT(0);
+        }
+        // SAFETY: delegates all other messages to the original RichEdit window procedure.
+        unsafe { CallWindowProcW(ORIG_RICH_PROC, hwnd, msg, wparam, lparam) }
+    }
+
+    extern "system" fn host_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        match msg {
+            WM_CLOSE => {
+                // SAFETY: closes our own test host window.
+                unsafe {
+                    let _ = DestroyWindow(hwnd);
+                }
+                LRESULT(0)
+            }
+            WM_DESTROY => {
+                // SAFETY: stops our test UI thread's message loop.
+                unsafe { PostQuitMessage(0) };
+                LRESULT(0)
+            }
+            // SAFETY: default handling for all other messages.
+            _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        }
+    }
+
+    fn text_of(h: HWND) -> String {
+        let mut buf = [0u16; 512];
+        // SAFETY: plain window text read on our test control.
+        let n = unsafe { GetWindowTextW(h, &mut buf) };
+        String::from_utf16_lossy(&buf[..n.max(0) as usize])
+    }
+
+    // Keep an external window in front so this process's host stays in background.
+    let _fg_fixture = fixture();
+    std::thread::sleep(Duration::from_millis(200));
+    // SAFETY: plain read of the current foreground window.
+    let prev_fg = unsafe { GetForegroundWindow() }.0 as isize;
+
+    let (tx, rx) = channel();
+    let ui = std::thread::spawn(move || {
+        // SAFETY: self-contained Win32 test window shown without stealing foreground focus.
+        unsafe {
+            let _ = LoadLibraryW(w!("Msftedit.dll"));
+            let inst = GetModuleHandleW(None).unwrap();
+            let class = w!("FreefallBgReplaceSelTest");
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(host_proc),
+                hInstance: inst.into(),
+                lpszClassName: class,
+                hbrBackground: HBRUSH((COLOR_WINDOW.0 + 1) as isize as *mut _),
+                ..Default::default()
+            };
+            RegisterClassW(&wc);
+            let main = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                class,
+                w!("Freefall Background ReplaceSel Test"),
+                WS_POPUP | WS_BORDER,
+                600,
+                160,
+                420,
+                160,
+                None,
+                None,
+                Some(inst.into()),
+                None,
+            )
+            .unwrap();
+            let rich = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("RICHEDIT50W"),
+                w!(""),
+                WS_CHILD | WS_VISIBLE | WS_BORDER | WINDOW_STYLE(ES_MULTILINE as u32),
+                12,
+                12,
+                380,
+                60,
+                Some(main),
+                None,
+                Some(inst.into()),
+                None,
+            )
+            .unwrap();
+            let prev = SetWindowLongPtrW(rich, GWLP_WNDPROC, drop_char_proc as *const () as isize);
+            ORIG_RICH_PROC = std::mem::transmute::<isize, WNDPROC>(prev);
+            let _ = ShowWindow(main, SW_SHOWNOACTIVATE);
+            tx.send((main.0 as isize, rich.0 as isize)).unwrap();
+            let mut msg = MSG::default();
+            while freefall_windows::hooks::pumped(GetMessageW(&mut msg, None, 0, 0).0)
+                == freefall_windows::hooks::Pumped::Message
+            {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+    });
+    let (main_raw, rich_raw) = rx.recv_timeout(Duration::from_secs(5)).expect("bg replacesel window");
+    let (main, rich) = (HWND(main_raw as *mut _), HWND(rich_raw as *mut _));
+
+    struct Cleanup(HWND, Option<std::thread::JoinHandle<()>>);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            // SAFETY: closes our own test window.
+            unsafe {
+                let _ = PostMessageW(Some(self.0), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+            if let Some(h) = self.1.take() {
+                let _ = h.join();
+            }
+        }
+    }
+    let _cleanup = Cleanup(main, Some(ui));
+
+    win::init().unwrap();
+    let me = std::process::id();
+    let target = TargetBinding {
+        pid: me,
+        start_time: win::probe::start_time(me).unwrap(),
+    };
+    let mut b = win::backends(Some(target), true).unwrap();
+
+    // Posted WM_CHAR drops; fallback EM_REPLACESEL writes without changing foreground.
+    DROPPED_CHARS.store(0, Ordering::SeqCst);
+    FLIP_READONLY.store(false, Ordering::SeqCst);
+    FLIP_PASSWORD.store(false, Ordering::SeqCst);
+    let via = b
+        .input
+        .post(
+            &[PlannedEvent::Unicode {
+                text: "hello fallback".into(),
+            }],
+            Mode::Background,
+            Some(target),
+        )
+        .unwrap();
+    assert_eq!(via, "pid-events");
+    assert_eq!(b.input.take_typed_check(), Some(TypedCheck::Verified));
+    assert!(DROPPED_CHARS.load(Ordering::SeqCst) >= 14);
+    assert_eq!(text_of(rich), "hello fallback");
+    assert_eq!(unsafe { GetForegroundWindow() }.0 as isize, prev_fg);
+
+    // Turning read-only before fallback refuses EM_REPLACESEL (which would otherwise bypass ES_READONLY).
+    FLIP_READONLY.store(true, Ordering::SeqCst);
+    let ro_err = b
+        .input
+        .post(
+            &[PlannedEvent::Unicode { text: "blocked".into() }],
+            Mode::Background,
+            Some(target),
+        )
+        .unwrap_err();
+    FLIP_READONLY.store(false, Ordering::SeqCst);
+    assert!(ro_err.starts_with("type_not_delivered: "), "{ro_err}");
+    assert_eq!(text_of(rich), "hello fallback");
+    assert_eq!(unsafe { GetForegroundWindow() }.0 as isize, prev_fg);
+    // SAFETY: restores writable state on our own test control.
+    unsafe {
+        let _ = SendMessageW(rich, EM_SETREADONLY, Some(WPARAM(0)), Some(LPARAM(0)));
+    }
+
+    // Turning into a password field during typing never falls back to EM_REPLACESEL.
+    FLIP_PASSWORD.store(true, Ordering::SeqCst);
+    let _ = b
+        .input
+        .post(
+            &[PlannedEvent::Unicode { text: "secret".into() }],
+            Mode::Background,
+            Some(target),
+        )
+        .unwrap();
+    FLIP_PASSWORD.store(false, Ordering::SeqCst);
+    assert_eq!(
+        b.input.take_typed_check(),
+        Some(TypedCheck::Unverified(
+            freefall_windows::background::unverified::READ_FAILED
+        ))
+    );
+    assert_eq!(text_of(rich), "hello fallback");
+    assert_eq!(unsafe { GetForegroundWindow() }.0 as isize, prev_fg);
+}
+
 #[test]
 fn rows_scrolled_out_of_view_are_not_read() {
     use windows::Win32::Foundation::{LPARAM, WPARAM};

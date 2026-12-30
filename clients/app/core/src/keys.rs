@@ -59,15 +59,91 @@ pub trait Backing: Send + Sync {
     fn delete(&self, name: &str) -> Result<(), String>;
 }
 
-/// The OS store through the `keyring` crate.
+/// The OS store: the `keyring` crate, and on Linux the Secret Service.
 pub struct OsBacking;
 
+#[cfg(target_os = "linux")]
+mod linux {
+    use std::collections::HashMap;
+
+    use secret_service::blocking::{Item, SecretService};
+    use secret_service::{EncryptionType, Error};
+
+    use super::{Backing, OsBacking, SERVICE, Secret};
+
+    /// What finds a key again: the attributes the `keyring` crate writes, so
+    /// a key saved through it is still found.
+    fn attributes(name: &str) -> HashMap<&str, &str> {
+        HashMap::from([
+            ("service", SERVICE),
+            ("username", name),
+            ("target", "default"),
+            ("application", "rust-keyring"),
+        ])
+    }
+
+    /// Runs `f` on the entries of this name, unlocked (the desktop may ask for
+    /// the password). None when there is none.
+    fn with_items<T>(name: &str, f: impl Fn(&Item) -> Result<T, Error>) -> Result<Option<T>, Error> {
+        let store = SecretService::connect(EncryptionType::Dh)?;
+        let found = store.search_items(attributes(name))?;
+        let mut last = None;
+        for item in &found.locked {
+            item.unlock()?;
+        }
+        for item in found.unlocked.iter().chain(&found.locked) {
+            last = Some(f(item)?);
+        }
+        Ok(last)
+    }
+
+    fn said(e: Error) -> String {
+        format!("credential store: {e}")
+    }
+
+    impl Backing for OsBacking {
+        fn get(&self, name: &str) -> Result<Option<Secret>, String> {
+            let Some(raw) = with_items(name, |i| i.get_secret()).map_err(said)? else {
+                return Ok(None);
+            };
+            let text = String::from_utf8(raw).map_err(|_| "credential store: the key is not text".to_string())?;
+            Ok(Some(Secret::new(text)))
+        }
+        fn set(&self, name: &str, value: &Secret) -> Result<(), String> {
+            let secret = value.expose().as_bytes();
+            let there = with_items(name, |i| i.set_secret(secret, "text/plain")).map_err(said)?;
+            if there.is_some() {
+                return Ok(());
+            }
+            let create = || -> Result<(), Error> {
+                let store = SecretService::connect(EncryptionType::Dh)?;
+                let collection = match store.get_default_collection() {
+                    Err(Error::NoResult) => store.create_collection("default", "default")?,
+                    found => found?,
+                };
+                if collection.is_locked()? {
+                    collection.unlock()?;
+                }
+                let label = format!("{name}@{SERVICE}");
+                collection.create_item(&label, attributes(name), secret, true, "text/plain")?;
+                Ok(())
+            };
+            create().map_err(said)
+        }
+        fn delete(&self, name: &str) -> Result<(), String> {
+            with_items(name, |i| i.delete()).map(|_| ()).map_err(said)
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
 impl OsBacking {
     fn entry(name: &str) -> Result<keyring::Entry, String> {
         keyring::Entry::new(SERVICE, name).map_err(|e| format!("credential store: {e}"))
     }
 }
 
+#[cfg(not(target_os = "linux"))]
 impl Backing for OsBacking {
     fn get(&self, name: &str) -> Result<Option<Secret>, String> {
         match Self::entry(name)?.get_password() {
@@ -312,6 +388,28 @@ mod tests {
         assert!(s.set("OPENAI_API_KEY", "   ").is_err());
         assert!(s.set("OPENAI_API_KEY", "a\nb").is_err());
         assert!(s.remove("HOME").is_err());
+    }
+
+    /// Writes to the credential store of whoever runs it, so only by hand:
+    /// `dbus-run-session` with an unlocked `gnome-keyring-daemon` and an empty
+    /// home folder, then `cargo test -p freefall-app-core secret_service -- --ignored`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "writes to the real credential store"]
+    fn the_secret_service_keeps_replaces_and_deletes_a_key() {
+        let name = "FREEFALL_STORE_TEST";
+        let get = || OsBacking.get(name).unwrap().map(|v| v.expose().to_string());
+        assert_eq!(get(), None, "a store of its own");
+        OsBacking.delete(name).unwrap();
+        for value in ["<FIRST>", "<SECOND é>"] {
+            OsBacking.set(name, &Secret::new(value)).unwrap();
+            assert_eq!(get().as_deref(), Some(value));
+        }
+        let store = secret_service::blocking::SecretService::connect(secret_service::EncryptionType::Dh).unwrap();
+        let all = store.search_items([("username", name)].into()).unwrap();
+        assert_eq!(all.unlocked.len() + all.locked.len(), 1, "replaced, not added");
+        OsBacking.delete(name).unwrap();
+        assert_eq!(get(), None);
     }
 
     #[test]

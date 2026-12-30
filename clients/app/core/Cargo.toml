@@ -11,16 +11,20 @@ publish.workspace = true
 freefall-client-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-# OS credential store: Keychain, Credential Manager, Secret Service (pure Rust
-# D-Bus, so no libdbus at build time). Keys never leave it except as the
-# brain's environment.
-keyring = { version = "=3.6.3", default-features = false, features = ["apple-native", "windows-native", "async-secret-service", "async-io", "crypto-rust"] }
+
+# OS credential store: Keychain, Credential Manager. Keys never leave it except
+# as the brain's environment. Linux talks to the Secret Service directly: keyring
+# 3 needs zbus 4, which has open advisories (RUSTSEC-2026-0724, RUSTSEC-2026-0740).
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+keyring = { version = "=3.6.3", default-features = false, features = ["apple-native", "windows-native"] }
 
 # The real OS backends, by target.
 [target.'cfg(target_os = "linux")'.dependencies]
 freefall-linux = { path = "../../linux" }
 # Session-bus name checks for the permissions page (same pin as the Linux client).
-zbus = { version = "=5.19.1", default-features = false, features = ["blocking-api", "async-io"] }
+zbus = { version = "=5.19.2", default-features = false, features = ["blocking-api", "async-io"] }
+# The keys: Secret Service (GNOME Keyring, KWallet) over the same zbus, pure Rust.
+secret-service = { version = "=5.1.0", default-features = false, features = ["rt-async-io-crypto-rust"] }
 
 [target.'cfg(windows)'.dependencies]
 freefall-windows = { path = "../../windows" }

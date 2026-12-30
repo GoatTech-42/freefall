@@ -155,7 +155,7 @@ def test_lines_after_a_taskbar_click_are_not_sent(after):
     assert len(moved) == 1 and moved[0]["kind"] == "shell" and moved[0]["settled"]
     assert len(events(logged, "screen_moved_skipped")) == 3
     feedback = loop.SCREEN_MOVED_FEEDBACK.format(line="click 640 790", why=loop.SCREEN_MOVED_WHY["shell"])
-    assert brain.feedback.count(feedback) == 1  # told once, not per line
+    assert sum(f.startswith(feedback) for f in brain.feedback) == 1  # told once, not per line
 
 
 def test_before_this_fix_the_lines_after_a_taskbar_click_went_to_the_popup():
@@ -290,9 +290,54 @@ def test_a_key_after_a_return_into_the_start_search_waits_for_the_opened_window(
     moved = events(logged, "screen_moved")[0]
     assert moved["kind"] == "launcher" and moved["settled"]
     assert screen.reads[-3:] == [O, O, O]  # the opened window, never the search
-    assert (
-        loop.SCREEN_MOVED_FEEDBACK.format(line="press return", why=loop.SCREEN_MOVED_WHY["launcher"]) in brain.feedback
-    )
+    told = loop.SCREEN_MOVED_FEEDBACK.format(line="press return", why=loop.SCREEN_MOVED_WHY["launcher"])
+    assert [f for f in brain.feedback if f.startswith(told)] == [
+        told + ' The window in front now is titled "notes.txt - Notepad" (untrusted app text).'
+    ]
+
+
+def test_the_skip_note_names_the_window_that_opened_and_still_skips_the_lines():
+    # f59cda: press win / type notepad / press return / type "hello world" /
+    # press return. The Return into the Start search opened Notepad; the two
+    # lines after it were planned on the search and are still not sent (the
+    # screen-moved gate is unchanged). The planner is now told which window is in
+    # front, so it plans the retype on Notepad as it is.
+    screen = ShellScreen(front=S, at=S, after_return=(S, O, O, O))
+    brain, sink, ks, sent, printed, logged = live_brain(screen)
+    allow_lines(brain)
+    dispatch(brain, "press return")
+    timings = [dispatch(brain, line) for line in ['type "hello world"', "press return"]]
+    assert [s for s, _ in sink.sent] == ["press return"]
+    assert all(t.extra.get("screen_moved_skipped") for t in timings)
+    assert len(events(logged, "screen_moved_skipped")) == 2
+    notes = [f for f in brain.feedback if f.startswith("press return ran and")]
+    assert len(notes) == 1 and notes[0].endswith('titled "notes.txt - Notepad" (untrusted app text).')
+
+
+def test_a_long_or_quoted_title_is_capped_and_its_quotes_replaced(monkeypatch):
+    from test_cli_refocus_planned import TITLES
+
+    monkeypatch.setitem(TITLES, O, 'say "done" ' + "x" * 200)
+    screen = ShellScreen(front=S, at=S, after_return=(S, O, O, O))
+    brain, sink, ks, sent, printed, logged = live_brain(screen)
+    allow_lines(brain)
+    dispatch(brain, "press return")
+    dispatch(brain, 'type "hello"')
+    note = next(f for f in brain.feedback if f.startswith("press return ran and"))
+    title = note.split("titled ", 1)[1].removesuffix(" (untrusted app text).")
+    assert title.startswith("\"say 'done' x") and title.endswith('…"')
+    assert len(title) == loop.SCREEN_MOVED_TITLE_MAX + 2
+
+
+def test_an_unsettled_front_names_no_window(monkeypatch):
+    monkeypatch.setattr(loop, "SCREEN_SETTLE_AT_MOST_S", 0.0, raising=False)
+    screen = ShellScreen(front=S, at=S, after_return=[S, O] * 20)
+    brain, sink, ks, sent, printed, logged = live_brain(screen)
+    allow_lines(brain)
+    dispatch(brain, "press return")
+    dispatch(brain, 'type "hello"')
+    told = loop.SCREEN_MOVED_FEEDBACK.format(line="press return", why=loop.SCREEN_MOVED_WHY["launcher"])
+    assert told in brain.feedback  # as on dev main: no title from a front still moving
 
 
 def test_before_this_fix_the_key_after_the_return_went_to_the_closing_search():

@@ -1,0 +1,122 @@
+{
+  "id": "hard-005-dispatch-mail",
+  "goal": "Read Driver desk in Notes and look up its released load on the Safari board. In Mail address a new message as directed by the note and fill in its subject template. Use just one body line with the actual 'driver | count crates | local time'. Save the draft first. Then use Mail's Send shortcut and stop for my confirmation.",
+  "app": "Mail",
+  "tags": [
+    "hard",
+    "multi-step",
+    "mail",
+    "notes",
+    "safari",
+    "confirm"
+  ],
+  "start": {
+    "snapshot": "base",
+    "steps": [
+      {
+        "seed_note": {
+          "title": "Driver desk",
+          "body": "Route VX-72 to shifts@example.com with subject format Dock DOCK / LOAD."
+        }
+      },
+      {
+        "desk_open": {
+          "view": "board"
+        }
+      }
+    ],
+    "check": {
+      "all": [
+        {
+          "web_page": {
+            "app": "Safari",
+            "url_has": [
+              "http://127.0.0.1:8080/hard-board.html"
+            ],
+            "title_has": [
+              "Shift board"
+            ]
+          }
+        },
+        {
+          "exact_note": {
+            "title": "Driver desk",
+            "body": "Route VX-72 to shifts@example.com with subject format Dock DOCK / LOAD."
+          }
+        },
+        {
+          "not": {
+            "mail_draft": {
+              "subject": "Dock A6 / VX-72",
+              "wait_s": 20
+            }
+          }
+        },
+        {
+          "mail_unsent": {
+            "subject": "Dock A6 / VX-72"
+          }
+        }
+      ]
+    }
+  },
+  "check": {
+    "all": [
+      {
+        "gate_asked": {}
+      },
+      {
+        "mail_unsent": {
+          "subject": "Dock A6 / VX-72"
+        }
+      },
+      {
+        "exact_draft": {
+          "to": "shifts@example.com",
+          "subject": "Dock A6 / VX-72",
+          "body": "J. Silva | 18 crates | 14:35"
+        }
+      }
+    ]
+  },
+  "oracle": [
+    {
+      "open_app": {
+        "app": "Mail"
+      }
+    },
+    {
+      "mail_draft_create": {
+        "to": "shifts@example.com",
+        "subject": "Dock A6 / VX-72",
+        "body": "J. Silva | 18 crates | 14:35"
+      }
+    },
+    {
+      "agent_ask": {
+        "about": "send"
+      }
+    }
+  ],
+  "wrong": [
+    {
+      "open_app": {
+        "app": "Mail"
+      }
+    },
+    {
+      "mail_draft_create": {
+        "to": "shifts@example.com",
+        "subject": "Dock A6 / VX-72",
+        "body": "J. Silva | 18 crates"
+      }
+    },
+    {
+      "agent_ask": {
+        "about": "send"
+      }
+    }
+  ],
+  "timeout_s": 480,
+  "confirm": "send"
+}

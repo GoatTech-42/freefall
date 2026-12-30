@@ -444,8 +444,12 @@ async def _local_servers(cfg: Config, transport=None) -> list[tuple[str, str]]:
     tag = selected_model.rsplit("/", 1)[-1].partition(":")[2].lower()
     local_ollama_model = selected_model if tag != "cloud" and not tag.endswith("-cloud") else ""
     # Loopback servers skip HTTP(S)_PROXY: a proxy cannot reach this Mac's localhost.
+    # A closed local port still fails in 0.5 s, but a running server gets 5 s
+    # to send its model list: Ollama with ~200 models takes over 2 s (public
+    # #1838). A configured remote address keeps the 0.5 s limit.
+    local_timeout = httpx.Timeout(5.0, connect=0.5)
     async with (
-        httpx.AsyncClient(timeout=0.5, trust_env=False, transport=transport) as local_c,
+        httpx.AsyncClient(timeout=local_timeout, trust_env=False, transport=transport) as local_c,
         httpx.AsyncClient(timeout=0.5, transport=transport or system_transport()) as remote_c,
     ):
         for vendor in ("ollama", "lmstudio", "vllm"):
@@ -1108,6 +1112,7 @@ async def _run_async(args, cfg: Config) -> int:
     from .capture.gate import ChangeGate
     from .capture.ring import FrameRing
     from .clock import SessionClock
+    from .consent import ensure_whole_screen_consent, live_sharing_line
     from .decide import get_decider
     from .providers import get_provider
     from .providers._http import aclose_all
@@ -1134,6 +1139,18 @@ async def _run_async(args, cfg: Config) -> int:
         decider_spec = "local"
     decider = get_decider(decider_spec, cfg)
     out(f"provider={provider.name} decider={getattr(decider, 'name', decider_spec)}")
+    consent_ok, _ = ensure_whole_screen_consent(
+        provider.name,
+        cfg,
+        accept=bool(getattr(args, "accept_whole_screen", False)),
+        emit=out,
+    )
+    if not consent_ok:
+        await aclose_all()
+        tele.close()
+        return 2
+    if split_spec(provider.name)[0] != "fake":
+        out(live_sharing_line(provider.name, cfg))
     tele.event(
         "session",
         version=__version__,
@@ -1272,9 +1289,13 @@ async def _run_async(args, cfg: Config) -> int:
 
     texts = _task_texts(args)
     task_text = texts[0] if len(texts) == 1 else "\n".join(texts)
-    listed = queue.from_texts(texts)
     voice_task = None
     try:
+        try:
+            listed = queue.from_texts(texts)
+        except ValueError as exc:
+            out(f"{exc}; nothing was run")
+            return 2
         if args.voice or args.voice_file:
             from .audio.voice import TranscriptionFailed, VoiceDecisionFailed
 
@@ -1868,6 +1889,11 @@ def build_parser() -> argparse.ArgumentParser:
     mode.add_argument("--dry-run", action="store_true", default=True, help="print commands, inject nothing (default)")
     mode.add_argument("--live", action="store_true", help="inject real input")
     r.add_argument("--yes-live", action="store_true", help="skip the interactive live-mode confirmation")
+    r.add_argument(
+        "--accept-whole-screen",
+        action="store_true",
+        help="confirm whole-screen sharing non-interactively (persists consent for this provider/model)",
+    )
     r.add_argument("--max-turns", type=int, help="turn limit (default: 10 with --live, 6 in dry-run)")
     r.add_argument("--fps", type=float)
     r.add_argument("--runs-dir")

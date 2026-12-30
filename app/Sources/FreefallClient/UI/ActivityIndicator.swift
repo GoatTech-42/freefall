@@ -24,13 +24,28 @@ public enum ActivityIndicator {
         }
     }
 
+    /// Concise badge text shown on the live overlay pill whenever whole-screen
+    /// capture is active.
+    public static let wholeScreenBadge = "Whole screen"
+    /// Tooltip and VoiceOver accessibility label for the whole-screen badge.
+    public static let wholeScreenAccessibilityLabel = "Freefall is sharing your whole screen"
+
+    /// Whether the live overlay pill should display the whole-screen sharing
+    /// badge: true while whole-screen capture is active and a session or task
+    /// is running (acting or listening).
+    public static func showsWholeScreenBadge(sharingWholeScreen: Bool, state: BuddyState) -> Bool {
+        guard sharingWholeScreen else { return false }
+        return acting(state) || state == .listening
+    }
+
     /// The pill shows a state worth a word: a task in progress, or the
     /// short done mark or error that ends it.
     static func hasWord(_ s: BuddyState) -> Bool { acting(s) || s == .done || s == .error }
 
-    public static func kind(state: BuddyState, companionOn: Bool, confirmPending: Bool = false) -> Kind {
+    public static func kind(state: BuddyState, companionOn: Bool, confirmPending: Bool = false,
+                            sharingWholeScreen: Bool = false) -> Kind {
         if confirmPending { return companionOn ? .pill : .capsule }
-        guard hasWord(state) else { return .none }
+        guard hasWord(state) || (sharingWholeScreen && state == .listening) else { return .none }
         return companionOn ? .pill : .capsule
     }
 

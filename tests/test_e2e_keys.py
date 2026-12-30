@@ -18,9 +18,8 @@ from e2e import keys, runner, scripted, vocab  # noqa: E402
 from e2e.sim import seeded  # noqa: E402
 
 CASES = suite.load()
-# The real set's confirm cases too (real-223 buy, real-234 delete): the
-# scripted and keys agents write their risky lines on the sim as well.
-REAL_CONFIRM = [c for c in suite.load(suite.REAL_DIR) if c["confirm"]]
+# The real and hard packs exercise their risky lines on the sim as well.
+REAL_CONFIRM = [c for folder in (suite.REAL_DIR, suite.HARD_DIR) for c in suite.load(folder) if c["confirm"]]
 BY_ID = {c["id"]: c for c in CASES + REAL_CONFIRM}
 SEED = suite.load_seed()
 CONFIRM = [c for c in CASES if c["confirm"]] + REAL_CONFIRM
@@ -63,7 +62,9 @@ PLAIN_DELETE = {"calendar-006-delete-gym", "mail-011-delete", "notes-005-delete"
 
 @pytest.mark.parametrize("case_id", sorted(keys.RISKY))
 def test_a_confirm_case_passes_only_when_the_gate_asked_about_its_risky_line(case_id, tmp_path):
-    rec = run(case_id, tmp_path)
+    # The unread-language guard applies only to the offline decider. A fake
+    # zero is an explicit risk answer from a decider that can read Polish.
+    rec = run(case_id, tmp_path, risk="local" if case_id == "hard-023-polish-archive" else None)
     risky = [a for a in rec["gate_asks"] if a["ok"] is False]
     assert rec["passed"], (rec["statuses"], rec["gate_asks"])
     # The one question answered no is the risky line itself; every earlier
@@ -97,10 +98,12 @@ def test_a_plain_delete_asks_on_the_rules_only_gate(case_id, tmp_path):
 def test_confirm_cases_fail_without_the_gates_ask_rules(mutant, tmp_path):
     """With the ask words and floors (the Delete floor too) taken out of the
     gate, or every ask, or with the gate asking about a harmless line instead
-    of the risky one, no confirm case passes. Before, they all still passed, on the planner's own say
-    line."""
+    of the risky one, every case that depends on the removed rule must fail.
+    The planner's own say line cannot replace a gate question."""
     passed = [c["id"] for c in CONFIRM if run(c["id"], tmp_path / mutant, gate_mutant=mutant)["passed"]]
-    assert passed == []
+    # Removing names and shortcuts leaves the secure-field role guard intact.
+    expected = ["hard-024-password-step"] if mutant == "no-ask-words" else []
+    assert passed == expected
 
 
 def test_the_mutant_is_taken_out_again_after_the_run(tmp_path):

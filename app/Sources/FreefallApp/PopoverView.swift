@@ -269,7 +269,18 @@ struct PopoverView: View {
         HStack(spacing: 6) {
             Circle().fill(P.canopy).frame(width: 6, height: 6)
             VStack(alignment: .leading, spacing: 2) {
-                Text(state.sendingText).font(T.callout).foregroundStyle(P.ink2).lineLimit(2)
+                HStack(spacing: 6) {
+                    if state.captureMode == .screen && state.menuBarActivity.isActive && !state.onlyVoiceLeaves {
+                        Text(ActivityIndicator.wholeScreenBadge)
+                            .font(T.caption.weight(.semibold))
+                            .foregroundStyle(P.canopy)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1)
+                            .background(Capsule().fill(P.canopy.opacity(0.14)))
+                            .help(ActivityIndicator.wholeScreenAccessibilityLabel)
+                    }
+                    Text(state.sendingText).font(T.callout).foregroundStyle(P.ink2).lineLimit(2)
+                }
                 if let remote = state.connectedRemoteNote {
                     Text(remote).font(T.callout).foregroundStyle(P.ink).lineLimit(2)
                 }

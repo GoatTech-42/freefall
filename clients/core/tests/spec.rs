@@ -213,6 +213,7 @@ fn client_payloads_fit_the_spec() {
                 ..els[0].clone()
             }]),
             read_t: Some(3.5),
+            menu_bar: Some(vec!["File".into(), "Edit".into(), "View".into()]),
         },
     );
     keys_fit(
@@ -225,6 +226,7 @@ fn client_payloads_fit_the_spec() {
             truncated: Some(true),
             windows: Some(vec![[0, 0, 10, 10]]),
             frame: Some([10, 10]),
+            table: Some("e2".into()),
         },
     );
     assert_eq!(serde_json::to_value(NackScope::UserInput).unwrap(), json!("user-input"));

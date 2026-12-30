@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+from importlib.util import find_spec
 from time import monotonic
 from typing import Any, AsyncIterator, Callable
 from weakref import WeakKeyDictionary
@@ -76,6 +77,7 @@ def client(base_url: str = "") -> httpx.AsyncClient:
             trust_env=not local,
             **({"transport": proxied} if proxied else {}),
             limits=LIMITS,
+            http2=find_spec("h2") is not None,
         )
         _clients[base_url] = (loop, c)
     else:

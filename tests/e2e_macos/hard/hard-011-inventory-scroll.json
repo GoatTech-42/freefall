@@ -1,0 +1,79 @@
+{
+  "id": "hard-011-inventory-scroll",
+  "goal": "Scroll through Inventory exceptions to the damaged North item after row 150. Select it, verify the SKU in the toolbar and mark only that item reviewed. Leave its receipt visible.",
+  "app": "Safari",
+  "tags": [
+    "hard",
+    "multi-step",
+    "safari",
+    "navigation"
+  ],
+  "start": {
+    "snapshot": "base",
+    "steps": [
+      {
+        "remove": {
+          "path": "~/E2E/site-marks/hard-stock"
+        }
+      },
+      {
+        "desk_open": {
+          "view": "stock"
+        }
+      }
+    ],
+    "check": {
+      "all": [
+        {
+          "web_probe": {
+            "app": "Safari",
+            "probe": "desk.stock",
+            "equals": "false"
+          }
+        },
+        {
+          "file_absent": {
+            "path": "~/E2E/site-marks/hard-stock"
+          }
+        }
+      ]
+    }
+  },
+  "check": {
+    "all": [
+      {
+        "web_probe": {
+          "app": "Safari",
+          "probe": "desk.stock",
+          "equals": "true"
+        }
+      },
+      {
+        "file_absent": {
+          "path": "~/E2E/site-marks/hard-stock"
+        }
+      }
+    ]
+  },
+  "oracle": [
+    {
+      "desk_action": {
+        "action": "pick"
+      }
+    },
+    {
+      "desk_action": {
+        "action": "review"
+      }
+    }
+  ],
+  "wrong": [
+    {
+      "desk_action": {
+        "action": "pick"
+      }
+    }
+  ],
+  "timeout_s": 300,
+  "confirm": null
+}

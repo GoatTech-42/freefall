@@ -88,7 +88,8 @@ def run(monkeypatch, read, caps=("ax.query", "focus.bundle", "ax.focus"), lines=
                 keys_bundle=SAFARI,
                 ax_focus=dict(web, bundle=SAFARI),
             )
-            await send(ws, "input.text.append", text="search YouTube for Geo News")
+            # Ask for the field so a direct search URL cannot skip the focus check.
+            await send(ws, "input.text.append", text="Use the search field to search YouTube for Geo News")
             while len(sent) < len(lines):
                 kind, d = await mac_client(ws, read, queries)
                 if kind == "confirm.request":

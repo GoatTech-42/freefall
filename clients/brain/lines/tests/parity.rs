@@ -302,3 +302,92 @@ fn tables_come_from_the_fixture_python() {
     let f = fixture();
     assert_eq!(f["unidata"], freefall_pycompat::pyclass::UNIDATA);
 }
+
+/// Same cases as `test_options_copied_with_the_prompt_brackets` in
+/// tests/test_commands.py: options copied with the prompt's brackets
+/// (`click X Y [left]`) run as the unbracketed line.
+#[test]
+fn options_copied_with_the_prompt_brackets() {
+    let parse = |line: &str| project(parse_line(line, None, None, 0, None, false), None);
+    for (line, raw) in [
+        ("click 960 10  [left]", "click 960 10 left"),
+        ("click 960 10 [Right] [x2]", "click 960 10 Right x2"),
+        ("click 960 10 [left][x2]", "click 960 10 left x2"),
+        ("click 5 5 [ middle ]", "click 5 5 middle"),
+        ("click(960, 10, [middle])", "click 960, 10, middle"),
+        ("click 5 5 right [x2]", "click 5 5 right x2"),
+        ("rightclick 5 5 [right]", "rightclick 5 5 right"),
+        ("right_click 5 5 [x2]", "right_click 5 5 x2"),
+        ("hold mouse [left]", "hold mouse left"),
+        ("release mouse [right]", "release mouse right"),
+        ("click #4 [left]", "click #4 left"),
+    ] {
+        let got = parse(line);
+        assert_eq!(got, parse(raw), "{line}");
+        assert_eq!(got["raw"], raw, "{line}");
+    }
+    for line in ["click 5 5 [right] [x2]", "right click 5 5 [x2]"] {
+        let got = parse(line);
+        assert_eq!(
+            got["args"],
+            json!({"x": 5, "y": 5, "button": "right", "count": 2}),
+            "{line}"
+        );
+    }
+    let got = parse("click 10 20 [left] # the Send button");
+    assert_eq!(
+        (&got["raw"], &got["args"]["button"]),
+        (&json!("click 10 20 left"), &json!("left"))
+    );
+    let mut p = LineParser::new(Some(1920), Some(1080), "norm1000", None, false).unwrap();
+    let mut out = p.feed("click 500 10 [left]\npress return\n");
+    out.extend(p.flush());
+    let raws: Vec<Value> = out.into_iter().map(|c| c.to_json()["raw"].clone()).collect();
+    assert_eq!(raws, [json!("click 960 10 left"), json!("press return")]);
+}
+
+/// Same cases as `test_brackets_that_name_no_single_option_are_not_guessed`
+/// and `test_brackets_inside_quotes_are_kept` in tests/test_commands.py.
+#[test]
+fn brackets_that_name_no_single_option_are_not_guessed() {
+    let parse = |line: &str| project(parse_line(line, None, None, 0, None, false), None);
+    for line in [
+        "click 5 5 [left|right|middle]",
+        "click 5 5 [xN]",
+        "click 5 5 [x9]",
+        "hold mouse [side]",
+        "hold mouse [x2]",
+        "click 5 5 [left][right]",
+        "click 5 5 [x2][x3]",
+        "click 5 5 left [right]",
+        "click 5 5 [left] right",
+        "click 5 5 [left][left]",
+        "right_click 5 5 [left]",
+        "rightclick 5 5 [middle]",
+        "right click 5 5 [left]",
+        "hold mouse [left][right]",
+        "release mouse [right][side]",
+        "hold mouse [left]over",
+        "click 5 5 [left]over",
+    ] {
+        assert_eq!(parse(line)["rejected"], true, "{line}");
+    }
+    for line in [
+        "click 5 5 [left][right]",
+        "click 5 5 left [right]",
+        "right_click 5 5 [left]",
+        "click #4 [left][right]",
+    ] {
+        assert_eq!(parse(line)["raw"], line, "{line}");
+    }
+    assert_eq!(parse("click #4 [left][right]")["rejected"], true);
+    assert_eq!(parse("click #4 [left]")["reason"], parse("click #4 left")["reason"]);
+    // Quoted text keeps its brackets.
+    assert_eq!(parse(r#"click "Align [left]""#), Value::Null);
+    assert_eq!(
+        parse(r#"click 5 5 "Align [left]""#)["raw"],
+        r#"click 5 5 "Align [left]""#
+    );
+    assert_eq!(parse(r#"type "click 5 5 [left]""#)["args"]["text"], "click 5 5 [left]");
+    assert_eq!(parse(r#"say "[left]""#)["raw"], r#"say "[left]""#);
+}

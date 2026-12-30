@@ -93,7 +93,9 @@ def _units(text: str) -> int:
 def _clusters(text: str) -> list[str]:
     """Split into the glyphs the client draws: an accent stays with its base,
     an emoji with its joiner, tone or variation selector, and two regional
-    indicators are one flag."""
+    indicators are one flag. Any mark counts, not only those with a combining
+    class: the keycap U+20E3 and spacing vowel signs such as Devanagari U+093F
+    have class 0 (public #3609)."""
     out: list[str] = []
     i, n = 0, len(text)
     while i < n:
@@ -104,7 +106,7 @@ def _clusters(text: str) -> list[str]:
                 ch == _JOINER
                 or ch in _VARIATION
                 or ord(ch) in _SKIN_TONES
-                or unicodedata.combining(ch)
+                or unicodedata.category(ch)[0] == "M"
                 or text[j - 1] == _JOINER
             ):
                 j += 1

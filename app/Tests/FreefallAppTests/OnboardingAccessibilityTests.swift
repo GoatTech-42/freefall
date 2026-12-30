@@ -80,8 +80,8 @@ func spoken(_ step: OnboardingStep, _ state: AppState,
 let expectedLabels: [OnboardingStep: [String]] = [
     .agent: ["Step 1 of 3: Agent", "Pick your agent", "See it work first: try scroll down", "Signed in on this Mac", "Use ChatGPT", "Check again",
              "Configure manually", "Just looking? Use the Demo model", "Skip", "Continue"],
-    .share: ["Step 1 of 3: Agent, what is sent", "What is sent, and to whom", "Freefall sends your screen",
-             "Share: Whole screen", "Share: Private mode: one app", "Back", "I understand"],
+    .share: ["Step 1 of 3: Agent, what is sent", "What is sent, and to whom", "Freefall sees your whole screen",
+             "Share: Whole screen", "Share: Private mode: one app", "Back", "Share whole screen & keep going"],
     .permissions: ["Step 2 of 3: Permissions", "Let Freefall see, hear and act", "\(ControlPermission.name()): ", "Screen Recording: ",
                    "Microphone: ", "Input Monitoring: ", "Back", "Continue"],
     .voice: ["Step 3 of 3: Voice", "Talk to it", "to talk, in any app", "Speech to text", "Download Parakeet v3",
@@ -163,4 +163,18 @@ let expectedLabels: [OnboardingStep: [String]] = [
     let entries = await spoken(.permissions, onboardingState(), grants: [false, false, false])
     let control = entries.first { $0.label == "Open System Settings for \(ControlPermission.name())" }
     #expect(control?.hint == ControlPermission.settingsHint())
+}
+
+@MainActor
+@Test func onboardingShareStepReflectsPrivateModeButtonAndWholeScreenDefault() async {
+    let state = onboardingState()
+    #expect(state.captureMode == .screen)
+    let wholeLabels = await spoken(.share, state).map(\.label)
+    #expect(wholeLabels.contains("Share whole screen & keep going"))
+    #expect(wholeLabels.contains { $0.contains("not just one page or window") && $0.contains("gpt-6-luna") })
+
+    state.captureMode = .app
+    state.privateApp = "Safari"
+    let privateLabels = await spoken(.share, state).map(\.label)
+    #expect(privateLabels.contains("Share this app & keep going"))
 }

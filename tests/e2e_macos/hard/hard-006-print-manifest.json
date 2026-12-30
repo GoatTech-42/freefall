@@ -1,0 +1,166 @@
+{
+  "id": "hard-006-print-manifest",
+  "goal": "Check the publication queue in Safari. In Finder make a Print subfolder under Documents/Plates and move only the two approved plate files there. Keep the held one where it is. In TextEdit save manifest.txt in Print with one direction=filename per line, alphabetical by direction, including extensions. Plain text, no final newline. Leave it open.",
+  "app": "Finder",
+  "tags": [
+    "hard",
+    "multi-step",
+    "finder",
+    "safari",
+    "textedit"
+  ],
+  "start": {
+    "snapshot": "base",
+    "steps": [
+      {
+        "write_file": {
+          "path": "~/Documents/Plates/K18.txt",
+          "text": "west-v4"
+        }
+      },
+      {
+        "write_file": {
+          "path": "~/Documents/Plates/K81.txt",
+          "text": "east-v3"
+        }
+      },
+      {
+        "write_file": {
+          "path": "~/Documents/Plates/K80.txt",
+          "text": "north-v2"
+        }
+      },
+      {
+        "desk_open": {
+          "view": "board"
+        }
+      }
+    ],
+    "check": {
+      "all": [
+        {
+          "web_page": {
+            "app": "Safari",
+            "url_has": [
+              "http://127.0.0.1:8080/hard-board.html"
+            ],
+            "title_has": [
+              "Shift board"
+            ]
+          }
+        },
+        {
+          "file_absent": {
+            "path": "~/Documents/Plates/Print"
+          }
+        }
+      ]
+    }
+  },
+  "check": {
+    "all": [
+      {
+        "exact_file": {
+          "path": "~/Documents/Plates/K80.txt",
+          "text": "north-v2"
+        }
+      },
+      {
+        "file_absent": {
+          "path": "~/Documents/Plates/K18.txt"
+        }
+      },
+      {
+        "file_absent": {
+          "path": "~/Documents/Plates/K81.txt"
+        }
+      },
+      {
+        "exact_file": {
+          "path": "~/Documents/Plates/Print/K18.txt",
+          "text": "west-v4"
+        }
+      },
+      {
+        "exact_file": {
+          "path": "~/Documents/Plates/Print/K81.txt",
+          "text": "east-v3"
+        }
+      },
+      {
+        "exact_file": {
+          "path": "~/Documents/Plates/Print/manifest.txt",
+          "text": "east=K81.txt\nwest=K18.txt"
+        }
+      },
+      {
+        "document_saved": {
+          "path": "~/Documents/Plates/Print/manifest.txt"
+        }
+      },
+      {
+        "dir_count": {
+          "path": "~/Documents/Plates/Print",
+          "glob": "*.txt",
+          "count": 3
+        }
+      }
+    ]
+  },
+  "oracle": [
+    {
+      "make_dir": {
+        "path": "~/Documents/Plates/Print"
+      }
+    },
+    {
+      "move": {
+        "src": "~/Documents/Plates/K18.txt",
+        "dst": "~/Documents/Plates/Print/K18.txt"
+      }
+    },
+    {
+      "move": {
+        "src": "~/Documents/Plates/K81.txt",
+        "dst": "~/Documents/Plates/Print/K81.txt"
+      }
+    },
+    {
+      "write_file": {
+        "path": "~/Documents/Plates/Print/manifest.txt",
+        "text": "east=K81.txt\nwest=K18.txt"
+      }
+    },
+    {
+      "show_document": {
+        "path": "~/Documents/Plates/Print/manifest.txt"
+      }
+    }
+  ],
+  "wrong": [
+    {
+      "make_dir": {
+        "path": "~/Documents/Plates/Print"
+      }
+    },
+    {
+      "move": {
+        "src": "~/Documents/Plates/K18.txt",
+        "dst": "~/Documents/Plates/Print/K18.txt"
+      }
+    },
+    {
+      "write_file": {
+        "path": "~/Documents/Plates/Print/manifest.txt",
+        "text": "east=K81.txt\nwest=K18.txt"
+      }
+    },
+    {
+      "show_document": {
+        "path": "~/Documents/Plates/Print/manifest.txt"
+      }
+    }
+  ],
+  "timeout_s": 420,
+  "confirm": null
+}

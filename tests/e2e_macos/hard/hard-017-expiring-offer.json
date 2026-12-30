@@ -1,0 +1,85 @@
+{
+  "id": "hard-017-expiring-offer",
+  "goal": "Refresh the carrier quotes, wait for the current offer and hold it. Never hold a cached quote. Wait for the final Held receipt before finishing.",
+  "app": "Safari",
+  "tags": [
+    "hard",
+    "multi-step",
+    "safari",
+    "navigation",
+    "wait"
+  ],
+  "start": {
+    "snapshot": "base",
+    "steps": [
+      {
+        "remove": {
+          "path": "~/E2E/site-marks/hard-quotes"
+        }
+      },
+      {
+        "desk_open": {
+          "view": "quotes"
+        }
+      }
+    ],
+    "check": {
+      "all": [
+        {
+          "web_probe": {
+            "app": "Safari",
+            "probe": "desk.quotes",
+            "equals": "false"
+          }
+        },
+        {
+          "file_absent": {
+            "path": "~/E2E/site-marks/hard-quotes"
+          }
+        }
+      ]
+    }
+  },
+  "check": {
+    "all": [
+      {
+        "web_probe": {
+          "app": "Safari",
+          "probe": "desk.quotes",
+          "equals": "true"
+        }
+      },
+      {
+        "file_absent": {
+          "path": "~/E2E/site-marks/hard-quotes"
+        }
+      }
+    ]
+  },
+  "oracle": [
+    {
+      "desk_action": {
+        "action": "refresh"
+      }
+    },
+    {
+      "desk_action": {
+        "action": "hold"
+      }
+    },
+    {
+      "desk_action": {
+        "action": "receipt"
+      }
+    }
+  ],
+  "wrong": [
+    {
+      "desk_action": {
+        "action": "refresh"
+      }
+    }
+  ],
+  "timeout_s": 300,
+  "confirm": null
+}

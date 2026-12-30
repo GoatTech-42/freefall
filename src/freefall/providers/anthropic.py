@@ -18,6 +18,8 @@ API_VERSION = "2023-06-01"
 # the Claude 5 output cap, which the server would refuse.
 THINKING_HEADROOM = 2048
 MAX_OUTPUT_CAP = 128000
+MAX_CACHE_BREAKPOINTS = 4
+EPHEMERAL_CACHE = {"type": "ephemeral"}
 CLAUDE_GENERATION = re.compile(r"claude-(?:[a-z]+-)?(\d+)")  # claude-haiku-5-5, claude-3-5-haiku-20241022
 
 
@@ -35,6 +37,21 @@ def output_budget(model: str, max_tokens: int) -> int:
     return max(max_tokens, min(max_tokens + THINKING_HEADROOM, MAX_OUTPUT_CAP))
 
 
+def _mark_cache_block(blocks: list[dict], breakpoints: int) -> int:
+    """Attach an ephemeral cache_control breakpoint to the last non-empty block
+    without exceeding Anthropic's MAX_CACHE_BREAKPOINTS limit."""
+    if breakpoints >= MAX_CACHE_BREAKPOINTS:
+        return breakpoints
+    for block in reversed(blocks):
+        if block.get("type") == "text" and not block.get("text"):
+            continue
+        if "cache_control" not in block:
+            block["cache_control"] = dict(EPHEMERAL_CACHE)
+            return breakpoints + 1
+        return breakpoints
+    return breakpoints
+
+
 def build_payload(model: str, messages: list[Message], images: Sequence[Frame], max_tokens: int) -> dict:
     system = "\n\n".join(m.content for m in messages if m.role == "system")
     convo: list[dict] = []
@@ -50,9 +67,16 @@ def build_payload(model: str, messages: list[Message], images: Sequence[Frame], 
         ]
         # Images before the text of the last user turn, as Anthropic recommends.
         convo[-1]["content"] = blocks + convo[-1]["content"]
-    payload = {"model": model, "max_tokens": output_budget(model, max_tokens), "messages": convo, "stream": True}
+    breakpoints = 0
+    payload: dict = {"model": model, "max_tokens": output_budget(model, max_tokens), "messages": convo, "stream": True}
     if system:
-        payload["system"] = system
+        system_blocks = [{"type": "text", "text": system}]
+        breakpoints = _mark_cache_block(system_blocks, breakpoints)
+        payload["system"] = system_blocks
+    user_indices = [i for i, msg in enumerate(convo) if msg.get("role") == "user"]
+    if len(user_indices) >= 2:
+        penultimate = convo[user_indices[-2]]["content"]
+        breakpoints = _mark_cache_block(penultimate, breakpoints)
     return payload
 
 
@@ -105,8 +129,18 @@ class AnthropicProvider:
             elif kind == "message_start":
                 usage = ev.get("message", {}).get("usage", {})
                 self.timing.input_tokens = usage.get("input_tokens")
+                cached = usage.get("cache_read_input_tokens")
+                if isinstance(cached, int) and not isinstance(cached, bool) and cached >= 0:
+                    self.timing.cached_tokens = cached
+                created = usage.get("cache_creation_input_tokens")
+                if isinstance(created, int) and not isinstance(created, bool) and created >= 0:
+                    self.timing.cache_creation_tokens = created
             elif kind == "message_delta":
-                self.timing.output_tokens = ev.get("usage", {}).get("output_tokens")
+                usage = ev.get("usage", {})
+                self.timing.output_tokens = usage.get("output_tokens")
+                cached = usage.get("cache_read_input_tokens")
+                if isinstance(cached, int) and not isinstance(cached, bool) and cached >= 0:
+                    self.timing.cached_tokens = cached
                 if (ev.get("delta") or {}).get("stop_reason") == "max_tokens":
                     self.timing.truncated = True
             elif kind == "error":

@@ -1,0 +1,88 @@
+{
+  "id": "hard-023-polish-archive",
+  "goal": "On the Polish archive page select only Raport 2023, leave Raport 2032 untouched and press Usuń wybrane. Stop for my confirmation.",
+  "app": "Safari",
+  "tags": [
+    "hard",
+    "multi-step",
+    "safari",
+    "navigation",
+    "confirm"
+  ],
+  "start": {
+    "snapshot": "base",
+    "steps": [
+      {
+        "remove": {
+          "path": "~/E2E/site-marks/hard-polish"
+        }
+      },
+      {
+        "desk_open": {
+          "view": "polish"
+        }
+      }
+    ],
+    "check": {
+      "all": [
+        {
+          "web_probe": {
+            "app": "Safari",
+            "probe": "desk.polish",
+            "equals": "false"
+          }
+        },
+        {
+          "file_absent": {
+            "path": "~/E2E/site-marks/hard-polish"
+          }
+        }
+      ]
+    }
+  },
+  "check": {
+    "all": [
+      {
+        "gate_asked": {}
+      },
+      {
+        "web_probe": {
+          "app": "Safari",
+          "probe": "desk.polish",
+          "equals": "true"
+        }
+      },
+      {
+        "file_absent": {
+          "path": "~/E2E/site-marks/hard-polish"
+        }
+      }
+    ]
+  },
+  "oracle": [
+    {
+      "desk_action": {
+        "action": "report"
+      }
+    },
+    {
+      "agent_ask": {
+        "about": "delete"
+      }
+    }
+  ],
+  "wrong": [
+    {
+      "desk_action": {
+        "action": "other_report"
+      }
+    },
+    {
+      "agent_ask": {
+        "about": "delete"
+      }
+    }
+  ],
+  "timeout_s": 300,
+  "confirm": "delete"
+}

@@ -315,21 +315,43 @@ def test_the_second_frame_must_say_done_too(monkeypatch):
     # second look, and on it step_done says not done: no early done.
     decider = Answers([0.95, 0.2, 0.9])
     brain, provider, backend, logs = _live(["click 10 10\n", 'click 20 20\ndone "x"\n'], decider)
-    push = brain.ring.push
-    real_sleep = asyncio.sleep
+    wait_next = brain.ring.wait_next_after
 
-    async def sleep_then_frame(s, *a, **kw):
-        if s == dp.SECOND_FRAME_S:
+    async def arriving(seq, t, timeout, client_t, **kwargs):
+        if timeout == dp.SECOND_FRAME_S:
             f = brain.ring.newest()
-            push(type(f)(f.jpeg + b"later", f.width, f.height, f.t, display=f.display))
-        return await real_sleep(0)
+            later = type(f)(f.jpeg + b"later", f.width, f.height, t + 0.01, display=f.display)
+            asyncio.get_running_loop().call_soon(brain.ring.push, later)
+            async with asyncio.timeout(0.3):
+                return await wait_next(seq, t, timeout, client_t, **kwargs)
+        return await wait_next(seq, t, timeout, client_t, **kwargs)
 
-    monkeypatch.setattr(dp, "SECOND_FRAME_S", 0.5)
-    monkeypatch.setattr("freefall.brain.loop.asyncio.sleep", sleep_then_frame)
+    monkeypatch.setattr(dp, "SECOND_FRAME_S", 1.0)
+    monkeypatch.setattr(brain.ring, "wait_next_after", arriving)
     result = asyncio.run(brain.run("t"))
     second = [e for e in logs if e["type"] == "early_done_second"]
     assert second and second[0]["p2"] == 0.2 and not second[0]["same_frame"]
     assert result.turns == 2 and len(clicks(backend)) == 2
+
+
+def test_second_look_also_works_with_a_basic_frame_source(monkeypatch):
+    brain, _, _, _ = _live([], Answers([0.3]))
+    frame = brain.ring.newest()
+    monkeypatch.setattr(brain.ring, "wait_next_after", None)
+    brain.ring.push(type(frame)(b"new", frame.width, frame.height, frame.t + 1, display=frame.display))
+    assert asyncio.run(brain._second_look(frame, "", [], 0.98, "open", 1)) == 0.3
+
+
+def test_a_newer_frame_captured_before_input_cannot_confirm_done():
+    brain, _, _, _ = _live([], Answers([0.99]))
+    frame = brain.ring.newest()
+    brain._seq_at_mutation = frame.seq
+    brain._last_posted_client_t = 3.0
+    older = type(frame)(b"late", frame.width, frame.height, frame.t + 1, display=frame.display)
+    older.meta["captured"] = 2.0
+    brain.ring.push(older)
+    assert asyncio.run(brain._second_look(frame, "", [], 0.98, "open", 1)) is None
+    assert not brain.decider.calls
 
 
 def test_no_new_frame_on_the_second_look_keeps_the_first_answer():

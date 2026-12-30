@@ -40,19 +40,18 @@ pub struct Launch {
 }
 
 /// `--private` takes a process name (`notepad`, `CalculatorApp`) or an everyday
-/// one (`Calculator`): the apps Background may open, by that name, started
-/// from `windows_dir`.
+/// one (`Calculator`), or the full path of one of these apps where Windows
+/// keeps it: the apps Background may open, by that name, started from
+/// `windows_dir`.
 pub fn launch_for(name: &str, windows_dir: &Path) -> Option<Launch> {
-    // A path or a process number names one copy: none is opened in its place.
-    let Asked::Name(name) = names::asked(name) else {
-        return None;
-    };
-    // An everyday name (Calculator) opens what its program name does.
-    let name = names::programs_called(name)
-        .first()
-        .copied()
-        .unwrap_or(name)
-        .to_lowercase();
+    let name = match names::asked(name) {
+        // An everyday name (Calculator) opens what its program name does.
+        Asked::Name(name) => names::programs_called(name).first().copied().unwrap_or(name),
+        Asked::Path(path) if is_windows_own(path, windows_dir) => names::program(path),
+        // Another copy, or a process: none is opened in its place.
+        _ => return None,
+    }
+    .to_lowercase();
     let stem = name.strip_suffix(".exe").unwrap_or(&name);
     let system = windows_dir.join("System32");
     let launch = |program: PathBuf, args: &[&str], shown, folder| Launch {
@@ -81,6 +80,23 @@ pub fn launch_for(name: &str, windows_dir: &Path) -> Option<Launch> {
         "explorer" => Some(launch(windows_dir.join("explorer.exe"), &[], "File Explorer", true)),
         _ => None,
     }
+}
+
+/// `path` is where Windows itself keeps one of the apps in [`launch_for`], so
+/// opening that app opens this copy.
+fn is_windows_own(path: &str, windows_dir: &Path) -> bool {
+    let plain = |s: &str| s.replace('/', "\\").to_lowercase();
+    let at = plain(path);
+    let at = at.strip_suffix(".exe").unwrap_or(&at);
+    let windows = plain(&windows_dir.to_string_lossy());
+    let store = at
+        .split_once(':')
+        .is_some_and(|(_, rest)| rest.starts_with(r"\program files\windowsapps\microsoft.windowscalculator_"));
+    names::is_windows_notepad(path)
+        || at == format!(r"{windows}\system32\notepad")
+        || at == format!(r"{windows}\explorer")
+        || at == format!(r"{windows}\immersivecontrolpanel\systemsettings")
+        || (store && at.ends_with(r"\calculatorapp"))
 }
 
 /// The explorer.exe process that owns File Explorer's topmost visible folder
@@ -253,8 +269,31 @@ mod tests {
         ] {
             assert_eq!(launch_for(everyday, &win()), launch_for(process, &win()), "{everyday}");
         }
-        // A path or a process number is one copy: no other is opened for it.
-        for copy in [r"D:\tools\notepad.exe", "pid:42"] {
+        // So does the full path of the same app.
+        for (path, process) in [
+            (r"C:\Windows\System32\notepad.exe", "notepad"),
+            (r#""c:/windows/system32/NOTEPAD.EXE""#, "notepad"),
+            (r"C:\Windows\explorer.exe", "explorer"),
+            (r"C:\Windows\ImmersiveControlPanel\SystemSettings.exe", "SystemSettings"),
+            (
+                r"C:\Program Files\WindowsApps\Microsoft.WindowsCalculator_11.2_x64__8wekyb3d8bbwe\CalculatorApp.exe",
+                "CalculatorApp",
+            ),
+        ] {
+            assert!(launch_for(path, &win()).is_some(), "{path}");
+            assert_eq!(launch_for(path, &win()), launch_for(process, &win()), "{path}");
+        }
+        // Another copy or a process number: Windows' own is not opened for it,
+        // and no program that its name alone does not open.
+        for copy in [
+            r"D:\tools\notepad.exe",
+            r"C:\tools\explorer.exe",
+            r"C:\Windows\System32\cmd.exe",
+            r"C:\Windows\System32\calc.exe",
+            r"C:\Windows\System32\explorer.exe",
+            "pid:42",
+            "pid:42:7",
+        ] {
             assert_eq!(launch_for(copy, &win()), None, "{copy}");
         }
     }
@@ -378,6 +417,13 @@ mod tests {
         assert_eq!(notes, ["Calculator was not open, so Freefall opened it to share it"]);
         let (got, started, _) = run(Mode::Drive, "notepad", true, false);
         assert_eq!((got, started.len()), (Ok(7), 1));
+        let path = r"C:\Windows\System32\notepad.exe";
+        let (got, started, _) = run(Mode::Background, path, true, false);
+        assert_eq!((got, started.len()), (Ok(7), 1));
+        assert!(
+            run(Mode::DryRun, path, true, false).1.is_empty(),
+            "only where a name opens"
+        );
     }
 
     #[test]

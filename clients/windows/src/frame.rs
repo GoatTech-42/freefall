@@ -543,11 +543,48 @@ pub fn capture_unavailable(
     }
 }
 
+/// The windows that are drawing themselves now (`win::paint`). One that hangs
+/// in it keeps its own place only; the others still draw, up to a few that
+/// hang at the same time.
+#[derive(Debug, Default)]
+pub struct Drawing(Vec<isize>);
+
+impl Drawing {
+    const MOST: usize = 4;
+
+    pub const fn new() -> Drawing {
+        Drawing(Vec::new())
+    }
+
+    pub fn begin(&mut self, hwnd: isize) -> Result<(), String> {
+        if self.0.contains(&hwnd) {
+            return Err("it has not finished drawing itself yet".into());
+        }
+        if self.0.len() >= Self::MOST {
+            return Err("too many windows have not finished drawing themselves yet".into());
+        }
+        self.0.push(hwnd);
+        Ok(())
+    }
+
+    pub fn end(&mut self, hwnd: isize) {
+        self.0.retain(|h| *h != hwnd);
+    }
+}
+
 /// How long before `now` a frame was drawn, both in the 100 ns ticks of
 /// Windows' performance clock. Never negative: Windows can stamp a frame with
 /// the refresh it is about to be shown at.
 pub fn age(drawn: i64, now: i64) -> Duration {
     Duration::from_nanos((now.saturating_sub(drawn).max(0) as u64).saturating_mul(100))
+}
+
+/// How long before the grab began the oldest of its frames was drawn. Counted
+/// from its beginning, which is the time the session gives the picture: the
+/// password fields are read first and that can take a while. A frame drawn
+/// meanwhile is not older than the grab. None when no frame is new.
+pub fn oldest(drawn: impl Iterator<Item = i64>, began: Option<i64>) -> Option<Duration> {
+    drawn.min().zip(began).map(|(drawn, began)| age(drawn, began))
 }
 
 /// The performance counter in 100 ns ticks, None for a counter that says
@@ -562,10 +599,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_window_that_hangs_while_it_draws_holds_up_only_itself() {
+        let mut d = Drawing::new();
+        d.begin(1).unwrap(); // never ends
+        assert!(d.begin(1).unwrap_err().contains("not finished"));
+        for _ in 0..3 {
+            d.begin(2).unwrap();
+            d.end(2);
+        }
+        for h in 2..5 {
+            d.begin(h).unwrap();
+        }
+        assert!(
+            d.begin(5).unwrap_err().contains("too many"),
+            "threads are not without end"
+        );
+        d.end(1);
+        assert!(d.begin(5).is_ok());
+    }
+
+    #[test]
     fn a_frame_is_as_old_as_the_clock_says_and_never_from_the_future() {
         assert_eq!(age(1_000_000, 1_400_000), Duration::from_millis(40));
         assert_eq!(age(1_000_000, 900_000), Duration::ZERO);
         assert_eq!(age(i64::MIN, 0), Duration::from_nanos(u64::MAX));
+        // The grab began at 5 s, the password fields took it 0.4 s and the
+        // frame was read after that: none of it makes the frame older.
+        let s = |t: f64| (t * 1e7) as i64;
+        let began = Some(s(5.0));
+        assert_eq!(oldest([s(4.9)].into_iter(), began), Some(Duration::from_millis(100)));
+        assert_eq!(oldest([s(5.2)].into_iter(), began), Some(Duration::ZERO));
+        assert_eq!(
+            oldest([s(5.2), s(4.8)].into_iter(), began),
+            Some(Duration::from_millis(200))
+        );
+        assert_eq!(oldest([].into_iter(), began), None, "nothing new since the last one");
+        assert_eq!(oldest([s(4.9)].into_iter(), None), None);
         // A 10 MHz counter is already in ticks; 24 MHz is not.
         assert_eq!(ticks(123, 10_000_000), Some(123));
         assert_eq!(

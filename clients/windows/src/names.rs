@@ -1,6 +1,7 @@
 //! What `--private` (and "only this app" in the desktop app) can be asked
 //! for, pure: a program's file name, the name people use for a common app,
-//! the full path of one copy, or `pid:N` for one of two that run.
+//! the full path of one copy, or `pid:N` for one of two that run (`pid:N:start`
+//! with the time that one started, as the desktop app writes it).
 
 use crate::winlist::exe_matches;
 
@@ -10,16 +11,20 @@ pub enum Asked<'a> {
     Name(&'a str),
     /// A name with a folder: that copy only.
     Path(&'a str),
-    Pid(u32),
+    /// One process. With its start time, that program only: Windows gives
+    /// the number to another one later.
+    Pid(u32, Option<u64>),
 }
 
 pub fn asked(name: &str) -> Asked<'_> {
     let name = name.trim().trim_matches('"').trim();
     if let Some((kind, n)) = name.split_once(':')
         && kind.eq_ignore_ascii_case("pid")
-        && let Ok(pid) = n.trim().parse()
     {
-        return Asked::Pid(pid);
+        let (n, start) = n.split_once(':').map_or((n, None), |(n, start)| (n, Some(start)));
+        if let (Ok(pid), Ok(start)) = (n.trim().parse(), start.map(|s| s.trim().parse()).transpose()) {
+            return Asked::Pid(pid, start);
+        }
     }
     if name.contains(['\\', '/']) {
         Asked::Path(name)
@@ -80,11 +85,37 @@ pub fn is_copy(image: &str, path: &str) -> bool {
     if path.ends_with('\\') {
         return false; // a folder, not a program
     }
+    if is_windows_notepad(&path) && (is_store_notepad(&image) || is_windows_notepad(&image)) {
+        return true;
+    }
     image == path
         || image.ends_with(&format!(
             "\\{}",
             path.trim_start_matches(".\\").trim_start_matches('\\')
         ))
+}
+
+/// `path` is one of Windows' own Notepads, which are one app in several
+/// folders. On Windows 11 each of them starts the Store Notepad and ends, so
+/// that one is what the user has open.
+pub fn is_windows_notepad(path: &str) -> bool {
+    let path = path.replace('/', "\\").to_lowercase();
+    let on_drive = path.split_once(':').filter(|(drive, _)| drive.len() == 1);
+    on_drive.is_some_and(|(_, rest)| {
+        [
+            r"\windows\notepad",
+            r"\windows\system32\notepad",
+            r"\windows\syswow64\notepad",
+        ]
+        .contains(&rest.strip_suffix(".exe").unwrap_or(rest))
+    })
+}
+
+/// The Store Notepad, by the folder only Windows can put programs in.
+fn is_store_notepad(image: &str) -> bool {
+    image.split_once(':').is_some_and(|(_, rest)| {
+        rest.starts_with(r"\program files\windowsapps\microsoft.windowsnotepad_") && rest.ends_with(r"\notepad")
+    })
 }
 
 /// The file name of a program without its folder and `.exe`.
@@ -106,7 +137,7 @@ pub fn shared_as(name: &str, image: Option<&str>) -> String {
         (Asked::Name(n), _) => n.into(),
         (_, Some(image)) => program(image).into(),
         (Asked::Path(p), None) => program(p).into(),
-        (Asked::Pid(_), None) => "the app you chose".into(),
+        (Asked::Pid(..), None) => "the app you chose".into(),
     }
 }
 
@@ -120,8 +151,12 @@ mod tests {
     fn a_name_a_path_and_a_process_are_told_apart() {
         assert_eq!(asked("  notepad "), Asked::Name("notepad"));
         assert_eq!(asked(r#" "C:\My Apps\a.exe" "#), Asked::Path(r"C:\My Apps\a.exe"));
-        assert_eq!(asked("PID: 42"), Asked::Pid(42));
-        for name in ["pid:", "pid:x", "pid:-1", "pid 42"] {
+        assert_eq!(asked("PID: 42"), Asked::Pid(42, None));
+        assert_eq!(
+            asked("pid:42:134112345678901234"),
+            Asked::Pid(42, Some(134_112_345_678_901_234))
+        );
+        for name in ["pid:", "pid:x", "pid:-1", "pid 42", "pid:42:", "pid:42:x", "pid:42:1:2"] {
             assert_eq!(asked(name), Asked::Name(name));
         }
     }
@@ -151,12 +186,40 @@ mod tests {
     }
 
     #[test]
+    fn the_notepad_of_windows_is_the_store_one_on_windows_11() {
+        let store = r"C:\Program Files\WindowsApps\Microsoft.WindowsNotepad_11.2410.21.0_x64__8wekyb3d8bbwe\Notepad\Notepad.exe";
+        for path in [
+            r"C:\Windows\System32\notepad.exe",
+            "c:/windows/notepad",
+            r"C:\Windows\SysWOW64\Notepad.exe",
+        ] {
+            assert!(is_copy(store, path), "{path}");
+            assert!(is_copy(r"C:\Windows\System32\notepad.exe", path), "{path}");
+        }
+        for path in [
+            r"D:\tools\notepad.exe",
+            r"C:\tools\windows\notepad.exe",
+            r"C:\Windows\write.exe",
+        ] {
+            assert!(!is_copy(store, path), "{path}");
+        }
+        // Only that one: another program of this name is not it.
+        for image in [
+            r"D:\tools\Notepad.exe",
+            r"C:\Tools\Microsoft.WindowsNotepad_1\Notepad.exe",
+        ] {
+            assert!(!is_copy(image, r"C:\Windows\System32\notepad.exe"), "{image}");
+        }
+    }
+
+    #[test]
     fn neither_a_folder_nor_a_process_number_leaves_this_computer() {
         let mine = r"C:\Users\Ada Lovelace\tools\notepad.exe";
         assert_eq!(shared_as(mine, Some(mine)), "notepad");
         assert_eq!(shared_as(mine, None), "notepad");
         assert_eq!(shared_as("pid:42", Some(mine)), "notepad");
         assert_eq!(shared_as("pid:42", None), "the app you chose");
+        assert_eq!(shared_as("pid:42:7", Some(mine)), "notepad");
         // As typed, when that is the program.
         assert_eq!(shared_as(" Notepad ", Some(mine)), "Notepad");
         assert_eq!(shared_as("Word", Some(WORD)), "WINWORD");

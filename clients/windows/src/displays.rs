@@ -33,17 +33,22 @@ impl Displays {
     /// Take in a new list, and answer the numbers whose open capture is of no
     /// use any more. `found` is None when Windows could not list them all:
     /// nothing changes then, for half a list would look like unplugged
-    /// screens. `screen` names the screen on an adapter output; it is asked
-    /// only for a monitor not seen before.
+    /// screens. An empty list means that none is connected. `screen` names
+    /// the screen on an adapter output.
     pub fn update(&mut self, found: Option<Vec<Found>>, screen: &dyn Fn(&str) -> Option<String>) -> Vec<u32> {
-        let Some(mut found) = found.filter(|f| !f.is_empty()) else {
+        let Some(mut found) = found else {
             return Vec::new();
         };
         found.sort_by_key(|f| (!f.primary, f.rect[0], f.rect[1]));
         let mut stale = Vec::new();
         let mut seen = Vec::new();
         for f in found {
-            let same = |n: &&mut Numbered| (n.found.handle, &n.found.device) == (f.handle, &f.device) && n.connected;
+            // Another screen on the same output can get the same handle: only
+            // the name of the screen itself tells them apart.
+            let screen = screen(&f.device);
+            let same = |n: &&mut Numbered| {
+                (n.found.handle, &n.found.device, &n.screen) == (f.handle, &f.device, &screen) && n.connected
+            };
             if let Some(n) = self.0.iter_mut().find(same) {
                 if n.found.rect != f.rect {
                     stale.push(n.id);
@@ -52,7 +57,6 @@ impl Displays {
                 seen.push(n.id);
                 continue;
             }
-            let screen = screen(&f.device);
             // The same screen on the same port gets its number back.
             let back = |n: &&mut Numbered| screen.is_some() && n.screen == screen && !seen.contains(&n.id);
             let id = if let Some(n) = self.0.iter_mut().find(back) {
@@ -189,7 +193,13 @@ mod tests {
             [2]
         );
         assert_eq!(ids(&d), [(1, 10), (2, 21), (3, 30)]);
-        let other = |_: &str| Some("projector".to_string());
+        let other = |d: &str| {
+            if d.ends_with('2') {
+                Some("projector".to_string())
+            } else {
+                screen(d)
+            }
+        };
         d.update(Some(vec![m(10, 1, 0)]), &screen);
         d.update(Some(vec![m(10, 1, 0), m(22, 2, 100)]), &other);
         assert_eq!(ids(&d), [(1, 10), (4, 22)], "another screen on the same output is new");
@@ -213,13 +223,36 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_or_empty_list_changes_nothing() {
+    fn a_failed_list_changes_nothing_and_an_empty_one_means_no_display() {
         let mut d = Displays::default();
-        d.update(Some(vec![m(10, 1, 0), m(20, 2, 100)]), &screen);
-        for found in [None, Some(vec![])] {
-            assert!(d.update(found, &screen).is_empty());
-            assert_eq!(ids(&d), [(1, 10), (2, 20)]);
-        }
+        let both = || Some(vec![m(10, 1, 0), m(20, 2, 100)]);
+        d.update(both(), &screen);
+        assert!(d.update(None, &screen).is_empty());
+        assert_eq!(ids(&d), [(1, 10), (2, 20)]);
+        assert_eq!(d.update(Some(vec![]), &screen), [1, 2]);
+        assert_eq!((ids(&d).len(), d.get(1)), (0, None));
+        // Back again, with their numbers.
+        d.update(both(), &screen);
+        assert_eq!(ids(&d), [(1, 10), (2, 20)]);
+    }
+
+    #[test]
+    fn another_screen_with_the_same_handle_is_another_display() {
+        let mut d = Displays::default();
+        let both = || Some(vec![m(10, 1, 0), m(20, 2, 100)]);
+        d.update(both(), &screen);
+        let swapped = |device: &str| {
+            if device.ends_with('2') {
+                Some("projector".to_string())
+            } else {
+                screen(device)
+            }
+        };
+        assert_eq!(d.update(both(), &swapped), [2]);
+        assert_eq!((d.get(2), ids(&d)), (None, vec![(1, 10), (3, 20)]));
+        // The first one is back: its own number.
+        d.update(both(), &screen);
+        assert_eq!(ids(&d), [(1, 10), (2, 20)]);
     }
 
     #[test]

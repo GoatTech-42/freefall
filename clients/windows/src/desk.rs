@@ -30,6 +30,14 @@ pub fn refusal(why: &str) -> String {
     format!("nothing was done: {why}. Wait until the user's screen is back, then look at the new picture")
 }
 
+/// May a line in Drive open an app, a page or a folder? Asked first, as for
+/// every other line: the user has to see it open and be able to stop it.
+/// `front`: the window with the keyboard outranks this client.
+pub fn may_open(away: Option<&str>, front: bool) -> Result<(), String> {
+    away.map_or(Ok(()), |why| Err(refusal(why)))?;
+    crate::elevated::check(false, front)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -48,6 +56,15 @@ mod tests {
         // Locked shows the same desktop as a prompt: the session tells them apart.
         assert_eq!(away(Some(true), "Default", None), Some(LOCKED));
         assert_eq!(away(Some(true), "Default", Some("Default")), Some(LOCKED));
+    }
+
+    #[test]
+    fn nothing_opens_on_a_locked_pc_or_where_esc_twice_goes_unheard() {
+        assert_eq!(may_open(None, false), Ok(()));
+        for why in [PROMPT, LOCKED, SCREEN_SAVER] {
+            assert_eq!(may_open(Some(why), false), Err(refusal(why)));
+        }
+        assert!(may_open(None, true).unwrap_err().starts_with("elevated_target: "));
     }
 
     #[test]

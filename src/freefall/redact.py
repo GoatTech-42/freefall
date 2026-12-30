@@ -123,6 +123,24 @@ _PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"\bAIza[0-9A-Za-z_\-]{30,}"), MARK),
     # JWTs: three base64url segments, the first carrying the {"alg"... header (eyJ...)
     (re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}"), MARK),
+    # Tokens a tool or connector error can quote, each told apart by its vendor
+    # prefix and a long body; a bare prefix ("npm", "pypi-server") stays. Every
+    # pattern is a literal then one character class, so matching stays linear.
+    # GitHub: ghp_ (classic PAT), gho_ (OAuth), ghu_, ghs_, ghr_; github_pat_ (fine-grained)
+    (re.compile(r"\bgh[pousr]_[A-Za-z0-9]{36,}"), MARK),
+    (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{22,}"), MARK),
+    # Google OAuth client secrets
+    (re.compile(r"\bGOCSPX-[A-Za-z0-9_\-]{24,}"), MARK),
+    # AWS access key ids: AKIA (long-lived), ASIA (temporary, STS)
+    (re.compile(r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b"), MARK),
+    # GitLab personal access tokens
+    (re.compile(r"\bglpat-[A-Za-z0-9_\-]{20,}"), MARK),
+    # npm access tokens
+    (re.compile(r"\bnpm_[A-Za-z0-9]{36,}"), MARK),
+    # PyPI API tokens (a macaroon, well over a hundred characters)
+    (re.compile(r"\bpypi-[A-Za-z0-9_\-]{40,}"), MARK),
+    # Docker Hub personal and organization access tokens
+    (re.compile(r"\bdckr_(?:pat|oat)_[A-Za-z0-9_\-]{24,}"), MARK),
 ]
 
 

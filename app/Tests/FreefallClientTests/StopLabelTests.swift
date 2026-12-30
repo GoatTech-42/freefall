@@ -11,6 +11,16 @@ import Testing
 /// sends a label only when it changes), and the capsule kept saying "Paused"
 /// after a Stop that had worked. Offline: an overlay that is never shown.
 @MainActor @Suite struct StopLabelTests {
+    @Test func delayedPauseDoesNotHideNewRecording() throws {
+        let s = session()
+        let m = try #require(s.overlay?.model)
+        s.microphoneOpen = { true }
+        s.beginTalk()
+        m.set(state: .listening)
+        label(s, "Paused")
+        #expect(m.state == .listening)
+    }
+
     func session() -> ClientSession {
         var cfg = SessionConfig()
         cfg.mode = .dryRun
@@ -60,6 +70,7 @@ import Testing
         s.userInput(.interrupt)
         label(s, "Paused")
         #expect(!s.stopped && model.labelText == "Paused")
+        #expect(model.bubble?.text.contains("input stopped") == true)
     }
 
     /// Moving onto Stop pauses the task; the pill keeps its width, so Stop

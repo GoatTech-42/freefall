@@ -47,6 +47,8 @@ MAX_APP_NAME = 80
 MAX_MENU_BAR_ITEMS = 24
 MAX_MENU_BAR_TITLE = 40
 PROMPT_VALUE_CHARS = 60
+# Display hints only. An app name is never evidence of browser identity.
+BROWSER_APP_NAMES = frozenset({"Safari", "Safari Technology Preview", "Google Chrome", "Chromium"})
 # Compact AX-tree diff cadence and fallback threshold for turns 2+ within the
 # same window: auto-reanchor every 6 turns or when diff >= 65% of full table.
 AX_REANCHOR_TURNS = 6
@@ -171,6 +173,7 @@ class ElementTable:
         field.
         """
         out: dict[int, str] = {}
+        browser = self.app in BROWSER_APP_NAMES
         for n, el in list(self.elements.items())[:limit]:
             cx, cy = el["x"] + el["w"] // 2, el["y"] + el["h"] // 2
             if space == "norm1000":
@@ -179,9 +182,14 @@ class ElementTable:
             line = f"#{n} {element_role(el)}"
             if name:
                 line += " " + quote(name[:PROMPT_VALUE_CHARS])
+            elif browser and el.get("ancestor") and el["role"] not in SECURE_ROLES:
+                # Context only. Never promote a parent into a control name.
+                line += " in " + quote(el["ancestor"][:PROMPT_VALUE_CHARS])
             value = el.get("value")
             if value and value != name:
-                line += " = " + quote(value[:PROMPT_VALUE_CHARS])
+                # Keep the end of a visible web paragraph through the client's cap.
+                cap = 120 if browser and el["role"] == "AXStaticText" else PROMPT_VALUE_CHARS
+                line += " = " + quote(value[:cap])
             if el.get("enabled") is False:
                 line += " (disabled)"
             if el.get("suggestion"):

@@ -206,9 +206,11 @@ public enum EventPlanner {
             return [OSEvent(.keyUp, key: k, flags: held.flags)]
         case .wait(let ms):
             return [OSEvent(.sleep, ms: ms)]
+        case .waitFor, .waitGone:
+            return []  // evaluated on the brain's live element stream, never OS input
         case .inspect, .say, .done, .note, .taskAdd, .taskActivate, .taskDone:
             return []
-        case .pressElement, .typeElement, .focusElement:
+        case .pressElement, .typeElement, .focusElement, .menu:
             return []  // acted on through accessibility, not planned as OS events
         case .open:
             return []  // done through NSWorkspace, not OS input events

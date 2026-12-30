@@ -103,7 +103,7 @@ import Testing
         #expect(try keys(AXElements(table: "t", frameSeq: 1, frame: [2, 3], elements: [el], truncated: true, app: "Notes", covered: [1], readT: 2.5)).isSubset(of: known("AXElements")))
         #expect(try keys(el).isSubset(of: known("AXElement")))
         let read = AXFocusRead(role: "AXTextField", title: "Search", context: "Find", after_cmd: "c_000000000002",
-                               bundle: "com.example.fixture", keys_bundle: "com.example.fixture", secure: true)
+                               bundle: "com.example.fixture", keys_bundle: "com.example.fixture", secure: true, standard_no_default: false)
         #expect(try keys(read) == known("AXFocusRead"))
         #expect(try keys(AXResult(queryID: "q", app: nil, elements: [], focus: read)).isSubset(of: known("AXResult")))
         #expect(try keys(CommandResult(cmdID: "c", ok: true, at: 1, error: "x", observed: [:])).isSubset(of: known("CommandResult")))

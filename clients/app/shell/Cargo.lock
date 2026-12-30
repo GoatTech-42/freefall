@@ -1248,7 +1248,7 @@ dependencies = [
 
 [[package]]
 name = "freefall-app"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "freefall-app-core",
  "freefall-client-core",
@@ -1262,7 +1262,7 @@ dependencies = [
 
 [[package]]
 name = "freefall-app-core"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "cpal",
  "freefall-client-core",
@@ -1278,7 +1278,7 @@ dependencies = [
 
 [[package]]
 name = "freefall-client-core"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "freefall-protocol",
  "getrandom 0.4.4",
@@ -1289,7 +1289,7 @@ dependencies = [
 
 [[package]]
 name = "freefall-linux"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "freefall-client-core",
  "jpeg-encoder",
@@ -1300,7 +1300,7 @@ dependencies = [
 
 [[package]]
 name = "freefall-protocol"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1308,7 +1308,7 @@ dependencies = [
 
 [[package]]
 name = "freefall-windows"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "freefall-client-core",
  "windows 0.62.2",

@@ -10,6 +10,7 @@ use freefall_client_core::plan::PlannedEvent;
 use freefall_client_core::privacy::{self, AxNode, CaptureScope, TargetBinding, WindowInfo};
 use freefall_client_core::protocol::*;
 use freefall_client_core::safety::{ConfirmPolicy, Decision, UserEvent, UserEventKind};
+use freefall_client_core::session::{KEEP_FRAMES, SECRET_KEEP_FRAMES};
 use freefall_client_core::transport::{Incoming, MemTransport, Transport, mem_pair};
 use freefall_client_core::{Client, ClientConfig};
 use serde_json::{Value, json};
@@ -1604,21 +1605,38 @@ fn dry_run_types_nothing_so_it_is_never_refused() {
     assert!(h.posted.borrow().is_empty());
 }
 
-/// How many frames the client can still map (public PRs 935, 1979 and 2944);
-/// after this many more, the newest is one past it.
-const FRAMES_KEPT: u32 = 256;
-const NEWEST: u32 = FRAMES_KEPT + 1;
+/// The newest frame after `n` more captures on top of frame 1.
+const fn newest_after(n: usize) -> u32 {
+    n as u32 + 1
+}
 
-/// Capture until frame 1 has left the client's frame history, draining what
-/// each capture sends, so a line that names frame 1 names an expired frame.
-fn expire_frame_one(c: &mut Client<MemTransport>, brain: &mut Brain) {
-    for _ in 0..FRAMES_KEPT {
+/// Capture `n` frames, draining what each capture sends.
+fn capture_frames(c: &mut Client<MemTransport>, brain: &mut Brain, n: usize) {
+    for _ in 0..n {
         assert!(c.capture_once().unwrap());
         while brain.0.recv(Duration::ZERO).unwrap().is_some() {}
     }
+}
+
+/// Capture until frame 1 has left the client's frame history, so a line that
+/// names frame 1 names an expired frame. The newest is then
+/// `newest_after(KEEP_FRAMES)`.
+fn expire_frame_one(c: &mut Client<MemTransport>, brain: &mut Brain) {
+    capture_frames(c, brain, KEEP_FRAMES);
     let r = command(brain, c, json!([bg("probe", "move 1 1")]));
     assert_eq!(r[0]["error"], json!("no_frame_mapping"), "frame 1 expired: {r:?}");
 }
+
+/// Capture until frame 1 is older than the newest SECRET_KEEP_FRAMES: keys
+/// into a password field may no longer name it, while pointer lines still
+/// map on it. The newest is then `newest_after(SECRET_KEEP_FRAMES)`.
+fn age_frame_one_past_the_secret_bound(c: &mut Client<MemTransport>, brain: &mut Brain) {
+    capture_frames(c, brain, SECRET_KEEP_FRAMES);
+    let r = command(brain, c, json!([bg("probe", "move 1 1")]));
+    assert_eq!(r[0]["ok"], json!(true), "frame 1 still maps a pointer line: {r:?}");
+}
+
+const SECRET_NEWEST: u32 = newest_after(SECRET_KEEP_FRAMES);
 
 fn bg_expired(id: &str, line: &str) -> Value {
     json!({"cmd_id": id, "line": line, "frame_seq": 1, "mode": "background"})
@@ -1639,7 +1657,7 @@ fn confirmed(mut cmd: Value) -> Value {
 #[test]
 fn keys_on_an_expired_frame_never_reach_a_password_field_even_with_a_yes() {
     let (mut c, mut brain, h) = login_session(Mode::Background);
-    expire_frame_one(&mut c, &mut brain);
+    age_frame_one_past_the_secret_bound(&mut c, &mut brain);
     h.tree.borrow_mut()[1].focused = true;
     let before = h.posted.borrow().len();
     for (i, line) in [
@@ -1677,7 +1695,7 @@ fn keys_on_an_expired_frame_never_reach_a_password_field_even_with_a_yes() {
     assert_eq!(h.posted.borrow().len(), before, "nothing posted, not even with the yes");
 
     // On the live frame the yes still types.
-    let live = |id: &str, line: &str| json!({"cmd_id": id, "line": line, "frame_seq": NEWEST, "mode": "background", "confirmed": true});
+    let live = |id: &str, line: &str| json!({"cmd_id": id, "line": line, "frame_seq": SECRET_NEWEST, "mode": "background", "confirmed": true});
     let r = command(&mut brain, &mut c, json!([live("l1", "press return")]));
     assert_eq!(r[0]["ok"], json!(true), "{r:?}");
     let after_return = h.posted.borrow().len();
@@ -1724,7 +1742,7 @@ fn keys_on_an_expired_frame_never_reach_a_password_field_even_with_a_yes() {
     let r = command(
         &mut brain,
         &mut c,
-        json!([{"cmd_id": "t3", "line": "type \"ada\\thunter2\"", "frame_seq": NEWEST, "mode": "background"}]),
+        json!([{"cmd_id": "t3", "line": "type \"ada\\thunter2\"", "frame_seq": SECRET_NEWEST, "mode": "background"}]),
     );
     assert_eq!(r[0]["error"], json!("secure_field"), "{r:?}");
     let r = command(&mut brain, &mut c, json!([live("t4", "type \"ada\\thunter2\"")]));
@@ -1740,7 +1758,7 @@ fn a_click_into_a_password_field_still_counts_after_its_frame_expires() {
     let (mut c, mut brain, h) = login_session(Mode::Background);
     let r = command(&mut brain, &mut c, json!([bg("c1", "click 150 215")]));
     assert_eq!(r[0]["ok"], json!(true), "{r:?}");
-    expire_frame_one(&mut c, &mut brain);
+    age_frame_one_past_the_secret_bound(&mut c, &mut brain);
     let before = h.posted.borrow().len();
     for (i, line) in ["type \"hunter2\"", "press return"].iter().enumerate() {
         let r = command(&mut brain, &mut c, json!([bg_expired(&format!("c{i}"), line)]));
@@ -1789,7 +1807,7 @@ fn pointer_lines_on_an_expired_frame_fail_closed() {
     let r = command(
         &mut brain,
         &mut c,
-        json!([{"cmd_id": "ok", "line": "move 10 20", "frame_seq": NEWEST, "mode": "background"}]),
+        json!([{"cmd_id": "ok", "line": "move 10 20", "frame_seq": newest_after(KEEP_FRAMES), "mode": "background"}]),
     );
     assert_eq!(r[0]["ok"], json!(true), "{r:?}");
 }
@@ -2398,4 +2416,114 @@ fn a_failed_control_read_keeps_the_run_and_clears_the_old_table() {
     brain.expect("client.state");
     let table = brain.expect("ax.elements");
     assert_eq!(table["elements"][0]["title"], json!("Name"), "{table}");
+}
+/// Public #2741: pointer lines map on any of the last KEEP_FRAMES frames, so
+/// a click the model planned a minute ago still lands where it saw it. Keys
+/// into a password field keep their tight bound: a frame past the
+/// newest SECRET_KEEP_FRAMES is refused for them, yes or not, while a plain
+/// pointer line on that same frame runs.
+const _: () = assert!(SECRET_KEEP_FRAMES == 16 && KEEP_FRAMES >= 256);
+
+#[test]
+fn a_frame_past_the_newest_16_is_refused_for_a_password_field_but_maps_a_pointer_line() {
+    let (mut c, mut brain, h) = login_session(Mode::Background);
+    capture_frames(&mut c, &mut brain, SECRET_KEEP_FRAMES);
+    h.tree.borrow_mut()[1].focused = true;
+    let before = h.posted.borrow().len();
+    let r = command(&mut brain, &mut c, json!([confirmed(bg("k1", "type \"hunter2\""))]));
+    assert_eq!(r[0]["error"], json!("no_frame_mapping"), "{r:?}");
+    let r = command(&mut brain, &mut c, json!([confirmed(bg("k2", "press return"))]));
+    assert_eq!(r[0]["error"], json!("no_frame_mapping"), "{r:?}");
+    assert_eq!(h.posted.borrow().len(), before, "nothing typed into the password field");
+    // One frame younger is inside the bound: the yes types.
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([{"cmd_id": "k3", "line": "press return", "frame_seq": 2, "mode": "background", "confirmed": true}]),
+    );
+    assert_eq!(r[0]["ok"], json!(true), "frame 2 is the 16th newest: {r:?}");
+    // A pointer line on frame 1 still maps, and so does one on a frame
+    // KEEP_FRAMES - 1 captures back.
+    h.tree.borrow_mut()[1].focused = false;
+    let r = command(&mut brain, &mut c, json!([bg("p1", "click 150 115")]));
+    assert_eq!(r[0]["ok"], json!(true), "{r:?}");
+    capture_frames(&mut c, &mut brain, KEEP_FRAMES - 1 - SECRET_KEEP_FRAMES);
+    let r = command(&mut brain, &mut c, json!([bg("p2", "move 10 20")]));
+    assert_eq!(r[0]["ok"], json!(true), "frame 1 is the oldest kept: {r:?}");
+    capture_frames(&mut c, &mut brain, 1);
+    let r = command(&mut brain, &mut c, json!([bg("p3", "move 10 20")]));
+    assert_eq!(
+        r[0]["error"],
+        json!("no_frame_mapping"),
+        "frame 1 left the history: {r:?}"
+    );
+}
+
+/// Full-screen Drive: the click goes to whatever window is under the point,
+/// on a frame up to KEEP_FRAMES old, so the input backend is told of each
+/// frame and checks each pointer line against its own frame before anything
+/// is posted. A changed window or control fails closed with `stale_target`.
+#[test]
+fn full_screen_drive_checks_each_pointer_line_against_its_frame() {
+    let (mut c, mut brain, h) = drive_session();
+    assert_eq!(*h.frames_sent.borrow(), vec![(1, 1)]);
+    let r = command(&mut brain, &mut c, json!([cmd("c1", "click 10 20")]));
+    assert_eq!(r[0]["ok"], json!(true), "{r:?}");
+    assert_eq!(*h.frames_checked.borrow(), vec![1]);
+
+    h.stale_frames.borrow_mut().push(1);
+    let before = h.posted.borrow().len();
+    for (i, line) in [
+        "click 10 20",
+        "double 10 20",
+        "drag 10 20 30 40",
+        "scroll 10 20 0 120",
+        "move 5 5",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let r = command(&mut brain, &mut c, json!([cmd(&format!("s{i}"), line)]));
+        assert_eq!(r[0]["error"], json!("stale_target"), "{line}: {r:?}");
+    }
+    assert_eq!(h.posted.borrow().len(), before, "nothing posted on a changed screen");
+    // Keys go where focus is, not to a point: not checked.
+    let checked = h.frames_checked.borrow().len();
+    let r = command(&mut brain, &mut c, json!([cmd("k1", "press a")]));
+    assert_eq!(r[0]["ok"], json!(true), "{r:?}");
+    assert_eq!(h.frames_checked.borrow().len(), checked);
+    // A newer frame of the same screen clicks.
+    capture_frames(&mut c, &mut brain, 1);
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([{"cmd_id": "c2", "line": "click 10 20", "frame_seq": 2, "mode": "drive"}]),
+    );
+    assert_eq!(r[0]["ok"], json!(true), "{r:?}");
+    // Frames the session no longer maps may be forgotten by the backend.
+    capture_frames(&mut c, &mut brain, KEEP_FRAMES);
+    let last = *h.frames_sent.borrow().last().unwrap();
+    let newest = newest_after(KEEP_FRAMES + 1);
+    assert_eq!(last, (newest, newest + 1 - KEEP_FRAMES as u32));
+}
+
+/// Private and Background mode keep input on the bound target (checked by
+/// the backend as before), and dry-run posts nothing: no frame layout is
+/// remembered or checked.
+#[test]
+fn only_full_screen_drive_checks_the_frame_layout() {
+    for (mode, private) in [(Mode::Drive, true), (Mode::Background, true), (Mode::DryRun, false)] {
+        let (mut c, mut brain, h) = session_with(mode, private, |cfg| cfg.drive_consent = true);
+        assert!(c.capture_once().unwrap());
+        while brain.0.recv(Duration::ZERO).unwrap().is_some() {}
+        h.stale_frames.borrow_mut().push(1);
+        let r = command(
+            &mut brain,
+            &mut c,
+            json!([{"cmd_id": "c1", "line": "click 150 115", "frame_seq": 1, "mode": mode.as_str()}]),
+        );
+        assert_eq!(r[0]["ok"], json!(true), "{mode:?} private={private}: {r:?}");
+        assert!(h.frames_sent.borrow().is_empty(), "{mode:?}");
+        assert!(h.frames_checked.borrow().is_empty(), "{mode:?}");
+    }
 }

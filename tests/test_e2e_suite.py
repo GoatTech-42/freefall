@@ -1490,11 +1490,14 @@ def test_brain_trace_logs_verdicts_and_client_state_without_changing_them(tmp_pa
     v = type("V", (), {"action": "deny", "reason": "focus unknown", "risk": 0.0, "backend": "rules", "fast": False})()
     bt._verdict("finalize", gate, cmd, v)
     bt._event(sess, "trace_client_state", serial=3, ax_focus=bt._focus(sess.state["ax_focus"]))
+    done = type("C", (), {"as_written": 'done "Reserved the room"', "verb": "done"})()
+    bt._verdict("finalize", gate, done, v)
     tel.close()
     rows = [json.loads(line) for line in (tmp_path / "s.jsonl").read_text().splitlines()]
     assert rows[0]["type"] == "trace_verdict" and rows[0]["action"] == "deny" and rows[0]["reason"] == "focus unknown"
     assert rows[0]["serial"] == 3 and rows[0]["ax_focus"]["after_cmd"] == "c_000000000003"
     assert rows[1]["type"] == "trace_client_state" and "t" in rows[1] and "mono" in rows[1]
+    assert rows[2]["command"] == "done" and rows[2]["as_written"] == done.as_written
     timed = {"role": "AXTextField", "title": "x", "after_cmd": "c_000000000003", "read_after_ms": 170, "read_ms": 12}
     assert bt._focus(timed) == timed  # the client's read times are kept
     assert bt._focus({**timed, "context": "Save As: Tags:"}) == {**timed, "context": "Save As: Tags:"}  # and its dialog

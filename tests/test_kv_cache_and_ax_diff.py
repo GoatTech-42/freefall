@@ -465,6 +465,11 @@ def test_loop_ax_diffs_and_auto_reanchor_on_cadence_window_change_and_large_delt
 
     # Telemetry logged cached_tokens / cache_read_input_tokens cleanly in turn_done events.
     events = [json.loads(line) for line in tele.path.read_text(encoding="utf-8").splitlines()]
+    # A scorer resolves each press against that turn alone. An unchanged
+    # row must survive a diff, even when its number named another control before.
+    turns = [e["context"] for e in events if e["type"] == "turn"]
+    assert '#11 button "WebLink 11"' in turns[9]
+    assert '#11 button "Row 11"' not in turns[9]
     turn_dones = [e for e in events if e.get("type") == "turn_done"]
     assert len(turn_dones) == 10
     assert turn_dones[0]["cached_tokens"] == 0
@@ -547,6 +552,8 @@ def test_safety_gate_and_done_state_always_see_complete_live_table_on_diff_turns
 def test_done_state_sees_unchanged_rows_omitted_from_diff_turn(monkeypatch):
     """done_state must still inspect unchanged rows omitted from Turn 2's diff."""
     as_brain_host(monkeypatch, "macos")
+    # Keep the prompt clock distinct from the timer value omitted by the diff.
+    monkeypatch.setattr(prompt_mod, "_clock", lambda: datetime(2026, 12, 30, 12, 34, tzinfo=timezone.utc))
     rows = [
         _row(1, "Start"),
         _row(2, "Timer readout", role="AXStaticText", value="15:00"),

@@ -7,6 +7,7 @@ from dataclasses import asdict
 
 import httpx
 
+from .planner_tools import commands, has_planner_tools
 from . import _http
 from ._http import _safe_error_text
 from .base import Frame, Message, ProviderError, StreamTiming, parse_retry_after, prompt_cache_key
@@ -29,6 +30,7 @@ def inputs(messages, images):
 
 
 class OpenAIResponses:
+    planner_tools = True
     supports_images = True
     supports_audio_in = False
 
@@ -59,8 +61,13 @@ class OpenAIResponses:
             "max_output_tokens": max_tokens,
             "prompt_cache_key": self.prompt_cache_key,
         }
+        planner = has_planner_tools(tools)
         if tools:
             body["tools"] = [{"type": "function", **asdict(t)} for t in tools]
+        if planner:
+            for tool in body["tools"]:
+                tool["strict"] = False
+            body.update(tool_choice="required", parallel_tool_calls=False)
         key = self.api_key or os.environ.get("OPENAI_API_KEY")
         if not key:
             raise ProviderError("no OpenAI API key (set OPENAI_API_KEY)")
@@ -97,6 +104,8 @@ class OpenAIResponses:
                     continue
                 data = line[5:].strip()
                 if data == "[DONE]":
+                    if planner:
+                        raise ProviderError("Missing completed tool response")
                     self.timing.mark_done()
                     handed_off = True
                     _http.finish_later(response, lines)  # the connection goes back to the pool
@@ -109,7 +118,9 @@ class OpenAIResponses:
                 kind = event.get("type") if isinstance(event, dict) else None
                 if not isinstance(kind, str):
                     raise ProviderError(f"{host} sent a stream event with no type")
-                if kind == "response.output_text.delta":
+                if planner and kind == "response.function_call_arguments.delta":
+                    self.timing.mark_token()
+                elif kind == "response.output_text.delta" and not planner:
                     delta = event.get("delta")
                     if not isinstance(delta, str):
                         raise ProviderError(f"{host} sent a text delta that is not text")
@@ -142,6 +153,13 @@ class OpenAIResponses:
                         self.timing.cached_tokens = cached
                     handed_off = True
                     _http.finish_later(response, lines)  # the connection goes back to the pool
+                    if planner:
+                        calls = [
+                            (item.get("name"), item.get("arguments"))
+                            for item in done.get("output", [])
+                            if item.get("type") == "function_call"
+                        ]
+                        yield commands(calls, done.get("status", "completed") == "completed")
                     return
                 elif kind in (
                     "error",

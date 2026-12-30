@@ -2271,12 +2271,48 @@ NEW_LAYER_BACKS_OUT = re.compile(r"^(?:cancel|close|back|no|not now)$", re.IGNOR
 # (a Return in a meeting-name field joins the call).
 NEW_LAYER_DEFAULT_NAMES = re.compile(
     r"\b(?:replace|don[’']?t save|discard|overwrite|remove|continue|ok|okay|confirm|accept|allow|install|buy"
-    r"|purchase|subscribe|post|publish|share|reply|forward|archive|sign in|log in|join|start|run)\b",
+    r"|purchase|subscribe|post|publish|share|reply|forward|archive|sign in|log in|join|start|run|quit)\b",
     re.IGNORECASE,
 )
 
 
-def return_into_new_layer(cmd: Command, before: Sequence[dict], now: Sequence[dict]) -> str:
+def local_focus_kind(app: str | None, focus: dict) -> str:
+    """Native macOS fields eligible for a floor recheck. Never an allow by itself."""
+    if secure_field(focus) or element_dialog(focus) or focus.get("layer"):
+        return ""
+    if (app or "").lower() == "com.apple.finder" and focus.get("standard_no_default") is not True:
+        return ""
+    return {
+        ("com.apple.textedit", "AXTextArea"): "document",
+        ("com.apple.ical", "AXTextField"): "event",
+        ("com.apple.finder", "AXTextField"): "rename",
+        ("com.apple.finder", "AXSearchField"): "search",
+    }.get(((app or "").lower(), str(focus.get("role") or "")), "")
+
+
+def _finder_controls(cmd: Command, app: str | None, focus: dict, now: Sequence[dict]) -> set[str]:
+    """Finder's window toolbar and search criteria are not dialog defaults.
+    Require native focus, navigation arrows and a window free of overlays."""
+    kind = local_focus_kind(app, focus)
+    if kind not in {"rename", "search"} or element_name(focus):
+        return set()
+    if not (
+        cmd.verb == "press"
+        and cmd.args["keys"] == ["return"]
+        or cmd.verb == "type"
+        and submits_one_line(cmd.args["text"])
+    ):
+        return set()
+    if any(e.get("layer") or element_dialog(e) or secure_field(e) for e in now):
+        return set()
+    if not any(_nav_forward_only(e, now, app) for e in now):
+        return set()
+    return {"share", "remove"} if kind == "search" else {"share"}
+
+
+def return_into_new_layer(
+    cmd: Command, before: Sequence[dict], now: Sequence[dict], *, finder_focus: dict | None = None
+) -> str:
     """Why a Return asks when the gate judges it on an on-demand focus read
     in a sheet, dialog, window or popover that opened after the frame the
     line was planned on (the brain fetched the screen again after the read:
@@ -2293,6 +2329,7 @@ def return_into_new_layer(cmd: Command, before: Sequence[dict], now: Sequence[di
     they type into the focused field."""
     if not (presses_return(cmd) or (cmd.verb in TEXT_VERBS and has_line_break(cmd.args["text"]))):
         return ""
+    controls = _finder_controls(cmd, "com.apple.finder", finder_focus, now) if finder_focus else set()
     seen = {(e.get("role"), element_name(e)) for e in before if isinstance(e, dict)}
     for el in now:
         if not isinstance(el, dict) or str(el.get("role") or "").strip().lower() not in BUTTON_ROLES:
@@ -2300,6 +2337,14 @@ def return_into_new_layer(cmd: Command, before: Sequence[dict], now: Sequence[di
         name = element_name(el)
         if (el.get("role"), name) in seen or NEW_LAYER_BACKS_OUT.match(name) or el.get("enabled") is False:
             continue  # seen before, backs out, or disabled (a Return cannot press it)
+        if (
+            el.get("role") == "AXButton"
+            and name.lower() in controls
+            and all(n.lower() == name.lower() or not risky(n) for n in element_names(el))
+        ):
+            continue
+        if controls and _nav_forward_only(el, now, "com.apple.finder"):
+            continue
         if name and not risky(name) and not NEW_LAYER_DEFAULT_NAMES.search(name):
             continue
         return (
@@ -2856,7 +2901,7 @@ WINDOWS_SAFE_COMBOS = [{"control", key} for key in ("l", "t", "f", "c", "a", "z"
     {"control", "shift", "tab"},
     {"control", "shift", "t"},
 ]
-CHECK_VERBS = {"click", "double", "drag", "type", "press", "el_press", "el_type", "open"}
+CHECK_VERBS = {"click", "double", "drag", "type", "press", "el_press", "el_type", "open", "menu"}
 # Element commands are gated like the pixel commands they replace: `press #N`
 # like a click (always risk-checked, with the element's role and name in the
 # question), `type #N "..."` like type (deny rules too). `focus #N` only moves
@@ -4003,6 +4048,20 @@ def risk_answer(answers, name: str) -> Answer | None:
 # decider is not called. Deny rules, system and permission refusals, the
 # shell-text asks and every focus guard (dispatch keys_elsewhere, the
 # client's focus re-read) stay.
+LOCAL_MENU_PATHS = frozenset(
+    {
+        "Edit > Transformations > Make Upper Case",
+        "Edit > Transformations > Make Lower Case",
+        "Edit > Transformations > Capitalize",
+        "View > Show Path Bar",
+        "View > Hide Path Bar",
+        "View > Show Status Bar",
+        "View > Hide Status Bar",
+        "Format > Make Plain Text",
+        "Format > Make Rich Text",
+    }
+)
+
 GATE_MAIN = "main"
 GATE_FLOOR = "floor"
 FLOOR_BACKEND = "floor profile"
@@ -4989,6 +5048,11 @@ class SafetyGate:
         return None
 
     def rule_check(self, cmd: Command, held: Iterable[str] = ()) -> Verdict | None:
+        if cmd.verb == "menu":
+            if self.profile == GATE_FLOOR and self.platform == "macos" and cmd.args["text"] in LOCAL_MENU_PATHS:
+                return None
+            # Collapsed menus have no trusted target row. Confirm every other path.
+            return Verdict("confirm", f"menu: {cmd.args['text']}", force=True)
         if cmd.verb in TEXT_VERBS:
             text = cmd.args["text"]
             v = self.text_rules(text)
@@ -5590,6 +5654,9 @@ class SafetyGate:
         named focus asks even in FLOOR_RETURN_SAFE_APPS."""
         if request is not None:
             self.request = request
+        if cmd.verb == "menu":
+            targets = [{"role": "AXMenuItem", "title": title.strip()} for title in cmd.args["text"].split(">")]
+            under = cmd.args["text"]
         # Before the profile split: the floor profile's typed secrets are
         # redacted in logs and the decider's copy as on main.
         self._mark_secret_typing(cmd, targets)
@@ -5765,6 +5832,10 @@ class SafetyGate:
             # Shell-text asks (another agent, Defender, escape codes), the
             # delete and send combos, and Windows' Run and lock combos.
             return replace(v, decision_ms=0.0, backend=FLOOR_BACKEND)
+        # Exact local paths have passed the forced checks above. The generic
+        # title matcher also reads the Format menu as a disk operation.
+        if cmd.verb == "menu" and self.platform == "macos" and cmd.args["text"] in LOCAL_MENU_PATHS:
+            return Verdict("allow", FLOOR_ALLOW, None, 0.0, FLOOR_BACKEND)
         if why := self._floor_reason(cmd, context, under, targets, held, app, screen, focus, stale):
             return Verdict("confirm", why, None, 0.0, FLOOR_BACKEND)
         return Verdict("allow", FLOOR_ALLOW, None, 0.0, FLOOR_BACKEND)
@@ -6342,9 +6413,11 @@ class SafetyGate:
         v = cmd.verb
         if v == "wait" and not command_element(cmd):
             return False
+        if v in ("wait_for", "wait_gone"):
+            return True
         if (app or "").strip().lower() == "com.apple.ical":
             return True
-        if v in ("click", "double", "drag", "move", "scroll", "open", "el_press"):
+        if v in ("click", "double", "drag", "move", "scroll", "open", "menu", "el_press"):
             return True
         if v in ("hold", "release") and cmd.args.get("key") in ("mouse", "all"):
             return True
@@ -6784,6 +6857,36 @@ class SafetyGate:
             reason.startswith(f"{UNKNOWN_FOCUS}, and ") and reason.endswith(" may have it")
         )
 
+    def local_focus_retry(self, cmd: Command, v: Verdict, plan: dict) -> str:
+        """Two provisional asks a native field can resolve after preceding lines run."""
+        if (
+            self.profile != GATE_FLOOR
+            or self.platform != "macos"
+            or v.action != "confirm"
+            or plan.get("held")
+            or plan.get("targets")
+            or v.risk is not None
+        ):
+            return ""
+        reason = v.reason.removeprefix("always asks: ")
+        if (
+            cmd.verb == "type"
+            and cmd.args["text"].isprintable()
+            and plan.get("blind") == UNKNOWN_FOCUS
+            and reason == f"{UNKNOWN_FOCUS}, and the task sends, deletes, buys, pays or signs in"
+        ):
+            return "event"
+        el = command_element(cmd)
+        if (
+            cmd.verb == "el_type"
+            and not plan.get("app")
+            and el
+            and el.get("role") == "AXTextArea"
+            and reason == f"the focused element is {element_describe(el)}, where Return may send"
+        ):
+            return "document"
+        return ""
+
     async def with_read_focus(
         self,
         cmd: Command,
@@ -6810,9 +6913,30 @@ class SafetyGate:
         first score was over the line. Anything else, or no read, is
         returned unchanged, so it never asks less than a report that
         counted would have."""
-        if not self.asks_for_unknown_focus(v) or not isinstance(read_focus, dict) or not read_focus.get("role"):
+        if not isinstance(read_focus, dict) or not read_focus.get("role"):
             return v
         focus = read_focus
+        if not self.asks_for_unknown_focus(v):
+            retry = self.local_focus_retry(cmd, v, plan)
+            if not retry or not read_app or local_focus_kind(read_app, focus) != retry or not focus.get(REPORTED_FOCUS):
+                return v
+            if retry == "event" and (
+                element_name(focus) != "New Quick Event" or (plan.get("app") or read_app).lower() != read_app.lower()
+            ):
+                return v
+            if retry == "document" and not editor_text_area(focus, read_app):
+                return v
+            # The post-read table must show the field. A focus title may be
+            # empty in TextEdit even when the element has a name.
+            target = command_element(cmd) or focus
+            if not any(
+                e.get("role") == target.get("role")
+                and element_name(e) == element_name(target)
+                and not secure_field(e)
+                and not element_dialog(e)
+                for e in plan.get("screen") or ()
+            ):
+                return v
         if v.reason.removeprefix("always asks: ") == BREAK_UNREAD and not _break_answerable(focus, read_app):
             # A fresh document window can also answer the floor's stale
             # screen ask. Reassess the controls and any dialog as above.

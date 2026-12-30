@@ -444,6 +444,78 @@ def test_guide_answers_in_writing_and_draws(monkeypatch):
     asyncio.run(run())
 
 
+def test_guide_reply_keeps_only_explicit_acknowledged_element_labels():
+    from freefall.server.session import guide_reply
+
+    answer = 'answer "Open the report." (ok)'
+    assert guide_reply([]) == "(nothing)"
+    assert guide_reply([answer]) == answer
+    assert guide_reply([answer, "point #2 (ok)", 'point #3 "Hidden" (error: refused)']) == answer
+    shown = guide_reply(['point #2 "Sort by date" (ok)', 'answer "' + "Details. " * 90 + 'Now sort." (ok)'])
+    assert len(shown) <= 600 and "omitted" in shown
+    assert "Sort by date" in shown and "Now sort." in shown and "#2" not in shown
+
+
+def test_guide_reply_at_the_budget_is_kept_whole_and_one_more_is_cut():
+    from freefall.server.session import GUIDE_REPLY_CHARS, guide_reply
+
+    fits = "x" * GUIDE_REPLY_CHARS
+    assert guide_reply([fits]) == fits
+    over = guide_reply(["y" + fits])
+    assert len(over) == GUIDE_REPLY_CHARS
+    assert over.startswith("[earlier text omitted] ") and over.endswith("x")
+
+
+@pytest.mark.parametrize("extra", [0, 1, 2, 500])
+def test_guide_reply_never_exceeds_the_budget_with_an_oversized_label(extra):
+    # room = budget - marker - label: at 0 or below, [-room:] would keep the
+    # whole explanation and the reply would run past the budget.
+    from freefall.server.session import GUIDE_REPLY_CHARS, guide_reply
+
+    marker = "[earlier text omitted] "
+    name = "L" * (GUIDE_REPLY_CHARS - len(marker) - len('; pointed to ""') + extra)
+    explanation = 'answer "' + "Details. " * 90 + '" (ok)'
+    shown = guide_reply([explanation, f'point #2 "{name}" (ok)'])
+    assert len(shown) <= GUIDE_REPLY_CHARS
+    assert shown.startswith(marker + 'pointed to "LLL') and "Details" not in shown
+    alone = guide_reply([f'point #2 "{name}" (ok)'])
+    assert len(alone) <= GUIDE_REPLY_CHARS and "LLL" in alone
+
+
+@pytest.mark.parametrize("label", ["Filters", "Columns"])
+def test_guide_follow_up_keeps_the_last_instruction_and_label(monkeypatch, label):
+    as_brain_host(monkeypatch, "macos")
+    last = "Use the highlighted control to choose which rows to display."
+    text = "Compare the totals for each month. " * 18 + last
+    lines = [f'answer "{text}"', f'point #2 "{label}"']
+    planner = FakeProvider(script=["\n".join(lines) + "\n", 'say "Next step."\n'])
+    monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: planner)
+
+    async def run():
+        async with client() as (ws, session):
+            await send(ws, "ax.elements", **payload(SEARCH))
+            await send(ws, "input.text.append", text="Explain this report", spoken=True)
+            assert await answer_all(ws, 2) == lines
+            await until(ws, "task.updated", state="done")
+            shown = session.guide_history[-1][1]
+            assert len(shown) <= 600
+            assert last in shown and label in shown
+            assert "omitted" in shown and "#2" not in shown
+
+            # The same element number now identifies a different control.
+            await ws.send(frame(18, "blue"))
+            await send(ws, "media.frame.meta", seq=18, display=7)
+            await send(ws, "ax.elements", **payload(dict(SEARCH, title="Settings"), table="t2", seq=18))
+            await send(ws, "input.text.append", text="What was the label?", spoken=True)
+            assert await answer_all(ws, 1) == ['say "Next step."']
+            await until(ws, "task.updated", state="done")
+            prompt = planner.calls[1]["messages"][1].content
+            assert shown in prompt and "Settings" in prompt
+            assert not session.acted
+
+    asyncio.run(run())
+
+
 MARKS = "box 4 10 80 16\ncircle 40 18 12\npoint 40 18\n"
 
 

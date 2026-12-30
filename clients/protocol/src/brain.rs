@@ -355,6 +355,9 @@ pub struct AxResult {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct AxFocusRead {
+    /// Native focus in a standard nonmodal window with no default button.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub standard_no_default: Option<bool>,
     pub role: String,
     pub title: String,
     /// cmd_id of the last command the client had finished when it read focus.

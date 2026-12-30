@@ -240,7 +240,7 @@ def screen_brain(new_rows, read=NAME, *, came=True, verdict_floor=True):
         client_focus=lambda: None,
         read_focus_now=read_focus_now,
         _stopping=lambda: False,
-        gate=SafetyGate(FakeDecider({"risk": 0.0}), platform="macos", profile="floor" if verdict_floor else None),
+        gate=SafetyGate(FakeDecider({"risk": 0.0}), platform="macos", profile="floor" if verdict_floor else "main"),
         _read_raw={"role": read["role"], "title": read.get("title", "")},
         _log=lambda kind, **kw: logs.append((kind, kw)),
         table=old,
@@ -418,3 +418,127 @@ def test_a_read_the_line_table_shows_is_judged_as_before():
     cmd, out = judged(b, plan, frame, "press return")
     assert b.ring.asked == []
     assert b._expect_focus[id(cmd)] == {"role": "AXTextField", "title": "Search"}
+
+
+def native_read(b, app, focus):
+    async def read():
+        b._read_raw = {"role": focus["role"], "title": focus.get("title", "")}
+        return dict(focus), app
+
+    b.read_focus_now = read
+
+
+@pytest.mark.parametrize("event", [False, True], ids=["hard-002", "hard-004"])
+def test_local_typing_after_app_or_field_changed(event):
+    field = QUICK if event else {"role": "AXTextArea", "title": "First Text View"}
+    b, plan, frame, _ = screen_brain(rows(field), field)
+    native_read(b, CAL if event else "com.apple.TextEdit", QUICK if event else {"role": "AXTextArea"})
+    plan.update(
+        app=None, request="pay the invoice", stale=True, blind="the focused element is unknown" if event else ""
+    )
+    cmd = parse_line(
+        'type "Review INV-2041 tomorrow at 9 AM"' if event else 'type #15 "Results\\nReturns"', elements={15: field}
+    )
+    context = "Task: schedule an event and pay the invoice"
+    first = asyncio.run(b.gate.assess(cmd, frame, context, **plan))
+    assert first.action == "confirm", first
+    assert ("task sends" if event else "Return may send") in first.reason
+    out = asyncio.run(Brain._with_read_focus(b, cmd, first, frame, context, plan))
+    assert out.action == "allow", out
+    assert b._expect_focus[id(cmd)]["table_seq"] == 41
+
+
+@pytest.mark.parametrize("search", [False, True], ids=["hard-001", "hard-007"])
+def test_finder_window_controls_after_folder_creation_or_search(search):
+    field = {"role": "AXSearchField" if search else "AXTextField", "standard_no_default": True}
+    controls = [{"role": "AXButton", "title": n} for n in ("back", "forward", "remove" if search else "Share")]
+    b, plan, frame, _ = screen_brain(rows(field, *controls), field)
+    line = "press return" if search else 'type "Released\\n"'
+    cmd, out = judged(b, plan, frame, line, "unknown")
+    assert out.action == "allow", out
+    assert b._expect_focus[id(cmd)]["table_seq"] == 41
+    for extra in ({"role": "AXButton", "title": "Delete"}, dict(field, layer="sheet"), {"role": "AXSecureTextField"}):
+        b, plan, frame, _ = screen_brain(rows(field, *controls, extra), field)
+        assert judged(b, plan, frame, line, "unknown")[1].action == "confirm"
+
+
+@pytest.mark.parametrize(
+    "app", ["com.apple.finder", "com.apple.TextEdit"], ids=["hard-006-008-013", "hard-007-008-009-010"]
+)
+def test_return_after_go_to_folder_or_rename_binds_the_new_container(app):
+    field = {"role": "AXTextField", "chrome_ui": True}
+    b, plan, frame, _ = screen_brain(rows(field), field)
+    b._client_stale = True
+    b.client_focus = lambda: field
+    native_read(b, app, field)
+    plan.update(app=app, focus=[field], targets=[field])
+    cmd, out = judged(b, plan, frame, "press return")
+    assert out.action == "allow", out
+    assert b._expect_focus[id(cmd)]["table_seq"] == 41
+
+
+def test_local_focus_candidates_match_rust():
+    import json
+    from pathlib import Path
+
+    from freefall.safety.gate import local_focus_kind
+
+    fixture = Path(__file__).parents[1] / "clients/brain/gate/tests/fixtures/local_focus.json"
+    for app, role, secure, layer, standard, expected in json.loads(fixture.read_text()):
+        field = dict(role=role, secure=secure, layer=layer, standard_no_default=standard)
+        assert local_focus_kind(app, field) == expected
+
+
+@pytest.mark.parametrize("event", [False, True])
+def test_local_retry_requires_the_read_table_app_and_exact_safe_field(event):
+    field = QUICK if event else {"role": "AXTextArea", "title": "First Text View"}
+    app = CAL if event else "com.apple.TextEdit"
+    line = 'type "Review tomorrow"' if event else 'type #15 "Results\\nReturns"'
+    for reported, read_app, came in (
+        (field, app, False),
+        (field, "com.apple.mail", True),
+        (field, "com.apple.Safari", True),
+        (field, "com.apple.MobileSMS", True),
+        (dict(field, secure=True), app, True),
+        (dict(field, dialog="Replace?"), app, True),
+        (dict(field, title="Invitees" if event else "Chat"), app, True),
+    ):
+        b, plan, frame, _ = screen_brain(rows(reported), reported, came=came)
+        native_read(b, read_app, reported)
+        plan.update(
+            app=None, request="pay the invoice", stale=True, blind="the focused element is unknown" if event else ""
+        )
+        cmd = parse_line(line, elements={15: field})
+        first = asyncio.run(b.gate.assess(cmd, frame, "", **plan))
+        out = asyncio.run(Brain._with_read_focus(b, cmd, first, frame, "", plan))
+        assert out.action == "confirm", (reported, read_app, out)
+        assert not b._expect_focus
+
+
+@pytest.mark.parametrize("floor,standard", [(False, True), (True, False)])
+def test_finder_window_exception_needs_floor_and_no_default_evidence(floor, standard):
+    field = dict(role="AXSearchField", standard_no_default=standard)
+    controls = [{"role": "AXButton", "title": n} for n in ("remove", "back", "forward")]
+    b, plan, frame, _ = screen_brain(rows(field, *controls), field, verdict_floor=floor)
+    _, out = judged(b, plan, frame, "press return", "unknown")
+    assert out.action == "confirm" and "opened after" in out.reason
+
+
+@pytest.mark.parametrize("button", ["Delete", "Trash", "Send", "Buy", "Pay", "Checkout", "Quit", "Replace"])
+def test_new_destructive_buttons_still_ask_in_finder(button):
+    field = dict(role="AXSearchField", standard_no_default=True)
+    controls = [{"role": "AXButton", "title": n} for n in ("remove", "back", "forward", button)]
+    b, plan, frame, _ = screen_brain(rows(field, *controls), field)
+    _, out = judged(b, plan, frame, "press return", "unknown")
+    assert out.action == "confirm", out
+
+
+def test_notes_focus_after_navigation_already_resolves_the_provisional_ask():
+    # The window report at planning time (hard-003) is superseded by a
+    # successful on-demand read after navigating to the end of the note.
+    field = dict(role="AXTextArea")
+    b, plan, frame, _ = screen_brain(rows(field), field)
+    native_read(b, "com.apple.Notes", field)
+    plan.update(app=None, stale=True, blind="the focused element is unknown")
+    _, out = judged(b, plan, frame, 'type "Pier 61 4B"', "unknown")
+    assert out.action == "allow"

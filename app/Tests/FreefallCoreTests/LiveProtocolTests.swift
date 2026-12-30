@@ -78,7 +78,7 @@ import Testing
         let c = SessionCreate(displays: [], mode: .background, inputBackend: "pid-events")
         // no voice.out: v0.4.0 does not speak back; focus.bundle: focus reports name their app;
         // ax.hit: a point query gets a hit test (the brain's unnamed-point check)
-        #expect(c.capabilities == ["ax.query", "ax.elements", "ax.hit", "live", "focus.bundle", "ax.focus"])
+        #expect(c.capabilities == ["ax.query", "ax.elements", "ax.hit", "live", "focus.bundle", "ax.focus", "ax.ocr"])
     }
 
     @Test func voiceFramesRoundTrip() throws {

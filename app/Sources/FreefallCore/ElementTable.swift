@@ -113,18 +113,21 @@ public enum ScreenTableFilter {
         }
     }
 
-    /// The process of an open menu bar panel, or nil: the frontmost of
-    /// `windows` (front to back) that can cover an element (`covers`), or
-    /// that sits on the menu bar's or status items' level (24, 25) and is
-    /// taller than the menu bar (a panel a status item opens may share its
-    /// level; the bar and its items never are that tall), whose top edge
-    /// lies within `menuBarHeight` + 8 points of the top of the display it
-    /// is on (`displays`), at most `menuBarPanelMaxWidth` wide, owned by a
-    /// process that is neither `front` nor `own`, and that is Control
-    /// Center or SystemUIServer (`menuBarPanelOwners`) or an accessory app.
-    /// Notification Center keeps its own handling (`overlayAgents`).
-    public static func menuBarPanel(_ windows: [PanelWindow], displays: [CGRect], menuBarHeight: CGFloat,
-                                    front: Int32?, own: Int32) -> Int32? {
+    /// The processes of open menu bar panel candidates, front to back and
+    /// distinct: each of `windows` (front to back) that can cover an element
+    /// (`covers`), or that sits on the menu bar's or status items' level
+    /// (24, 25) and is taller than the menu bar (a panel a status item opens
+    /// may share its level; the bar and its items never are that tall), whose
+    /// top edge lies within `menuBarHeight` + 8 points of the top of the
+    /// display it is on (`displays`), at most `menuBarPanelMaxWidth` wide,
+    /// owned by a process that is neither `front` nor `own`, and that is
+    /// Control Center or SystemUIServer (`menuBarPanelOwners`) or an
+    /// accessory app. Notification Center keeps its own handling
+    /// (`overlayAgents`).
+    public static func menuBarPanels(_ windows: [PanelWindow], displays: [CGRect], menuBarHeight: CGFloat,
+                                     front: Int32?, own: Int32) -> [Int32] {
+        var out: [Int32] = []
+        var seen: Set<Int32> = []
         for w in windows {
             let barLevelPanel = (w.layer == 24 || w.layer == 25) && w.alpha > 0 && w.rect.height > menuBarHeight + 8
             guard covers(layer: w.layer, alpha: w.alpha) || barLevelPanel, w.pid != own, w.pid != front,
@@ -133,9 +136,17 @@ public enum ScreenTableFilter {
             guard w.accessory || w.bundle.map(menuBarPanelOwners.contains) == true else { continue }
             guard let display = displays.first(where: { $0.contains(CGPoint(x: w.rect.midX, y: w.rect.minY + 1)) })
             else { continue }
-            if w.rect.minY - display.minY <= menuBarHeight + 8 { return w.pid }
+            if w.rect.minY - display.minY <= menuBarHeight + 8, seen.insert(w.pid).inserted {
+                out.append(w.pid)
+            }
         }
-        return nil
+        return out
+    }
+
+    /// The frontmost matching menu bar panel candidate (`menuBarPanels`), or nil.
+    public static func menuBarPanel(_ windows: [PanelWindow], displays: [CGRect], menuBarHeight: CGFloat,
+                                    front: Int32?, own: Int32) -> Int32? {
+        menuBarPanels(windows, displays: displays, menuBarHeight: menuBarHeight, front: front, own: own).first
     }
 
     /// What `w` covers. Any window: itself. A window of an overlay agent

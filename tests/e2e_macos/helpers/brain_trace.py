@@ -153,11 +153,17 @@ def _verdict(stage, gate, cmd, v, extra=None):
         return
     st = getattr(s, "state", {}) or {}
     extra = {**_typed(cmd), **(extra or {})}
+    command = getattr(cmd, "as_written", str(cmd))
+    if getattr(cmd, "verb", None) == "done":
+        # A completion can quote a risky button. Keep its full text for
+        # inspection, separate from the command used for target matching.
+        extra["as_written"] = command
+        command = "done"
     _event(
         s,
         "trace_verdict",
         stage=stage,
-        command=getattr(cmd, "as_written", str(cmd)),
+        command=command,
         verb=getattr(cmd, "verb", None),
         action=getattr(v, "action", None),
         reason=getattr(v, "reason", None),

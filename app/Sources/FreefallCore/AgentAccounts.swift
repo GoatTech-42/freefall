@@ -291,6 +291,7 @@ public enum AgentAccounts {
 
     /// The cards under "Signed in on this Mac", in a fixed order.
     public static func signedIn(_ found: [AgentCLI: AgentAccount]) -> [AgentCLI] {
-        AgentCLI.allCases.filter { found[$0]?.signedIn == true }
+        // A subscription sign-in cannot authorize the API used by this app.
+        AgentCLI.allCases.filter { $0 != .claude && found[$0]?.signedIn == true }
     }
 }

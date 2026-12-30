@@ -81,6 +81,23 @@ private final class FocusFixtureApp: NSRunningApplication, @unchecked Sendable {
         return (f, r.count)
     }
 
+    @Test func onlyAStandardWindowWithoutADefaultButtonQualifies() {
+        let window: [CFTypeRef?] = ["AXWindow" as NSString, "AXStandardWindow" as NSString, kCFBooleanFalse, nil]
+        let ok = Array(repeating: false, count: 4)
+        #expect(ClientSession.standardNoDefault((window, ok)))
+        for i in window.indices {
+            var failed = ok
+            failed[i] = true
+            #expect(!ClientSession.standardNoDefault((window, failed)))
+        }
+        for (i, value) in [0: "AXSheet" as CFTypeRef, 1: "AXDialog" as CFTypeRef, 2: kCFBooleanTrue as CFTypeRef,
+                           3: "button" as CFTypeRef] {
+            var other = window
+            other[i] = value
+            #expect(!ClientSession.standardNoDefault((other, ok)))
+        }
+    }
+
     @MainActor @Test func aFocusReadAfterTheCommandIsSent() async throws {
         let (f, reads) = try await ask()
         let focus = try #require(f)

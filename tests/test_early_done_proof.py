@@ -102,6 +102,32 @@ def test_a_count_is_judged_from_where_it_started():
     assert dp.count_mismatch("add 2 mugs", rows("Count: 6"), before=None) is None
 
 
+@pytest.mark.parametrize("mugs_first", [True, False])
+@pytest.mark.parametrize("end, refused", [(3, False), (5, True), (1, False)])
+def test_every_row_of_a_count_label_is_judged_not_only_the_first(mugs_first, end, refused):
+    # #3623: a cart with one blue mug and a tea strainer, both "Qty: 1". After
+    # "add two blue mugs" the mugs row reads 5; with the unchanged strainer
+    # row first, only its Qty was compared and the done passed.
+    def cart(q):
+        mugs = dict(role="AXStaticText", value=f"Blue mugs | Qty: {q}")
+        tea = dict(role="AXStaticText", value="Tea strainer | Qty: 1")
+        return [mugs, tea] if mugs_first else [tea, mugs]
+
+    why = dp.count_mismatch("add two blue mugs to the cart", cart(end), before=cart(1))
+    assert (why is not None) == refused, why
+    if refused:
+        assert "Qty: 5" in why
+
+
+def test_a_new_count_row_beside_an_unchanged_one_is_judged_from_zero():
+    before = [dict(role="AXStaticText", value="Tea strainer | Qty: 1")]
+    row = lambda q: [before[0], dict(role="AXStaticText", value=f"Blue mugs | Qty: {q}")]  # noqa: E731
+    assert dp.count_mismatch("add 2 blue mugs", row(2), before) is None
+    assert dp.count_mismatch("add 2 blue mugs", row(4), before) is not None
+    # The label had this row before: "Qty: 1" to "Qty: 2" did not add 2.
+    assert dp.count_mismatch("add 2 blue mugs", [dict(role="AXStaticText", value="Qty: 2")], before) is not None
+
+
 def test_a_task_with_no_number_or_two_numbers_ignores_counts():
     rows = [dict(role="AXStaticText", value="Count: 6")]
     assert dp.count_mismatch("add a blue mug to the cart", rows, []) is None

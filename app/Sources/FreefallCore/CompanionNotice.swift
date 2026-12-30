@@ -43,6 +43,8 @@ public struct CompanionNotice: Equatable, Sendable {
         let lower = msg.lowercased()
         let short: String
         switch code {
+        case "missing_key":
+            short = "Add an API key in Settings > Models"
         case "timeout":
             short = "Took too long, so I stopped"
         case "stuck":

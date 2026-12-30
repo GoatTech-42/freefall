@@ -122,6 +122,19 @@ private func freshState(suite: String = "ai.freefall.app.first-model-tests") -> 
     #expect(!s.consent.covers(openRouter), "OpenRouter was never shown to this user")
 }
 
+/// That screen did not name a brain on another computer either: it is asked about.
+@MainActor @Test func legacyConsentDoesNotCoverABrainOnAnotherComputer() {
+    KeychainStore.service = "ai.freefall.first-model-tests"
+    let suite = "ai.freefall.app.first-model-legacy-remote"
+    let store = UserDefaults(suiteName: suite)!
+    store.removePersistentDomain(forName: suite)
+    store.set(true, forKey: "disclosureAccepted")
+    store.set("wss://gpu-box.lan:8765/v1/session", forKey: "brainURL")
+    let s = AppState(store: store)
+    #expect(s.consent.covers(["OpenAI"]))
+    #expect(s.shownRecipients.contains("the brain at gpu-box.lan") && !s.disclosureAccepted)
+}
+
 /// A model the user typed is their choice: the next launch's pick keeps it.
 @MainActor @Test func aTypedModelIsNeverReplacedByThePick() {
     let (s, store) = freshState()

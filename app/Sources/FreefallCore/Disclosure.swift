@@ -151,11 +151,13 @@ public enum Disclosure {
     /// `screenSpecs`: the planner and safety check among `brainSpecs`, the
     /// jobs that get the screen; a server of theirs counts as this Mac only
     /// when the brain also reported `screenLocal` true (`screenRecipient`).
+    /// `brainURL`: where the brain itself runs, named with `brainRecipient`.
     public static func recipients(provider: String, model: String? = nil, liveProvider: String?, openAIKey: Bool,
                                   localBaseURL: String? = nil, voiceLocal: Bool = false,
                                   decider: String? = nil,
                                   brainSpecs: [String] = [], baseURL: (String) -> String? = { _ in nil },
-                                  screenSpecs: [String] = [], screenLocal: Bool? = nil) -> [String] {
+                                  screenSpecs: [String] = [], screenLocal: Bool? = nil,
+                                  brainURL: URL? = nil) -> [String] {
         var out: [String] = []
         func add(_ name: String?) { if let name, !out.contains(name) { out.append(name) } }
         add(plannerName(provider: provider, model: model))
@@ -170,7 +172,18 @@ public enum Disclosure {
         brainSpecs.flatMap { halves($0) }.forEach { add(recipient(spec: $0, baseURL: baseURL)) }
         // A split decider gets the screen in both halves: each is named, never "split".
         screenSpecs.flatMap { halves($0) }.forEach { add(screenRecipient(spec: $0, baseURL: baseURL, screenLocal: screenLocal)) }
+        add(brainRecipient(brainURL))
         return out
+    }
+
+    /// The brain itself, when its address (Settings > Brain) is not on this
+    /// Mac: the screen, voice and app text go to that computer before any
+    /// model sees them, even when the model runs there too. The same words as
+    /// the Windows and Linux clients (`brain_recipient`). nil for a loopback
+    /// address; pass nil for one the app refuses to connect to.
+    public static func brainRecipient(_ url: URL?) -> String? {
+        guard let host = url?.host, !host.isEmpty, BrainLaunch.hostKind(host) != .loopback else { return nil }
+        return "the brain at \(host)"
     }
 
     /// An Ollama cloud model (`gemma4:cloud`, `qwen3-vl:235b-cloud`): the

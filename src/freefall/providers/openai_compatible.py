@@ -6,6 +6,7 @@ from __future__ import annotations
 from typing import AsyncIterator, Sequence
 from urllib.parse import urlsplit
 
+from .planner_tools import commands, has_planner_tools
 from ..commands import model_space
 from ..config import _is_loopback
 from ..redact import redact_provider_text
@@ -34,6 +35,36 @@ def _image_url(frame: Frame, model: str) -> str:
     # on Google's own API; other models get the frame unchanged.
     mime, data = gemini_frame_image(frame, model)
     return f"data:{mime};base64,{data}"
+
+
+def stream_error_text(err: object, limit: int = 200) -> str:
+    """Scrubbed error text for a Chat Completions SSE `error` payload.
+
+    `message` may be missing, null or not a string (a number, an object);
+    fall back to `code` or `type`, then to the whole payload, and redact."""
+    if isinstance(err, dict):
+        raw = err.get("message")
+        if isinstance(raw, str) and raw.strip():
+            msg = raw
+        else:
+            label = next(
+                (
+                    text
+                    for k in ("code", "type")
+                    if (v := err.get(k)) is not None
+                    and not isinstance(v, (bool, dict, list))
+                    and (text := str(v).strip())
+                ),
+                "",
+            )
+            if raw is not None and not isinstance(raw, str):
+                detail = str(raw)
+                msg = f"{label} ({detail})" if label and label not in detail else detail
+            else:
+                msg = label or (raw if isinstance(raw, str) else str(err))
+    else:
+        msg = str(err)
+    return redact_provider_text(msg)[:limit]
 
 
 def build_payload(model: str, messages: list[Message], images: Sequence[Frame], max_tokens: int) -> dict:
@@ -114,21 +145,42 @@ class OpenAICompatibleProvider:
         if not self.base_url:
             raise ProviderError(f"no base URL for {self.vendor}")
         self.timing = StreamTiming()
+        payload = self.payload(messages, images, max_tokens)
+        name = arguments = ""
+        call_id = None
+        finished = False
+        planner = has_planner_tools(tools)
+        if tools:
+            payload["tools"] = [{"type": "function", "function": vars(t)} for t in tools]
+        if planner:
+            payload.update(tool_choice="required", parallel_tool_calls=False)
         async for ev in sse_json(
             f"{self.base_url}/chat/completions",
             headers=self.headers(),
-            payload=self.payload(messages, images, max_tokens),
+            payload=payload,
             timing=self.timing,
             base_url=self.base_url,
             model_spec=self.name,
         ):
             if "error" in ev:
-                err = ev["error"]
-                msg = err.get("message", "") if isinstance(err, dict) else str(err)
-                raise ProviderError(f"{self.vendor} error: {redact_provider_text(msg)[:200]}")
+                raise ProviderError(f"{self.vendor} error: {stream_error_text(ev['error'])}")
             for choice in ev.get("choices") or []:
                 text = (choice.get("delta") or {}).get("content")
-                if text:
+                if planner:
+                    for part in (choice.get("delta") or {}).get("tool_calls", []):
+                        if finished or choice.get("index", 0) != 0 or part.get("index", 0) != 0:
+                            raise ProviderError("Unexpected additional planner call")
+                        if part.get("id"):
+                            if call_id is not None and part["id"] != call_id:
+                                raise ProviderError("Unexpected additional planner call")
+                            call_id = part["id"]
+                        fn = part.get("function") or {}
+                        name += fn.get("name") or ""
+                        arguments += fn.get("arguments") or ""
+                        self.timing.mark_token()
+                    if choice.get("finish_reason"):
+                        finished = choice["finish_reason"] == "tool_calls"
+                elif text:
                     self.timing.mark_token()
                     yield text
                 if choice.get("finish_reason") == "length":
@@ -150,6 +202,8 @@ class OpenAICompatibleProvider:
                 if isinstance(cost, (int, float)) and not isinstance(cost, bool) and cost >= 0:
                     self.timing.cost_usd = float(cost)
         self.timing.mark_done()
+        if planner:
+            yield commands([(name, arguments)], finished and not self.timing.truncated)
 
 
 def is_ollama(vendor: str, base_url: str) -> bool:

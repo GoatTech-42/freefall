@@ -23,11 +23,48 @@ extension ClientSession {
         ) { [weak self] _ in
             DispatchQueue.main.async { self?.appActivated() }
         }
+        axWatcher.onEvent = { [weak self] event in
+            DispatchQueue.main.async { self?.handleAXWatcherEvent(event) }
+        }
+        syncAXWatcherTarget()
     }
 
     func stopWatchingActivations() {
         if let o = activationObserver { NSWorkspace.shared.notificationCenter.removeObserver(o) }
         activationObserver = nil
+        axWatcher.onEvent = nil
+        axWatcher.stop()
+        axRefreshWork?.cancel()
+        axRefreshWork = nil
+    }
+
+    /// Keep `axWatcher` attached to the single app Accessibility may read
+    /// (the bound/target app in Private mode, else the frontmost app).
+    func syncAXWatcherTarget() {
+        guard !closed else { return }
+        if privateUnbound {
+            axWatcher.watch(pid: nil)
+            return
+        }
+        let pid = appForAX(config.targetApp, capturer?.bound)?.processIdentifier
+        axWatcher.watch(pid: pid)
+    }
+
+    /// React to real-time `AXObserver` notifications on the watched app:
+    /// refresh focus immediately (debounced briefly, honoring sheet/window
+    /// opening grace) so `ax_focus` and `focusGuard` stay fresh without
+    /// waiting for the 500 ms state timer.
+    func handleAXWatcherEvent(_ event: AXUIEvent) {
+        guard mayTalk, !closed, !stopped, !privateUnbound, event.kind.isFocusOrWindowChange else { return }
+        axRefreshWork?.cancel()
+        let delay: TimeInterval = event.kind.isOpeningContainer ? 0.08 : 0.03
+        let item = DispatchWorkItem { [weak self] in
+            guard let self, self.mayTalk, !self.closed, !self.stopped else { return }
+            self.axRefreshWork = nil
+            self.reportFocusNow()
+        }
+        axRefreshWork = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
     }
 
     /// Main thread. `then` runs once the report went out or was skipped (tests).
@@ -35,6 +72,7 @@ extension ClientSession {
         // A click's report still waiting is dropped: this one names the app
         // the click brought forward.
         pointerReportTicket = nil
+        syncAXWatcherTarget()
         reportFocusNow(then: then)
     }
 
@@ -86,6 +124,10 @@ extension ClientSession {
 
     /// A forced report with focus read now in the app it reads, tagged with
     /// the last command it finished. Main thread.
+    /// When the initial focus read returns `nil` right after an action or
+    /// activation, waits boundedly (up to `focusNilRetryBudget`, default
+    /// 120 ms) using `axWatcher` for a real focus element before reporting
+    /// `nil` (fail-closed; never fabricates focus).
     func reportFocusNow(then: @escaping () -> Void = {}) {
         guard mayTalk else { then(); return }
         guard !privateUnbound, focusReadTrusted() else {
@@ -98,8 +140,27 @@ extension ClientSession {
         let after = lastRanCmd
         let bundle = app?.bundleIdentifier
         let read = readFocusNow, readContainer = readFocusContainer
+        let retryBudget = focusNilRetryBudget
+        let retryStep = focusNilRetryStep
+        let watcher = axWatcher
+        let pid = app?.processIdentifier
         focusWork.async { [weak self] in
-            let f = read(app)
+            var f = read(app)
+            if f == nil, retryBudget > 0, let pid, pid > 0 {
+                let deadline = ProcessInfo.processInfo.systemUptime + retryBudget
+                while f == nil {
+                    let remaining = deadline - ProcessInfo.processInfo.systemUptime
+                    guard remaining > 0 else { break }
+                    let seq = watcher.currentSequence
+                    let slice = min(remaining, retryStep)
+                    if watcher.watchedPID == pid {
+                        _ = watcher.waitForFocusChange(since: seq, timeout: slice)
+                    } else {
+                        Thread.sleep(forTimeInterval: slice)
+                    }
+                    f = read(app)
+                }
+            }
             let container = readContainer(app)
             DispatchQueue.main.async {
                 guard let self else { then(); return }

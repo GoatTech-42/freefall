@@ -56,7 +56,7 @@ import Testing
         #expect(found[.codex] == .apiKeyOnly)
         #expect(found[.claude] == .signedIn)
         #expect(found[.antigravity] == .signedIn)
-        #expect(AgentAccounts.signedIn(found) == [.claude, .antigravity])
+        #expect(AgentAccounts.signedIn(found) == [.antigravity])
     }
 
     @Test func aHangingCLITimesOutAndDoesNotHoldUpTheOthers() throws {

@@ -300,11 +300,17 @@ public enum BrainLaunch {
 
     /// What to run once before the Local model works: the exact `ollama pull`
     /// for the model that will be used (the default when the field is empty).
-    /// Freefall never downloads it, so the onboarding names the command.
+    /// Freefall never downloads it, so the onboarding names the command. A
+    /// cloud tag is not on this Mac, and the hint says where it runs.
     public static func localPullHint(model: String) -> String {
         let m = model.trimmingCharacters(in: .whitespacesAndNewlines)
         let local = provider(named: "Local")
         let name = m.isEmpty ? local.defaultModel : m
+        if Disclosure.isOllamaCloud(name) {
+            // A cloud tag: Ollama on this Mac passes the requests on to its own servers.
+            return "Ollama's cloud: \(name) runs on Ollama's servers, not on this Mac, so your screen goes there. "
+                + "Install Ollama and sign in to it, then run ollama pull \(name) once in Terminal."
+        }
         let size = name == local.defaultModel ? " (a 3.3 GB download)" : ""
         return "Ollama on this Mac. No key, no cloud. Install Ollama, then run ollama pull \(name) once in "
             + "Terminal\(size). Freefall never downloads it for you."

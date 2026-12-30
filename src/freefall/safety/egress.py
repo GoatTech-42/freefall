@@ -110,6 +110,8 @@ def screen_stays_local(cfg: Config) -> bool:
     It only reports: it changes nothing in `cfg` and no gate reads it."""
     try:
         planners = [s for s in configured("provider", cfg) if isinstance(s, str) and s.strip()]
+        if getattr(cfg, "escalate_model", ""):
+            planners.append(cfg.escalate_model)
         deciders = [s for s in configured("decider", cfg) if isinstance(s, str) and s.strip()]
         return (
             bool(planners)

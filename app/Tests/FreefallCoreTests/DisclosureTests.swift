@@ -528,6 +528,28 @@ import Testing
         #expect(consent.covers(both))
     }
 
+    /// The Windows and Linux clients name it with the same words and rule
+    /// (clients/core/src/disclosure.rs `brain_recipient`).
+    @Test func aBrainOnAnotherComputerIsNamed() {
+        func name(_ s: String) -> String? { Disclosure.brainRecipient(URL(string: s)) }
+        #expect(name("ws://gpu-box.local:8765/v1/session") == "the brain at gpu-box.local")
+        #expect(name("wss://brain.example.com/v1/session") == "the brain at brain.example.com")
+        #expect(name("ws://192.168.1.20:8765/v1/session") == "the brain at 192.168.1.20")
+        #expect(name("wss://brain.example.com/v1/session?token=abc") == "the brain at brain.example.com")
+        for local in [Freefall.defaultBrainURL, "ws://localhost:8765/v1/session", "ws://[::1]:8765/v1/session"] {
+            #expect(name(local) == nil, "\(local)")
+        }
+        #expect(Disclosure.brainRecipient(nil) == nil)
+
+        // With everything else local it is the only one named; with a company, it comes after it.
+        func r(_ provider: String, _ url: String) -> [String] {
+            Disclosure.recipients(provider: provider, liveProvider: nil, openAIKey: false, brainURL: URL(string: url))
+        }
+        #expect(r("Local", "wss://gpu-box.local:8765/v1/session") == ["the brain at gpu-box.local"])
+        #expect(r("Anthropic", "wss://gpu-box.local:8765/v1/session") == ["Anthropic", "the brain at gpu-box.local"])
+        #expect(r("Local", Freefall.defaultBrainURL).isEmpty)
+    }
+
     @Test func deciderSpecComesFromTheEnvironmentThenTheConfigFile() {
         let toml = """
             provider = "anthropic:claude-haiku-5-5"

@@ -1,6 +1,7 @@
 # Pull request quality: a pull request from outside shows its work (agent log,
-# demo video, before and after proof, impact, commands to reproduce) before it
-# is reviewed. The rules are in CONTRIBUTING.md, "What a PR needs"; the checks
+# unedited demo video, before and after proof, impact, commands to reproduce) before it
+# is reviewed. Maintainers watch the video. Automation checks the link.
+# The rules are in CONTRIBUTING.md, "What a PR needs"; the checks
 # are .github/scripts/pr_quality.py (tests/test_pr_quality.py).
 #
 # It runs on pull_request_target so its token can label, comment on and close

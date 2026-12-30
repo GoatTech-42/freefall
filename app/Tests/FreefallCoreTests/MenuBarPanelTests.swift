@@ -80,6 +80,18 @@ import Testing
         #expect(Self.panel(windows) == 60)
     }
 
+    @Test func panelCandidatesAreDistinctAndOrderedFrontToBack() {
+        let windows = [
+            Self.win(pid: 60, layer: 27, bundle: "com.example.accessory", accessory: true),
+            Self.win(pid: 60, layer: 25, bundle: "com.example.accessory", accessory: true),
+            Self.win(pid: 55, layer: 22),
+            Self.win(pid: 61, layer: 25, bundle: "com.example.other", accessory: true),
+            Self.win(pid: 55, layer: 22),
+        ]
+        #expect(ScreenTableFilter.menuBarPanels(windows, displays: [Self.display], menuBarHeight: 38,
+                                                front: Self.front, own: Self.own) == [60, 55, 61])
+    }
+
     @Test func aPanelOnASecondDisplayCountsFromThatDisplaysTop() {
         let second = CGRect(x: 1280, y: -200, width: 1440, height: 900)
         let w = Self.win(x: 2300, y: -170)

@@ -17,7 +17,7 @@ from .. import activity, draw
 from ..act.quartz import DryRunBackend
 from ..act.events import sync_held
 from ..act.executor import Executor, ExecResult, take_copied_text
-from ..brain import loop as loop_mod
+from ..brain import done_proof, done_state, loop as loop_mod
 from ..brain.loop import (
     NO_ACKNOWLEDGEMENT,
     QUESTION_TASK,
@@ -335,7 +335,12 @@ class MissingKey(ValueError):
         if os.environ.get("FREEFALL_APP_KEYS") is not None:
             # Freefall.app started this brain (cli.APP_KEYS_ENV) and strips
             # inherited keys from it: a variable would never reach it.
-            super().__init__(f"No key for {name}. Paste it in Settings > Models.")
+            if vendor == "anthropic":
+                super().__init__(
+                    f"No key for {name}. Settings > Models. A Claude subscription does not include API access."
+                )
+            else:
+                super().__init__(f"No key for {name}. Paste it in Settings > Models.")
         elif platform == "windows":
             # The Windows client has no settings screen. The brain keeps the
             # user's environment, and setx keeps the key for every later start.
@@ -518,6 +523,8 @@ class WireSink(Executor):
                 # The line took the gate's fast path: no click or keys at the
                 # element's centre if AX focus fails (ax_focus_failed).
                 item["ax_only"] = True
+        if cmd.verb == "menu" and cmd.args.get("local_menu"):
+            item["local_menu"] = True
         if cmd.args.get("confirmed"):
             # The user said yes to this line: the client types into a
             # password field only then.
@@ -1471,6 +1478,9 @@ class SessionBrain(Brain):
         self.controls_partial = bool(getattr(s, "ax_partial", False))
         return elements
 
+    def supports_ocr_named(self) -> bool:
+        return "ax.ocr" in getattr(self.executor.s, "capabilities", ())
+
     async def find_named_controls(self, name: str, frame):
         """Full-tree named lookup past the 150-row table cap (`ax.query` with
         `name`). Returns an ElementTable backed by the client's registered
@@ -1647,6 +1657,12 @@ class SessionBrain(Brain):
             return None
         return el
 
+    def _focus_after_last_command(self) -> bool:
+        s = self.executor.s
+        sent = getattr(s, "sent_cmd_id", None)
+        focus = s.state.get("ax_focus")
+        return sent is not None and isinstance(focus, dict) and focus.get("after_cmd") == sent
+
     def _focus_report_pending(self) -> bool:
         """True when the client reports `ax_focus`, the last sent command moved
         focus, and the latest `ax_focus` report still predates that command."""
@@ -1730,6 +1746,9 @@ class SessionBrain(Brain):
     def _report_element(self) -> dict | None:
         f = self.executor.s.state.get("ax_focus")
         return _report_element(f) if isinstance(f, dict) else None
+
+    def _focus_read_elsewhere(self) -> bool:
+        return self._read_in_another_app()
 
     def focus_due(self) -> bool:
         """A focus report is on its way and none counts yet: the client
@@ -1830,6 +1849,8 @@ class SessionBrain(Brain):
         if why:
             return None
         el = _report_element(f)
+        if f.get("standard_no_default") is True:
+            el["standard_no_default"] = True
         if f.get("secure") is True:
             el["role"] = "AXSecureTextField"
         # As the client read it, for its check right before the key goes out
@@ -2428,10 +2449,18 @@ class SessionBrain(Brain):
             and not question_task(task)
             and not demo_planner(sink.provider)
         )
+        # A new brain owns each follow-up. Record the dependency before
+        # awaiting the planner, so cancellation cannot erase an unfinished save.
+        session = sink.s if isinstance(sink, WireSink) and not self.cfg.dry_run and not self.cfg.guide else None
+        if session is not None:
+            self.unfinished_revision = done_state.revision_dependency(session.revision_pending, task)
+            session.revision_pending = self.unfinished_revision or done_proof.revision_task(task)
         if quiet:
             sink.quiet, sink.held_says = True, []
         try:
             result = await super().run(task, **kw)
+            if session is not None and result.status == "done" and session.planning is self:
+                session.revision_pending = False
         finally:
             if quiet:
                 sink.quiet = False

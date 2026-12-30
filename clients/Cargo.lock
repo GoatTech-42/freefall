@@ -770,7 +770,7 @@ checksum = "3e44f110d1777dc6559a51e7d45083945ded4f1bf3305494350f693b6d20b9c8"
 
 [[package]]
 name = "freefall-app-core"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "cpal",
  "freefall-client-core",
@@ -787,7 +787,7 @@ dependencies = [
 
 [[package]]
 name = "freefall-client-core"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "freefall-lines",
  "freefall-protocol",
@@ -799,7 +799,7 @@ dependencies = [
 
 [[package]]
 name = "freefall-gate"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "fancy-regex",
  "freefall-lines",
@@ -811,7 +811,7 @@ dependencies = [
 
 [[package]]
 name = "freefall-lines"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "freefall-pycompat",
  "serde_json",
@@ -819,7 +819,7 @@ dependencies = [
 
 [[package]]
 name = "freefall-linux"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "freefall-client-core",
  "jpeg-encoder",
@@ -832,7 +832,7 @@ dependencies = [
 
 [[package]]
 name = "freefall-protocol"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -840,14 +840,14 @@ dependencies = [
 
 [[package]]
 name = "freefall-pycompat"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "fancy-regex",
 ]
 
 [[package]]
 name = "freefall-windows"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "freefall-client-core",
  "serde_json",

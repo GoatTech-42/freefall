@@ -9,6 +9,7 @@ recognized never asks for it.
 """
 
 import asyncio
+from dataclasses import replace
 
 import pytest
 from test_ptt_overlay_fits import VOICED, _listen, _Raises, _Says
@@ -31,7 +32,7 @@ def _route(monkeypatch, configured, local=None, downloaded="parakeet:v3"):
         return local if spec == downloaded else configured
 
     monkeypatch.setattr(session_mod, "make_stt", make)
-    monkeypatch.setattr(local_speech, "downloaded", lambda exclude="": downloaded if downloaded != exclude else None)
+    monkeypatch.setattr(local_speech, "problem", lambda spec: None if spec == downloaded else "missing")
     return asked
 
 
@@ -50,8 +51,10 @@ def _started(monkeypatch, cfg):
 
         s.emit = emit
         s.start = start
-        await s.listen(VOICED)
-        await s.close()
+        try:
+            await s.listen(VOICED)
+        finally:
+            await s.close()
         return events
 
     return said, asyncio.run(run())
@@ -71,6 +74,93 @@ def test_a_downloaded_model_on_this_computer_answers_when_the_configured_one_can
     said, events = _started(monkeypatch, Config(stt="openai:gpt-4o-mini-transcribe"))
     assert said == ["open safari"] and events == []
     assert asked == ["openai:gpt-4o-mini-transcribe", "parakeet:v3"]
+
+
+@pytest.fixture
+def fallback_models(monkeypatch, tmp_path):
+    """Two installed models, with real selection and caching but no weights or server."""
+    loaded, received = [], []
+    broken = {"parakeet:v3"}
+
+    class Model:
+        def __init__(self, spec):
+            loaded.append(spec)
+            if spec in broken:
+                raise RuntimeError("private loader path")
+            self.spec = spec
+
+        def transcribe(self, pcm, rate, language_hint):
+            received.append((self.spec, pcm == VOICED, rate, language_hint))
+            return "open calendar"
+
+    monkeypatch.setattr(Config, "api_key", lambda *_: None)
+    monkeypatch.setenv("FREEFALL_MODELS_DIR", str(tmp_path))
+    monkeypatch.setattr(local_speech, "python_supported", lambda: True)
+    monkeypatch.setattr(local_speech, "runtime_available", lambda: True)
+    for spec in ("parakeet:v3", "whisper:small"):
+        model = replace(local_speech.MODELS[spec], files={"sample": ("sample", 2, "")})
+        monkeypatch.setitem(local_speech.MODELS, spec, model)
+        folder = local_speech.model_dir(spec)
+        folder.mkdir(parents=True)
+        (folder / "sample").write_bytes(b"ok")
+    monkeypatch.setattr(local_speech, "_model", None)
+    monkeypatch.setattr(local_speech, "_isolate", False)
+    monkeypatch.setattr(local_speech, "Model", Model)
+    return loaded, received, broken
+
+
+def test_automatic_fallback_skips_a_model_that_cannot_start(monkeypatch, fallback_models, capsys):
+    loaded, received, _ = fallback_models
+    said, events = _started(monkeypatch, Config(stt_language="fr-CA"))
+    assert loaded == ["parakeet:v3", "whisper:small"]
+    assert received == [("whisper:small", True, 24000, "fr")]
+    assert said == ["open calendar"] and not events
+    assert "private loader path" not in capsys.readouterr().err
+
+
+def test_failed_local_loads_leave_the_configured_error_and_client_fallback(monkeypatch, fallback_models, capsys):
+    loaded, received, broken = fallback_models
+    broken.add("whisper:small")
+    err, detail = _listen(Config(), monkeypatch)
+    assert loaded == ["parakeet:v3", "whisper:small"] and not received
+    assert "OpenAI" in err["message"] and err["speech_fallback"] is True
+    log = capsys.readouterr().err
+    assert all(name in log for name in loaded)
+    assert "private loader path" not in log + detail + err["message"]
+
+
+def test_no_next_model_after_a_fallback_has_received_audio(monkeypatch, fallback_models):
+    loaded, received, broken = fallback_models
+    broken.clear()
+
+    def failed(model, pcm, rate, language_hint):
+        received.append(model.spec)
+        raise RuntimeError("recognition failed")
+
+    monkeypatch.setattr(local_speech.Model, "transcribe", failed)
+    err, _ = _listen(Config(), monkeypatch)
+    assert err["speech_fallback"] is True
+    assert loaded == received == ["parakeet:v3"]
+
+
+def test_explicit_speech_setting_keeps_the_single_fallback_attempt(monkeypatch, fallback_models):
+    loaded, received, _ = fallback_models
+    err, _ = _listen(Config(named=frozenset({"stt"})), monkeypatch)
+    assert err["speech_fallback"] is True
+    assert loaded == ["parakeet:v3"] and not received
+
+
+def test_stopping_during_local_startup_does_not_try_another_model(monkeypatch, fallback_models):
+    loaded, received, _ = fallback_models
+
+    async def cancel(stt):
+        loaded.append(stt.name)
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(local_speech.LocalTranscription, "warm", cancel)
+    with pytest.raises(asyncio.CancelledError):
+        _started(monkeypatch, Config())
+    assert loaded == ["parakeet:v3"] and not received
 
 
 def test_the_configured_speech_comes_first(monkeypatch):
@@ -142,6 +232,60 @@ def test_downloaded_picks_a_ready_model_other_than_the_configured_one(monkeypatc
     assert local_speech.downloaded(exclude="canary:180m-flash") == "whisper:small"
     monkeypatch.setattr(local_speech, "problem", lambda spec: "not downloaded")
     assert local_speech.downloaded() is None
+
+
+def _token_files(tables):
+    for spec, tokens in tables.items():
+        folder = local_speech.model_dir(spec)
+        folder.mkdir(parents=True)
+        (folder / "added_tokens.json").write_text(tokens, encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    "hint,expected",
+    [
+        ("zh-CN", "whisper:small"),
+        ("ja_JP", "whisper:small"),
+        ("fr-CA", "canary:180m-flash"),
+        ("yue", "whisper:turbo"),
+        ("auto", "canary:180m-flash"),
+        ("zz", "canary:180m-flash"),
+    ],
+)
+def test_the_spoken_language_reaches_a_local_fallback_that_knows_it(monkeypatch, tmp_path, hint, expected):
+    monkeypatch.setenv("FREEFALL_MODELS_DIR", str(tmp_path))
+    ready = {"canary:180m-flash", "whisper:small", "whisper:turbo"}
+    monkeypatch.setattr(local_speech, "problem", lambda spec: None if spec in ready else "missing")
+    _token_files(
+        {
+            "whisper:small": '{"<|zh|>":1,"<|ja|>":2,"<|fr|>":3}',
+            "whisper:turbo": '{"<|zh|>":1,"<|ja|>":2,"<|yue|>":3}',
+        }
+    )
+    given = []
+
+    def recognize(spec, pcm, rate=16000, language_hint=""):
+        if pcm is None:  # a warm-up load, not the recording
+            return ""
+        given.append(spec)
+        return "open safari"
+
+    monkeypatch.setattr(local_speech, "_run", recognize)
+    said, events = _started(monkeypatch, Config(stt="off", stt_language=hint))
+    assert given == [expected]
+    assert said == ["open safari"] and events == []
+
+
+def test_models_that_detect_the_language_keep_their_place_only_for_languages_they_know(monkeypatch, tmp_path):
+    monkeypatch.setenv("FREEFALL_MODELS_DIR", str(tmp_path))
+    monkeypatch.setattr(local_speech, "problem", lambda spec: None)
+    _token_files({"whisper:small": '{"<|zh|>":1,"<|de|>":2}', "whisper:turbo": "[1, 2"})
+    assert local_speech.downloaded(language_hint="de") == "parakeet:v3"
+    assert local_speech.downloaded(language_hint="zh") == "whisper:small"
+    assert local_speech.downloaded(language_hint="invalid language") == "parakeet:v3"
+    # A missing or broken token file is no match, never an error that would
+    # replace the configured speech's own.
+    assert local_speech.downloaded(exclude="whisper:small", language_hint="zh") == "parakeet:v3"
 
 
 def test_the_app_side_contract_is_in_the_protocol_doc():

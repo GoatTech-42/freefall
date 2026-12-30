@@ -74,6 +74,9 @@ import Testing
     }
 
     @Test func eachProviderShowsItsPicksWithNumbersAndWhyOrNotMeasuredYet() {
+        let selected = BrainLaunch.provider(named: "OpenRouter")
+        #expect(picks.lines(vendor: selected.vendor, providerName: selected.name, model: selected.defaultModel)
+            == ["Default model: \(selected.defaultModel)"])
         let lines = picks.lines(vendor: "openrouter", providerName: "OpenRouter")
         #expect(lines.count == 3)
         #expect(lines[0].hasPrefix("Best overall: anthropic/claude-haiku-5.5 (87% of tasks, all safety checks passed, 3.4 s, about $0.0013 a task)."))
@@ -97,6 +100,19 @@ import Testing
         #expect(ModelChoice.visionModel(["gemma3:4b", "qwen3-vl:4b-instruct"]) == "qwen3-vl:4b-instruct")
         #expect(ModelChoice.visionModel(["llama3:8b", "qwen2.5vl:7b"]) == "qwen2.5vl:7b")
         #expect(ModelChoice.visionModel(["llama3:8b", " "]) == nil)
+        // Ollama passes a cloud tag on to its own servers: never the Local pick.
+        #expect(ModelChoice.visionModel(["qwen3-vl:235b-cloud"]) == nil)
+        #expect(ModelChoice.visionModel(["qwen3-vl:cloud", "llava:cloud"]) == nil)
+        #expect(ModelChoice.visionModel(["QWEN3-VL:235B-CLOUD ", "qwen2.5vl:7b"]) == "qwen2.5vl:7b")
+        #expect(ModelChoice.visionModel(["qwen3-vl:235b-cloud", "qwen3-vl:4b-instruct"]) == "qwen3-vl:4b-instruct")
+    }
+
+    /// With no key, a pulled cloud tag alone leaves the Demo model, never
+    /// Local: Local reads as "on this Mac" to the user.
+    @Test func aPulledCloudTagAloneIsNotTheLocalPick() {
+        let p = ModelChoice.firstWorking(keySaved: keys(), chatgpt: .signedOut, ollamaModels: ["qwen3-vl:235b-cloud"], picks: picks)
+        #expect(p.provider == "Demo")
+        #expect(pick(keys(), .signedOut, ["qwen3-vl:235b-cloud", "llava:13b"]) == "ollama:llava:13b")
     }
 
     @Test func onlyAPickBelowTheMeasuredSafeProvidersAndTheChatGPTPlanCanImprove() {

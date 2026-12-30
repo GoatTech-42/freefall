@@ -77,6 +77,8 @@ def gate_profile_notice(cfg) -> str | None:
 
 
 FREEFALL_ENVS = {
+    "FREEFALL_ESCALATE_MODEL": "escalate_model",
+    "FREEFALL_PLANNER_TOOLS": "planner_tools",
     "FREEFALL_POINTER": "pointer",
     "FREEFALL_DEXTER_URL": "dexter_url",
     "FREEFALL_POINTER_GUARD_BOX": "pointer_guard_box",
@@ -208,6 +210,8 @@ _CWD_CONFIG_REFUSED = frozenset(
         # Where the screen and the voice go: a cloned repo must not pick
         # another company than the one the user chose.
         "provider",
+        "escalate_model",
+        "planner_tools",
         "stt",
         "stt_early",
         # Live mode streams screen frames and the microphone to live_provider,
@@ -346,6 +350,8 @@ DRIVE_MAX_TURNS = 10
 
 @dataclass
 class Config:
+    escalate_model: str = ""
+    planner_tools: str = "off"
     provider: str = "openrouter:openai/gpt-6.1-terra"  # default v0.4.0 planner (first_model.default_spec)
     decider: str = "openai:gpt-6-luna"
     dry_run: bool = True
@@ -990,6 +996,16 @@ def load_config(
         raise ConfigError(
             f"ring_size must be between 1 and {sys.maxsize} (check FREEFALL_RING_SIZE or the config file)"
         )
+    if cfg.planner_tools not in ("auto", "on", "off"):
+        raise ConfigError("planner_tools must be auto, on or off")
+    cfg.escalate_model = cfg.escalate_model.strip()
+    if cfg.escalate_model:
+        from .providers import spec_problem
+
+        if problem := spec_problem(cfg.escalate_model):
+            raise ConfigError(problem)
+        if split_spec(cfg.escalate_model)[0] == "fake":
+            raise ConfigError("A scripted planner cannot handle escalation")
     if cfg.max_turns < 0:
         raise ConfigError(
             "max_turns must be 0 (the mode's default) or more "

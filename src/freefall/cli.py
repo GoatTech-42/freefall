@@ -92,6 +92,8 @@ def _apply_key_envs(cfg: Config, pairs: list[str] | None) -> None:
 def _config_from_args(args) -> Config:
     overrides = {
         "provider": getattr(args, "provider", None),
+        "escalate_model": getattr(args, "escalate_model", None),
+        "planner_tools": getattr(args, "planner_tools", None),
         "decider": getattr(args, "decider", None),
         "max_turns": getattr(args, "max_turns", None),
         "fps": getattr(args, "fps", None),
@@ -1224,6 +1226,7 @@ async def _run_async(args, cfg: Config) -> int:
         # does count (carry_sends in run_one below).
         return Brain(
             provider=provider,
+            escalation_provider=get_provider(cfg.escalate_model, cfg) if cfg.escalate_model else None,
             decider=decider,
             ring=ring,
             executor=executor,
@@ -1239,6 +1242,7 @@ async def _run_async(args, cfg: Config) -> int:
             # app first (issue #236). Live only: dry-run never asks.
             front_app=make_front_app() if live else None,
             config=BrainConfig(
+                planner_tools=cfg.planner_tools,
                 max_turns=cfg.turns_for("drive" if live else "dry-run"),
                 max_seconds=cfg.max_seconds,
                 max_tokens=cfg.max_tokens,
@@ -1859,9 +1863,16 @@ def build_parser() -> argparse.ArgumentParser:
         )
         sp.add_argument("--capture-backend", default="auto", choices=["auto", "sck", "mss"])
 
+    def planner_options(sp):
+        sp.add_argument(
+            "--escalate-model", help="Optional vendor:model for stuck turns (up to three in a row, five per task)"
+        )
+        sp.add_argument("--planner-tools", choices=("auto", "on", "off"), help="Native planner calls (default off)")
+        sp.add_argument("--provider", "--model", help="vendor:model, e.g. openrouter:openai/gpt-6.1-terra")
+
     r = sub.add_parser("run", help="run the agent loop")
     common(r)
-    r.add_argument("--provider", help="vendor:model, e.g. openrouter:openai/gpt-6.1-terra")
+    planner_options(r)
     r.add_argument(
         "--decider",
         help="local | openai:gpt-6-luna | gemini-decision[:gemini-decision-2] | structured:<provider> | jev | nemotron",
@@ -1969,7 +1980,8 @@ def build_parser() -> argparse.ArgumentParser:
         "not send the token yet, so reach a remote brain through an SSH tunnel to its loopback port",
     )
     serve.add_argument("--port", type=int, default=8765)
-    for key in ("provider", "decider", "stt", "config"):
+    planner_options(serve)
+    for key in ("decider", "stt", "config"):
         serve.add_argument("--" + key)
     serve.add_argument(
         "--app-provider",

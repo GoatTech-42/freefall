@@ -20,8 +20,29 @@ use crate::keys::{is_modifier, normalize_key, parse_combo};
 use crate::links::link_error;
 
 pub const VERBS: &[&str] = &[
-    "move", "click", "double", "drag", "scroll", "type", "press", "hold", "release", "wait", "inspect", "say", "done",
-    "task", "note", "point", "focus", "open", "ink", "copy",
+    "move",
+    "click",
+    "double",
+    "drag",
+    "scroll",
+    "type",
+    "press",
+    "hold",
+    "release",
+    "wait",
+    "wait_for",
+    "wait_gone",
+    "inspect",
+    "say",
+    "done",
+    "task",
+    "note",
+    "point",
+    "focus",
+    "open",
+    "menu",
+    "ink",
+    "copy",
 ];
 pub const VERB_ALIASES: &[(&str, &str)] = &[
     ("doubleclick", "double"),
@@ -41,8 +62,10 @@ pub const VERB_ALIASES: &[(&str, &str)] = &[
 pub const ELEMENT_VERBS: &[&str] = &["el_press", "el_type", "el_focus"];
 pub const POINTER: &[&str] = &["move", "click", "double", "drag", "scroll", "inspect"];
 pub const RECT_VERBS: &[&str] = &["inspect", "highlight", "copy"];
-pub const STRING_VERBS: &[&str] = &["type", "say", "done", "note", "point", "open"];
+pub const STRING_VERBS: &[&str] = &["type", "say", "done", "note", "point", "open", "menu"];
 pub const MAX_WAIT_MS: i64 = 10_000;
+pub const MAX_SEMANTIC_WAIT_MS: i64 = 5_000;
+pub const MAX_WAIT_TEXT_CHARS: usize = 120;
 pub const MIN_COPY_PX: i64 = 8;
 pub const MAX_TYPE_CHARS: usize = 2_000;
 pub const MAX_POINT_CHARS: usize = 200;
@@ -937,7 +960,7 @@ pub fn parse_line_in(
             let tail = after_quote(&rest);
             if !tail.is_empty() {
                 let words: Vec<&str> = text::split(&tail);
-                if verb == "type" || verb == "open" || trailing_command(&words) {
+                if verb == "type" || verb == "open" || verb == "menu" || trailing_command(&words) {
                     return bad(format!(
                         "{verb} takes one quoted text and nothing after it: send one command per line"
                     ));
@@ -955,6 +978,17 @@ pub fn parse_line_in(
             return bad(format!(
                 "point needs one short instruction (1-{MAX_POINT_CHARS} printable chars)"
             ));
+        }
+        if verb == "menu" {
+            let parts: Vec<_> = t.split('>').collect();
+            if !is_quoted
+                || !is_printable(&t)
+                || len(&t) > 200
+                || !(2..=3).contains(&parts.len())
+                || parts.iter().any(|p| strip(p).is_empty())
+            {
+                return bad("menu needs a quoted path of 2 or 3 titles (up to 200 printable chars)".to_string());
+            }
         }
         if verb == "open" {
             if !(!strip(&t).is_empty() && len(&t) <= MAX_OPEN_CHARS && is_printable(&t)) {
@@ -1142,6 +1176,53 @@ pub fn parse_line_in(
                 return bad("wait takes MS and nothing after it: send one command per line".into());
             }
             cmd("wait", args! {"ms" => v[0]})
+        }
+        "wait_for" | "wait_gone" => {
+            let chars: Vec<char> = rest.chars().collect();
+            if chars.is_empty() || (chars[0] != '"' && chars[0] != '\'') {
+                return if first_upper(&verb_word) {
+                    None
+                } else {
+                    bad(format!("{verb} needs quoted text: {verb} \"text\" [MS]"))
+                };
+            }
+            if unterminated_quote(&rest) {
+                return bad("unterminated quoted string".into());
+            }
+            let Some(end) = quote_end(&chars) else {
+                return bad("unterminated quoted string".into());
+            };
+            let quoted_part: String = chars[..=end].iter().collect();
+            let text_val = strip(&unquote(&quoted_part)).to_string();
+            if text_val.is_empty() || len(&text_val) > MAX_WAIT_TEXT_CHARS || !is_printable(&text_val) {
+                return bad(format!("{verb} needs 1-{MAX_WAIT_TEXT_CHARS} printable chars"));
+            }
+            let tail_raw: String = chars[end + 1..].iter().collect();
+            let tail = strip(&tail_raw);
+            let mut ms = MAX_SEMANTIC_WAIT_MS;
+            if !tail.is_empty() {
+                let tail_tokens: Vec<&str> = r.sep.split(tail).into_iter().filter(|t| !t.is_empty()).collect();
+                if trailing_command(&tail_tokens) {
+                    return bad(format!(
+                        "{verb} takes \"text\" [MS] and nothing after it: send one command per line"
+                    ));
+                }
+                let Some(v) = nums(&tail_tokens, 1) else {
+                    return bad(format!(
+                        "{verb} takes quoted text and optional MS (0-{MAX_SEMANTIC_WAIT_MS})"
+                    ));
+                };
+                if tail_tokens.len() != 1 {
+                    return bad(format!(
+                        "{verb} takes quoted text and optional MS (0-{MAX_SEMANTIC_WAIT_MS})"
+                    ));
+                }
+                if !(0..=MAX_SEMANTIC_WAIT_MS).contains(&v[0]) {
+                    return bad(format!("{verb} timeout must be 0-{MAX_SEMANTIC_WAIT_MS} ms"));
+                }
+                ms = v[0];
+            }
+            cmd(&verb, args! {"text" => text_val, "ms" => ms})
         }
         "task" => {
             let (sub, tail) = rest.split_once(' ').unwrap_or((rest.as_str(), ""));
@@ -1417,5 +1498,65 @@ impl LineParser {
                 vec![p]
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod semantic_wait_tests {
+    use super::*;
+
+    #[test]
+    fn parses_wait_for_and_wait_gone_with_bounds() {
+        let p1 = parse_line("wait_for \"Download complete\"", Some(800), Some(600), 0, None, false);
+        match p1 {
+            Some(Parsed::Command(c)) => {
+                assert_eq!(c.verb, "wait_for");
+                assert_eq!(c.args.get("text"), Some(&json!("Download complete")));
+                assert_eq!(c.args.get("ms"), Some(&json!(5000)));
+            }
+            other => panic!("expected wait_for command, got {other:?}"),
+        }
+
+        let p2 = parse_line("wait_gone \"Loading...\" 1500", Some(800), Some(600), 1, None, false);
+        match p2 {
+            Some(Parsed::Command(c)) => {
+                assert_eq!(c.verb, "wait_gone");
+                assert_eq!(c.args.get("text"), Some(&json!("Loading...")));
+                assert_eq!(c.args.get("ms"), Some(&json!(1500)));
+            }
+            other => panic!("expected wait_gone command, got {other:?}"),
+        }
+
+        assert!(matches!(
+            parse_line("wait_for \"Saved\" 5001", Some(800), Some(600), 0, None, false),
+            Some(Parsed::Rejected(_))
+        ));
+        assert!(matches!(
+            parse_line("wait_for \"\"", Some(800), Some(600), 0, None, false),
+            Some(Parsed::Rejected(_))
+        ));
+        assert!(matches!(
+            parse_line("wait_for \"unterminated", Some(800), Some(600), 0, None, false),
+            Some(Parsed::Rejected(_))
+        ));
+        assert!(matches!(
+            parse_line(
+                "wait_for \"Saved\" 1000 press return",
+                Some(800),
+                Some(600),
+                0,
+                None,
+                false
+            ),
+            Some(Parsed::Rejected(_))
+        ));
+        assert!(matches!(
+            parse_line("wait_gone unquoted", Some(800), Some(600), 0, None, false),
+            Some(Parsed::Rejected(_))
+        ));
+        assert_eq!(
+            parse_line("Wait_for the page to load", Some(800), Some(600), 0, None, false),
+            None
+        );
     }
 }

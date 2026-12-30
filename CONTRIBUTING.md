@@ -34,10 +34,13 @@ for each of these:
 1. **Agent log**: every prompt and message you sent to your AI or coding
    agent for this change. Paste it in a code block, add it as a file, or link
    a gist. Remove keys and personal data first.
-2. **Every PR needs a real screen recording** under **Demo video**. Link a
+2. **Every PR needs one unedited video** under **Demo video**. Link a
    Loom, upload an MP4 to GitHub, or link a video on YouTube, Vimeo or
-   Streamable. Hide keys and personal data. Record both parts in real apps
-   or sites, even for backend fixes.
+   Streamable. Hide keys and personal data before recording.
+
+   Show your face or your whole screen throughout as you use Freefall.
+   No cuts, edits or synthetic demos. Record both parts in real apps or
+   sites, even for backend fixes.
 
    - **Before (main)** Show where the workflow breaks and why it matters
      to the user. For example, show Freefall dropping rows when copying

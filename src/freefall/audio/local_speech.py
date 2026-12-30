@@ -288,11 +288,51 @@ def problem(spec: str) -> str | None:
     return None
 
 
-def downloaded(exclude: str = "") -> str | None:
+# Parakeet detects these languages itself and takes no language option.
+# https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3
+_PARAKEET_V3_LANGUAGES = frozenset("en es fr de bg hr cs da nl et fi el hu it lv lt mt pl pt ro sk sl sv ru uk".split())
+
+
+def _whisper_languages(spec: str) -> set[str]:
+    """The codes a Whisper export knows: one <|xx|> token per language (Turbo
+    adds <|yue|>)."""
+    tokens = json.loads((model_dir(spec) / "added_tokens.json").read_text(encoding="utf-8"))
+    if not isinstance(tokens, dict):
+        raise ValueError("invalid Whisper token table")
+    return {t[2:-2] for t in tokens if re.fullmatch(r"<\|[a-z]{2,3}\|>", t)}
+
+
+def _knows(spec: str, code: str) -> bool:
+    model = MODELS[spec]
+    if code in model.languages or (spec == "parakeet:v3" and code in _PARAKEET_V3_LANGUAGES):
+        return True
+    if model.kind != "whisper":
+        return False
+    try:
+        return code in _whisper_languages(spec)
+    except (OSError, ValueError):
+        return False  # not downloaded, being removed, or unreadable: no match
+
+
+def _by_language(language_hint: str) -> list[str]:
+    """The catalog with the models that know the spoken language first. Ties,
+    automatic detection and a language no model knows keep catalog order."""
+    from .languages import normalize_language
+
+    try:
+        code = normalize_language(language_hint)
+    except ValueError:
+        code = ""  # a bad setting must not replace the configured speech's error
+    return sorted(MODELS, key=lambda spec: not _knows(spec, code)) if code else list(MODELS)
+
+
+def downloaded(exclude: str | set[str] = "", *, language_hint: str = "") -> str | None:
     """A speech model on this computer that can run now, other than `exclude`:
-    push to talk's fallback when the configured speech-to-text cannot work."""
-    for spec in MODELS:
-        if spec != exclude and problem(spec) is None:
+    push to talk's fallback when the configured speech-to-text cannot work.
+    One that knows `language_hint` comes before one that does not."""
+    skipped = {exclude} if isinstance(exclude, str) else exclude
+    for spec in _by_language(language_hint):
+        if spec not in skipped and problem(spec) is None:
             return spec
     return None
 
@@ -569,8 +609,7 @@ class Model:
         # onnx-asr refuses a code without one, so any other hint detects.
         self.hint_languages = set(m.languages)
         if m.kind == "whisper":
-            tokens = json.loads((model_dir(spec) / "added_tokens.json").read_text(encoding="utf-8"))
-            self.hint_languages = {t[2:-2] for t in tokens if re.fullmatch(r"<\|[a-z]{2,3}\|>", t)}
+            self.hint_languages = _whisper_languages(spec)
         self.asr = onnx_asr.load_model(
             m.kind, str(model_dir(spec)), quantization=m.variant, sess_options=opts, providers=["CPUExecutionProvider"]
         )

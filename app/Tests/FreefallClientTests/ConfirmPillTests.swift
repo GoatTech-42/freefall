@@ -12,6 +12,13 @@ import FreefallCore
 /// rested on the pill 0.8 s, and every approval is logged with its source. No
 /// event is posted: CGEvents are built only to read their fields.
 @Suite struct ConfirmPillTests {
+    @Test func timeoutExplainsThatNothingRan() {
+        let (m, b) = model()
+        m.advance(pointer: .zero, now: b.t + 11)
+        #expect(b.answers.count == 1 && b.answers.first?.1 == false)
+        #expect(m.labelText.contains("Timed out"))
+    }
+
     final class Box: @unchecked Sendable {
         var t = 100.0
         var injected: String?

@@ -83,6 +83,13 @@ class TaskStore:
         new_id = self.next_id() if self.next_id else None  # None: AUTOINCREMENT
         status = "queued"
         with self.db:  # one transaction: both changes, or neither
+            if not self.db.in_transaction:
+                # The write lock before the lookup: Python's implicit BEGIN
+                # comes only at the first write, so two adds at once could
+                # both see no active task and both answer "active" while
+                # SQLite kept one queued (public #3657). A second writer
+                # waits here (busy timeout) and then sees the first's task.
+                self.db.execute("BEGIN IMMEDIATE")
             if activate or self.active() is None:
                 self._deactivate()
                 status = "active"

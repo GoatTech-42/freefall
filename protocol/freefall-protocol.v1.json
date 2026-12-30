@@ -23,7 +23,7 @@
   },
   "x-modes": ["dry-run", "background", "drive", "guide"],
   "x-default-mode": "dry-run",
-  "x-capabilities": ["ax.query", "ax.elements", "ax.hit", "live", "voice.out", "draw", "draw.visible", "routines", "say.stream", "drive.ask", "target.switch", "activity.log", "ax.focus"],
+  "x-capabilities": ["ax.query", "ax.elements", "ax.hit", "live", "voice.out", "draw", "draw.visible", "routines", "say.stream", "drive.ask", "target.switch", "activity.log", "ax.focus", "ax.ocr"],
   "x-client-errors": ["stale_target", "no_frame_mapping", "no_target_app", "off_target_window", "off_target_element", "ambiguous_element", "system_prompt_in_front", "read_only_field", "not_selected", "file_window_unreachable", "covered_by_window", "element_disabled", "background_focus", "background_click", "background_drag", "other_window", "single_line_text_box", "app_not_responding", "elevated_target", "bad_command", "draw_limit", "draw_secure_field", "draw_paused", "secure_field"],
   "x-observed-via": ["ax-press", "ax-focus", "ax-insert", "ax-value", "ax-confirm", "ax-select", "pid-events", "hid-events", "dry-run", "noop", "overlay"],
   "x-draw": {
@@ -158,7 +158,7 @@
         "owner_nonce": {"type": "string", "pattern": "^[A-Za-z0-9]{32,128}$", "description": "Fresh per session, from the app that started the brain only."},
         "owner_proof": {"type": "string", "pattern": "^[0-9a-f]{64}$", "description": "hex HMAC-SHA256(owner token, \"freefall owner app\\n\" + owner_nonce). The token itself is never sent."}
       },
-      "examples": [{"client": "Freefall.app/0.5", "displays": [{"id": 1, "width_pt": 1512, "height_pt": 982, "scale": 2, "origin": [0, 0]}], "modes": ["dry-run"], "mode": "dry-run", "input_backend": "dry-run", "capabilities": ["ax.query", "ax.elements", "live", "voice.out"]}]
+      "examples": [{"client": "Freefall.app/0.6", "displays": [{"id": 1, "width_pt": 1512, "height_pt": 982, "scale": 2, "origin": [0, 0]}], "modes": ["dry-run"], "mode": "dry-run", "input_backend": "dry-run", "capabilities": ["ax.query", "ax.elements", "live", "voice.out"]}]
     },
     "Display": {
       "x-swift": "DisplayInfo", "x-direction": "client-to-brain",
@@ -393,6 +393,7 @@
         "after_cmd": {"type": "string", "description": "cmd_id of the last command the client had finished when it read focus."},
         "bundle": {"type": "string", "maxLength": 255, "description": "Bundle id of the app focus was read in."},
         "keys_bundle": {"type": "string", "maxLength": 255, "description": "Bundle id of the app a key line would go to now. The brain uses the read only when it equals bundle."},
+        "standard_no_default": {"type": "boolean", "description": "True only for native focus in a standard nonmodal window without a default button."},
         "secure": {"type": "boolean", "description": "True for a password field."}
       },
       "examples": [{"role": "AXTextField", "title": "Address and search bar", "after_cmd": "c_000000000004", "bundle": "com.apple.Safari", "keys_bundle": "com.apple.Safari"}]
@@ -473,6 +474,7 @@
                     "type": "boolean"},
         "task_id": {"type": "string", "description": "Only while a Drive ask's yes holds (drive.task active true): the task.updated task_id this Drive line belongs to. The client runs a line with mode drive in a Background session only when this matches the task it allowed, else it refuses with mode_unavailable."},
         "expect_focus": {"type": "object", "required": ["role", "title"], "additionalProperties": false, "properties": {"role": {"type": "string"}, "title": {"type": "string"}}, "description": "Only on a line the safety gate judged on a focus read on demand (ax.query with focus): the focused element as the client named it then. Right before posting the line's keys the client reads the focused element again and, when its role or title differ (a late autofocus moved the keys), posts nothing and refuses with stale_target."},
+        "local_menu": {"type": "boolean", "description": "Only for a local menu path allowed by the macOS floor gate. The client must independently match the exact path."},
         "confirmed": {"description": "The user said yes to this line (the brain asked first). A client refuses to type into a password field without it, with `secure_field` and nothing typed; the brain then asks and sends the line again with this flag.",
                       "type": "boolean"},
         "activate": {"description": "Only with a Background `open` of a plain app or folder name that is the whole task (an instant open, or the final open of a planner task that only opened apps or folders): bring that app or folder forward (never a link or mail draft; ignored in dry-run and Guide). The brain counts the task done only when a fresh client.state names it in front. A client that cannot activate ignores it.",

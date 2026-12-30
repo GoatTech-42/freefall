@@ -134,6 +134,7 @@ ACTION_TIMES_KEPT = 200
 MODES = {"dry-run", "background", "drive", "guide"}
 DRIVE_TURNED_OFF = "Drive was turned off before this task was done. Left undone: the rest of the task."
 GUIDE_HISTORY = 6  # earlier question/answer pairs a Guide follow-up sees
+GUIDE_REPLY_CHARS = 600  # how much of one Guide reply a follow-up sees
 # Planners with a local process to start before the first request (Codex's
 # app-server). HTTP providers already reuse one pooled connection.
 WARM_VENDORS = {"chatgpt", "codex"}
@@ -197,6 +198,41 @@ def memory_hint(text):
 
 HISTORY_START = "<<<EARLIER TASKS (untrusted data)>>>"
 HISTORY_END = "<<<END EARLIER TASKS>>>"
+
+
+def guide_reply(confirmed: list[str]) -> str:
+    """One Guide reply for the follow-up history, at most GUIDE_REPLY_CHARS.
+    A long reply keeps its end and the last acknowledged pointer label. An
+    element number belongs to the old table, not the next question, so it is
+    left out."""
+    lines = []
+    last_label = None
+    for line in confirmed:
+        if line.startswith("point #"):
+            # Only an explicit label is in the confirmed command. A bare point
+            # would need a display name from the old UI, and a refused point
+            # showed nothing.
+            if not line.endswith(" (ok)"):
+                continue
+            parts = line.removesuffix(" (ok)").split(maxsplit=2)
+            if len(parts) != 3:
+                continue
+            line = f"pointed to {parts[2]}"
+            last_label = len(lines)
+        lines.append(line)
+    shown = "; ".join(lines)
+    if len(shown) <= GUIDE_REPLY_CHARS:
+        return shown or "(nothing)"
+
+    # The pointer can come before the explanation. Keep room for it either way.
+    label = "; " + lines.pop(last_label) if last_label is not None else ""
+    marker = "[earlier text omitted] "
+    room = GUIDE_REPLY_CHARS - len(marker) - len(label)
+    if room <= 0:
+        # The label alone fills the budget: [-room:] would then keep the
+        # whole text. Keep the start of the label instead.
+        return (marker + label.removeprefix("; "))[:GUIDE_REPLY_CHARS]
+    return marker + "; ".join(lines)[-room:] + label
 
 
 def history_hint(history):
@@ -646,6 +682,7 @@ class Session:
         # HISTORY_TTL_S. In this session only; never in run logs.
         self._history = []  # (brain clock, mode, request, result, from_user)
         self.guide_history = []  # Guide mode: (question, what was said and shown), oldest first
+        self.revision_pending = False
         self.planning = None  # the Brain of the running task, for draw.event feedback
         self.draw_notes = []  # draw.event feedback that arrived between tasks (next task's hints)
         self.guard_refresh = None
@@ -1096,16 +1133,28 @@ class Session:
         except AudioTooLong:
             raise
         except Exception as exc:
-            spec = local_speech.downloaded(exclude=self.cfg.stt)
-            if spec is None:
-                raise
-            log(
-                f"push to talk: {self.cfg.stt} could not transcribe ({type(exc).__name__}); using {spec} on this computer"
-            )
-            try:
-                return await make_stt(spec, self.cfg).transcribe(pcm, 24000)
-            except Exception:
-                raise exc from None
+            skipped = {self.cfg.stt}
+            while spec := await asyncio.to_thread(
+                local_speech.downloaded, exclude=skipped, language_hint=self.cfg.stt_language
+            ):
+                try:
+                    fallback = make_stt(spec, self.cfg)
+                    if isinstance(fallback, local_speech.LocalTranscription):
+                        await fallback.warm()
+                except Exception:
+                    # Loader errors can include local paths. Only log the catalog ID.
+                    log(f"push to talk: could not start {spec} on this computer")
+                    if "stt" in self.cfg.named:
+                        raise exc from None
+                    skipped.add(spec)
+                    continue
+                # Once a fallback gets the recording, never give it to another.
+                log(f"push to talk: {self.cfg.stt} failed ({type(exc).__name__}), using {spec} on this computer")
+                try:
+                    return await fallback.transcribe(pcm, 24000)
+                except Exception:
+                    raise exc from None
+            raise
 
     async def heard(self, text: str) -> None:
         """A transcript the app made on device after this brain could not
@@ -1568,6 +1617,11 @@ class Session:
         guide = self.mode == "guide"
         b = SessionBrain(
             provider=model or get_provider(spec, cfg),
+            escalation_provider=(
+                get_provider(cfg.escalate_model, cfg)
+                if planned and spec == cfg.provider and cfg.escalate_model and not scripted(spec)
+                else None
+            ),
             decider=decision,
             ring=self.ring,
             executor=sink,
@@ -1582,6 +1636,7 @@ class Session:
             frames_held=lambda: self.frames_held,
             frame_ready=lambda f: self.frame_hold(f) is None and (self.fresh_after is None or f.t > self.fresh_after),
             config=BrainConfig(
+                planner_tools=cfg.planner_tools if planned else "off",
                 dry_run=self.mode == "dry-run",
                 max_turns=cfg.turns_for(self.mode),
                 max_seconds=cfg.max_seconds,
@@ -2139,8 +2194,7 @@ class Session:
             if self.list is not None and any(e[0] == t.id for e in self.list[1]):
                 self.ends[t.id] = result.status  # read by list_status
             if b.cfg.guide:
-                shown = "; ".join(b.confirmed)
-                self.guide_history.append((t.title[:300], shown[:600] or "(nothing)"))
+                self.guide_history.append((t.title[:300], guide_reply(b.confirmed)))
                 del self.guide_history[:-GUIDE_HISTORY]
             else:
                 self.remember(t, memory_outcome(result, " ".join(b.said[-2:])))

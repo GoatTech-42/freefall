@@ -58,6 +58,8 @@ VERBS = {
     "hold",
     "release",
     "wait",
+    "wait_for",
+    "wait_gone",
     "inspect",
     "say",
     "done",
@@ -65,6 +67,7 @@ VERBS = {
     "note",
     "point",
     "focus",
+    "menu",
     "open",
     "ink",
     "copy",
@@ -92,7 +95,19 @@ ELEMENT_VERBS = {"el_press", "el_type", "el_focus"}
 # the table it has when the line runs, then sent as `el_press`. Only the
 # planner's parser reads it (`named=True`); it never reaches a client.
 NAMED_VERB = "el_named"
-MUTATING = {"click", "double", "drag", "type", "press", "hold", "scroll", "open", "copy", NAMED_VERB} | ELEMENT_VERBS
+MUTATING = {
+    "click",
+    "double",
+    "drag",
+    "type",
+    "press",
+    "hold",
+    "scroll",
+    "open",
+    "menu",
+    "copy",
+    NAMED_VERB,
+} | ELEMENT_VERBS
 POINTER = {"move", "click", "double", "drag", "scroll", "inspect"}
 # Mouse drawing in one turn, enforced by the brain where lines run (not only
 # said in the prompt): at most this many strokes (a `drag` line, or a `hold
@@ -113,9 +128,11 @@ COORD_VERBS = POINTER | {"point_at", "circle", "arrow", "highlight", "copy"}
 # Everything Guide mode lets through. Anything else (including `open`) is
 # refused in code (brain and client), so a verb added later is refused until
 # it is listed here.
-GUIDE_VERBS = {"say", "done", "note", "task", "wait", "inspect"} | SHOW_VERBS
-STRING_VERBS = {"type", "say", "done", "note", "point", "open"}
+GUIDE_VERBS = {"say", "done", "note", "task", "wait", "wait_for", "wait_gone", "inspect"} | SHOW_VERBS
+STRING_VERBS = {"type", "say", "done", "note", "point", "open", "menu"}
 MAX_WAIT_MS = 10_000
+MAX_SEMANTIC_WAIT_MS = 5_000
+MAX_WAIT_TEXT_CHARS = 120
 MIN_COPY_PX = 8  # copy X Y W H: smaller than this is a slip, not a picture
 MAX_TYPE_CHARS = 2_000
 # How many lines one act call may carry. Every caller that hands lines to the
@@ -765,7 +782,7 @@ def _parse_cut(
             # return`) used to be typed as part of the text, quotes and all,
             # and the Return never ran. `type` and `open` take nothing after
             # their text; the others only refuse a command word there.
-            if verb in {"type", "open"} or _trailing_command(tail.split()):
+            if verb in {"type", "open", "menu"} or _trailing_command(tail.split()):
                 return bad(f"{verb} takes one quoted text and nothing after it: send one command per line")
         text = _unquote(rest)
         if verb in {"type"} and not text:
@@ -774,6 +791,16 @@ def _parse_cut(
             return bad(f"type text longer than {MAX_TYPE_CHARS} chars")
         if verb == "point" and not (text.strip() and len(text) <= MAX_POINT_CHARS and text.isprintable()):
             return bad(f"point needs one short instruction (1-{MAX_POINT_CHARS} printable chars)")
+        if verb == "menu":
+            parts = text.split(">")
+            if not (
+                quoted
+                and text.isprintable()
+                and len(text) <= 200
+                and 2 <= len(parts) <= 3
+                and all(p.strip() for p in parts)
+            ):
+                return bad("menu needs a quoted path of 2 or 3 titles (up to 200 printable chars)")
         if verb == "open":
             if not (text.strip() and len(text) <= MAX_OPEN_CHARS and text.isprintable()):
                 return bad(f"open needs an app, folder or link (1-{MAX_OPEN_CHARS} printable chars)")
@@ -900,6 +927,30 @@ def _parse_cut(
         if _trailing_command(tokens[1:]):
             return bad("wait takes MS and nothing after it: send one command per line")
         return Command("wait", {"ms": v[0]}, raw, index)
+
+    if verb in {"wait_for", "wait_gone"}:
+        if not rest or rest[0] not in "\"'":
+            return None if verb_word[0].isupper() else bad(f'{verb} needs quoted text: {verb} "text" [MS]')
+        if _unterminated_quote(rest):
+            return bad("unterminated quoted string")
+        end = _quote_end(rest)
+        quoted_part = rest[: end + 1]
+        text = _unquote(quoted_part).strip()
+        if not text or len(text) > MAX_WAIT_TEXT_CHARS or not text.isprintable():
+            return bad(f"{verb} needs 1-{MAX_WAIT_TEXT_CHARS} printable chars")
+        tail = rest[end + 1 :].strip()
+        ms = MAX_SEMANTIC_WAIT_MS
+        if tail:
+            tail_tokens = [t for t in re.split(r"[\s,]+", tail) if t]
+            if _trailing_command(tail_tokens):
+                return bad(f'{verb} takes "text" [MS] and nothing after it: send one command per line')
+            v = _nums(tail_tokens, 1)
+            if v is None or len(tail_tokens) != 1:
+                return bad(f"{verb} takes quoted text and optional MS (0-{MAX_SEMANTIC_WAIT_MS})")
+            if not 0 <= v[0] <= MAX_SEMANTIC_WAIT_MS:
+                return bad(f"{verb} timeout must be 0-{MAX_SEMANTIC_WAIT_MS} ms")
+            ms = v[0]
+        return Command(verb, {"text": text, "ms": ms}, raw, index)
 
     if verb == "task":
         sub, _, tail = rest.partition(" ")

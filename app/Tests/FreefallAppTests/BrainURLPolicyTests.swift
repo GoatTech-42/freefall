@@ -6,8 +6,9 @@ import Testing
 
 /// The external brain URL (Settings > Brain): plain ws only for this Mac or a
 /// LAN host the user allowed, a visible note whenever frames leave this Mac,
-/// Private mode and consent unchanged by the URL, and no credential from the
-/// URL in anything the app shows or logs.
+/// Private mode unchanged by the URL, consent only widened by it (a remote
+/// brain is asked about too: RemoteBrainDisclosureTests), and no credential
+/// from the URL in anything the app shows or logs.
 
 private let canary = "canary-tok-aaaa"
 /// User info is joined with this so no `user@host` literal reads as an email to the export check.
@@ -71,6 +72,7 @@ private let at = "@"
     let state = onboardingState()
     state.quietSessions = true  // no capture, no input tap: only the socket, to a host that never resolves
     state.brainURL = "wss://alice:canary-pw-aaaa\(at)brain.example.invalid:9443/v1/session?t=\(canary)"
+    state.consent.accept(state.shownRecipients)  // the brain itself is asked about first
     state.connect()
     defer { state.session?.close() }
     let note = state.brainNote ?? ""
@@ -115,6 +117,7 @@ private let at = "@"
     state.quietSessions = true
     let raw = "wss://alice:canary-pw-aaaa\(at)brain.example.invalid/v1/session?t=\(canary)"
     state.brainURL = raw
+    state.consent.accept(state.shownRecipients)
     state.connect()
     guard let s = state.session else { Issue.record("no session"); return }
     s.events.disconnected("Could not connect to \(raw)")

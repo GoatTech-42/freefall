@@ -233,13 +233,13 @@ public struct LabelPill: View {
     }
 }
 
-/// Countdown ring + summary + Cancel / Now. Replaces the label pill.
+/// Countdown ring + summary + Cancel / Allow. Replaces the label pill.
 public struct ConfirmPill: View {
     public let summary: String
     public let remaining: Double
     public let total: Double
     public var hovering = false
-    /// Whether a click on Now counts yet (`BuddyModel.Confirm.armed`); Now
+    /// Whether a click on Allow counts yet (`BuddyModel.Confirm.armed`); Allow
     /// is dimmed until then. It still takes the click, so an ignored one is
     /// logged.
     public var armed = true
@@ -270,14 +270,14 @@ public struct ConfirmPill: View {
             }
             .frame(width: 22, height: 22)
             Text(summary).font(Theme.Typography.label).foregroundStyle(Theme.Palette.ink).lineLimit(1)
-            Text("in \(secs) s").font(Theme.Typography.callout.monospacedDigit()).foregroundStyle(Theme.Palette.ink2)
+            Text("Cancels in \(secs) s").font(Theme.Typography.callout.monospacedDigit()).foregroundStyle(Theme.Palette.ink2)
             Rectangle().fill(Theme.Palette.hairlineStrong).frame(width: 0.5, height: 18)
             Button("Cancel", action: onCancel)
                 .buttonStyle(PillTextButton(color: Theme.Palette.ink, filled: true))
                 .keyboardShortcut(.cancelAction)
             // No Return shortcut: a Return still on its way from the agent's
             // own typed line must never approve. Esc still cancels.
-            Button("Now") { onApprove(Self.buttonSource()) }
+            Button("Allow") { onApprove(Self.buttonSource()) }
                 .buttonStyle(PillTextButton(color: Theme.Palette.canopy, filled: false))
                 .opacity(armed ? 1 : 0.4)
         }
@@ -287,9 +287,9 @@ public struct ConfirmPill: View {
         .floatingSurface(Capsule(), material: .ultraThinMaterial)
         .fixedSize()
         .accessibilityElement(children: .contain)
-        .accessibilityLabel("Freefall wants to \(summary.lowercased()) in \(secs) seconds")
+        .accessibilityLabel("Freefall wants to \(summary.lowercased()). Cancels in \(secs) seconds")
         .accessibilityAction(named: "Cancel", onCancel)
-        .accessibilityAction(named: "Do it now") { onApprove(.accessibility) }
+        .accessibilityAction(named: "Allow") { onApprove(.accessibility) }
     }
 
     /// A click, or a key on the focused button (full keyboard access).

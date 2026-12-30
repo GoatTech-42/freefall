@@ -49,7 +49,7 @@ private final class NoProcessApp: NSRunningApplication {
 
     @Test func driveTablesAreTheAppInFront() {
         let e = Executor(mode: .drive)
-        e.menuBarPanelPID = { nil }  // no menu bar panel open
+        e.menuBarPanelPIDs = { [] }  // no menu bar panel open
         e.isRunning = { _ in true }
         e.lastPID = 77
         e.frontmostPID = { 42 }
@@ -64,14 +64,56 @@ private final class NoProcessApp: NSRunningApplication {
         // what the screen shows.
         let e = Executor(mode: .drive)
         e.frontmostPID = { 42 }
-        e.menuBarPanelPID = { 55 }
+        e.menuBarPanelPIDs = { [55] }
+        e.panelHasElements = { _ in true }
         #expect(e.elementApp() == 55)
-        e.menuBarPanelPID = { e.ownPID }
+        e.menuBarPanelPIDs = { [e.ownPID] }
         #expect(e.elementApp() == 42)  // never Freefall
         let bg = Executor(mode: .background)
         bg.frontmostPID = { 42 }
-        bg.menuBarPanelPID = { 55 }
+        bg.menuBarPanelPIDs = { [55] }
         #expect(bg.elementApp() == 42)  // Background keeps its own rule
+    }
+
+    @Test func aVisibleMenuBarPopoverWithElementsStillWins() {
+        // A real popover (a menu extra's panel, listed) wins over the app in
+        // front even with an element-less accessory window ahead of it.
+        let e = Executor(mode: .drive)
+        e.frontmostPID = { 42 }
+        e.menuBarPanelPIDs = { [66, 55] }
+        var asked: [pid_t] = []
+        e.panelHasElements = { asked.append($0); return $0 == 55 }
+        #expect(e.elementApp() == 55)
+        #expect(e.screenPanelPID() == 55)
+        #expect(asked == [66, 55, 66, 55])
+        // An element-less candidate alone: the app in front.
+        e.menuBarPanelPIDs = { [66] }
+        #expect(e.elementApp() == 42)
+        #expect(e.screenPanelPID() == nil)
+        // No candidate at all: never asked.
+        asked = []
+        e.menuBarPanelPIDs = { [] }
+        #expect(e.elementApp() == 42)
+        #expect(asked.isEmpty)
+        // Freefall itself is never a panel, readable or not.
+        e.menuBarPanelPIDs = { [e.ownPID] }
+        e.panelHasElements = { _ in true }
+        #expect(e.elementApp() == 42)
+    }
+
+    @Test func anUnreadablePopoverStillCoversTheAppBehindIt() {
+        // A visible popover whose elements cannot be read hands the table to
+        // the app in front, but its window stays on top: an element under it
+        // is dropped from the table, and a click there is refused.
+        let popover = ScreenTableFilter.Window(pid: 55, rect: CGRect(x: 1000, y: 30, width: 300, height: 400))
+        let hidden = ElementSnapshot(role: "AXButton", name: "Behind", frame: [1100, 100, 40, 20], enabled: true, pid: 42)
+        #expect(!ScreenTableFilter.uncovered(hidden, layer: nil, pid: 42, windows: [popover]))
+        #expect(Executor.covered(at: CGPoint(x: 1120, y: 110), pid: 42, hasTarget: false, top: { _ in 55 }))
+        let e = Executor(mode: .drive)
+        e.frontmostPID = { 42 }
+        e.menuBarPanelPIDs = { [55] }
+        e.panelHasElements = { _ in false }
+        #expect(e.elementApp() == 42)
     }
 
     @Test func aTargetAppKeepsItsOwnTable() {

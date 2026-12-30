@@ -24,6 +24,7 @@ from freefall.act import focus
 from freefall.act.focus import bring_window_to_front, window_readers
 from freefall.brain import loop
 from freefall.brain.loop import (
+    CLICK_ON_TERMINAL,
     OFF_TASK_APP,
     PLANNED_CLOSED,
     PLANNED_IS_TERMINAL,
@@ -563,11 +564,24 @@ def test_a_replacement_after_the_answer_is_refused():
 
 
 def test_the_click_landed_on_the_terminal_is_refused():
-    # The click landed on the terminal window (the reporter's 21:10, 21:14,
-    # 21:15 and 21:21 runs): the planned window is the terminal's. Refused,
-    # and the planner is told where its click went.
+    # The click would land on the terminal window (the reporter's 21:10,
+    # 21:14, 21:15 and 21:21 runs, and the v0.5.0 retest): it is never
+    # posted, and nothing after it reaches the terminal (test_cli_terminal_click.py).
+    # Before, the click and the text went into the terminal and only the
+    # Return was refused (PLANNED_IS_TERMINAL).
     screen = FakeScreen(front=T, at=T)
     brain, sink, ks, sent, printed = screen_brain(screen)
+    run_lines(brain, BATCH)
+    assert sink.sent == [] and sink.prompts == [] and screen.activated == []
+    assert brain.timings[0].extra["error"] == CLICK_ON_TERMINAL and ks.stopped
+
+
+def test_a_bound_terminal_window_is_still_refused():
+    # PLANNED_IS_TERMINAL stays: a planned window of the terminal's process
+    # that no click guard caught (the terminal not known before the prompt).
+    screen = FakeScreen(front=T, at=T)
+    brain, sink, ks, sent, printed = screen_brain(screen)
+    brain._launch_read = True  # the terminal is not known before the first prompt
     t = run_lines(brain, BATCH)
     assert [s for s, _ in sink.sent] == BATCH[:-1] and screen.activated == []
     assert t.extra["error"] == PLANNED_IS_TERMINAL and ks.stopped

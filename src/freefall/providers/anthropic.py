@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from typing import AsyncIterator, Sequence
 
+from .planner_tools import commands, has_planner_tools
 from ._http import sse_json
 from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec
 
@@ -81,6 +82,7 @@ def build_payload(model: str, messages: list[Message], images: Sequence[Frame], 
 
 
 class AnthropicProvider:
+    planner_tools = True
     supports_images = True
     supports_audio_in = False
 
@@ -104,6 +106,17 @@ class AnthropicProvider:
         self.timing = StreamTiming()
         headers = {"x-api-key": self._key, "anthropic-version": API_VERSION, "content-type": "application/json"}
         payload = build_payload(self.model, messages, images, max_tokens)
+        calls = []
+        partial = ""
+        active = None
+        finished = False
+        planner = has_planner_tools(tools)
+        if tools:
+            payload["tools"] = [
+                {"name": t.name, "description": t.description, "input_schema": t.parameters} for t in tools
+            ]
+        if planner:
+            payload["tool_choice"] = {"type": "auto", "disable_parallel_tool_use": True}
         async for ev in sse_json(
             f"{self.base_url}/messages",
             headers=headers,
@@ -114,10 +127,30 @@ class AnthropicProvider:
             last=lambda ev: ev.get("type") == "message_stop",
         ):
             kind = ev.get("type")
-            if kind == "content_block_delta":
+            if planner and kind == "content_block_start":
+                block = ev.get("content_block", {})
+                if block.get("type") == "tool_use":
+                    if active is not None:
+                        raise ProviderError("Overlapping planner calls")
+                    active = (ev.get("index"), block)
+                    partial = ""
+            elif planner and kind == "content_block_stop" and active is not None:
+                index, block = active
+                if ev.get("index") != index:
+                    raise ProviderError("Mismatched planner call")
+                calls.append((block.get("name"), partial or block.get("input")))
+                active = None
+            elif kind == "content_block_delta":
                 delta = ev.get("delta")
                 if not isinstance(delta, dict):
                     raise ProviderError("Anthropic sent an invalid content block delta")
+                if planner:
+                    if delta.get("type") == "input_json_delta":
+                        if active is None or active[0] != ev.get("index"):
+                            raise ProviderError("Unexpected planner arguments")
+                        partial += delta["partial_json"]
+                        self.timing.mark_token()
+                    continue
                 if delta.get("type") != "text_delta":
                     continue
                 text = delta.get("text")
@@ -136,6 +169,7 @@ class AnthropicProvider:
                 if isinstance(created, int) and not isinstance(created, bool) and created >= 0:
                     self.timing.cache_creation_tokens = created
             elif kind == "message_delta":
+                finished = (ev.get("delta") or {}).get("stop_reason") == "tool_use"
                 usage = ev.get("usage", {})
                 self.timing.output_tokens = usage.get("output_tokens")
                 cached = usage.get("cache_read_input_tokens")
@@ -147,6 +181,8 @@ class AnthropicProvider:
                 raise ProviderError(f"Anthropic error: {ev.get('error', {}).get('type', 'unknown')}")
             elif kind == "message_stop":
                 self.timing.mark_done()
+                if planner:
+                    yield commands(calls, finished and active is None and not self.timing.truncated)
                 return
         raise ProviderError("Anthropic stream ended before message_stop")
 

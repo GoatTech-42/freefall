@@ -173,7 +173,7 @@ def test_missing_key_points_the_apps_brain_at_settings(monkeypatch):
     assert by_hand == "No key for Anthropic. Add it in Settings > Models, or export ANTHROPIC_API_KEY=<your key>."
     monkeypatch.setenv("FREEFALL_APP_KEYS", "")  # the app started this brain, with no key saved
     from_app = str(MissingKey("anthropic", "ANTHROPIC_API_KEY"))
-    assert from_app == "No key for Anthropic. Paste it in Settings > Models."
+    assert from_app == "No key for Anthropic. Settings > Models. A Claude subscription does not include API access."
     assert "ANTHROPIC_API_KEY" not in from_app
 
 

@@ -79,9 +79,11 @@ public enum ModelChoice {
                               "moondream", "gemma3", "granite3.2-vision", "mistral-small3", "-vl", "vision"]
 
     /// A pulled Ollama model that can see the screen: the Local default when
-    /// it is pulled, else the first that looks like a vision model.
+    /// it is pulled, else the first that looks like a vision model. A cloud
+    /// tag (`Disclosure.isOllamaCloud`) is never one: it runs on Ollama's servers.
     public static func visionModel(_ pulled: [String]) -> String? {
-        let names = pulled.map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        let names = pulled.map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty && !Disclosure.isOllamaCloud($0) }
         let local = BrainLaunch.provider(named: "Local").defaultModel
         if names.contains(local) { return local }
         return names.first { n in visionHints.contains { n.lowercased().contains($0) } }

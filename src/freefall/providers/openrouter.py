@@ -65,6 +65,7 @@ def _apply_anthropic_cache_control(messages: list[dict]) -> None:
 
 
 class OpenRouterProvider(OpenAICompatibleProvider):
+    planner_tools = True
     vendor = "openrouter"
     # Set after OpenRouter said reasoning cannot be disabled for this model.
     reasoning_required = False

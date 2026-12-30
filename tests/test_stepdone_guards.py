@@ -113,6 +113,8 @@ def test_another_tasks_record_and_a_table_proof_are_not_judged():
     brain = _brain(PDF_TASK, FOLDER)
     brain.task = "Put the photos into a folder called Trip"
     assert brain._stepdone_guard() is None
+    brain.task = WIPE_TASK  # A save request cannot inherit the folder task's record.
+    assert brain._stepdone_guard() is None
     brain = _brain(WIPE_TASK, WIPE)
     brain._table_proved = True  # the table's own proof decided this done
     assert brain._stepdone_guard() is None

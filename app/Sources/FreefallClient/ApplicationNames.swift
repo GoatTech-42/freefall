@@ -42,11 +42,33 @@ enum ApplicationNames {
     /// bundle matches by filename, bundle identifier or Info.plist name, only
     /// those count. Multiple matches must pass the version checks below.
     /// The app `open` names on this Mac: the standard folders, then a
-    /// Spotlight lookup of the exact name.
-    static func installed(_ name: String) -> OpenTarget? {
-        installed(name, directories: OpenTarget.appDirectories(home: FileManager.default.homeDirectoryForCurrentUser.path),
-                  search: spotlight)
+    /// Spotlight lookup of the exact name. Throws `DidYouMean` when no tier
+    /// found an app and one installed app's name is close.
+    static func find(_ name: String) throws -> OpenTarget? {
+        try find(name, directories: OpenTarget.appDirectories(home: FileManager.default.homeDirectoryForCurrentUser.path),
+                 search: spotlight)
     }
+
+    /// `installed`, and on a plain miss (no tier matched at all) the one
+    /// close name `guess` finds. A tier that matched two apps is not a miss:
+    /// it ends the lookup with no guess ("Notes" twice never suggests Nodes).
+    static func find(_ name: String, directories: [String],
+                     signingTeamID: (URL) -> String? = ApplicationNames.signingTeamID,
+                     search: (String) -> [URL] = { _ in [] }) throws -> OpenTarget? {
+        let apps = candidates(in: directories)
+        switch lookUp(name, in: apps, signingTeamID: signingTeamID, search: search) {
+        case .one(let url): return .app(path: url.path)
+        case .ambiguous: return nil
+        case .none:
+            if let close = guess(name, in: apps) { throw DidYouMean(name: close) }
+            return nil
+        }
+    }
+
+    /// No app has the name asked for and this installed app's is close.
+    /// `open` never opens it: it only names it in its refusal,
+    /// `open_not_found: did_you_mean=<name>`.
+    struct DidYouMean: Error, Equatable { let name: String }
 
     /// Names people and planners use for an app that has another name.
     static let aliases: [String: String] = [
@@ -59,38 +81,125 @@ enum ApplicationNames {
     /// unless they are versions of one app (`version`):
     /// 1. the file name, bundle id or Info.plist name, then a translated name;
     /// 2. a known other name (`aliases`);
-    /// 3. every word of the name is a whole word of one app's name
+    /// 3. the file name but for case, accents, spaces, hyphens, underscores
+    ///    and apostrophes (`normalized`: "text edit" is TextEdit);
+    /// 4. every word of the name is a whole word of one app's name
     ///    ("word" is Microsoft Word, "settings" System Settings);
-    /// 4. `search` (Spotlight in the app; nothing in tests), exact names only.
+    /// 5. `search` (Spotlight in the app; nothing in tests), exact names only.
     /// Apps in `directories` and one folder level below them count
     /// (/Applications/Setapp/, /Applications/Microsoft Office/).
     static func installed(_ name: String, directories: [String],
                           signingTeamID: (URL) -> String? = ApplicationNames.signingTeamID,
                           search: (String) -> [URL] = { _ in [] }) -> OpenTarget? {
+        guard case .one(let url) = lookUp(name, in: candidates(in: directories), signingTeamID: signingTeamID,
+                                          search: search) else { return nil }
+        return .app(path: url.path)
+    }
+
+    /// The tiers of `installed`, in order. The first tier that matched
+    /// anything decides: one app, or ambiguous.
+    static func lookUp(_ name: String, in apps: [URL], signingTeamID: (URL) -> String?,
+                       search: (String) -> [URL]) -> Hit {
         let query = name.trimmingCharacters(in: .whitespaces)
-        guard !query.isEmpty, !query.contains("/"), !query.hasPrefix("~") else { return nil }
-        let apps = candidates(in: directories)
-        switch exact(query, in: apps, signingTeamID: signingTeamID) {
-        case .one(let url): return .app(path: url.path)
-        case .ambiguous: return nil
-        case .none: break
+        guard !query.isEmpty, !query.contains("/"), !query.hasPrefix("~") else { return .none }
+        var hit = exact(query, in: apps, signingTeamID: signingTeamID)
+        if hit == .none, let other = aliases[query.lowercased()] {
+            hit = exact(other, in: apps, signingTeamID: signingTeamID)
         }
-        if let other = aliases[query.lowercased()] {
-            switch exact(other, in: apps, signingTeamID: signingTeamID) {
-            case .one(let url): return .app(path: url.path)
-            case .ambiguous: return nil
-            case .none: break
+        if hit == .none { hit = normalized(query, in: apps, signingTeamID: signingTeamID) }
+        if hit == .none { hit = byWord(query, in: apps, signingTeamID: signingTeamID) }
+        if hit == .none { hit = exact(query, in: search(query).filter(isStandalone), signingTeamID: signingTeamID) }
+        return hit
+    }
+
+    // MARK: - A name written a little differently
+
+    /// The app's file name as `open` can send it back: no control or format
+    /// characters (WhatsApp's file name starts with an invisible mark) and no
+    /// double quotes, which a quoted `open "…"` line cannot carry.
+    /// Apostrophes stay: `open "Baldur's Gate"` reads back.
+    static func shownName(_ url: URL) -> String {
+        let dropped = CharacterSet.controlCharacters.union(CharacterSet(charactersIn: "\"“”„‟«»"))
+        let kept = url.deletingPathExtension().lastPathComponent.unicodeScalars.filter { !dropped.contains($0) }
+        var text = ""
+        text.unicodeScalars.append(contentsOf: kept)
+        return text.trimmingCharacters(in: .whitespaces)
+    }
+
+    /// `name` without case, accents, whitespace, hyphens, underscores,
+    /// apostrophes and one final ".app". Every other character stays, "."
+    /// above all: "notes.txt" is a file name, not NotesTxt. Nil with fewer
+    /// than 4 letters and digits left, too few to tell apps apart.
+    static func folded(_ name: String) -> [Character]? {
+        var text = name.folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: nil)
+        if text.hasSuffix(".app") { text.removeLast(4) }
+        let ignored: Set<Character> = ["-", "\u{2010}", "\u{2011}", "_", "'", "\u{2018}", "\u{2019}", "\u{02BC}"]
+        let kept = text.filter { !$0.isWhitespace && !ignored.contains($0) }
+        return kept.filter { $0.isLetter || $0.isNumber }.count >= 4 ? Array(kept) : nil
+    }
+
+    /// Tier 3: the same name but for what `folded` ignores ("text edit" is
+    /// TextEdit, "free form" Freeform). Two such apps are ambiguous.
+    static func normalized(_ query: String, in apps: [URL],
+                           signingTeamID: (URL) -> String? = ApplicationNames.signingTeamID) -> Hit {
+        guard let want = folded(query) else { return .none }
+        return single(apps.filter { folded(shownName($0)) == want }, signingTeamID: signingTeamID)
+    }
+
+    /// The most a guessed name may have: the brain keeps 80 characters, and
+    /// a cut name would not open the app.
+    static let guessLimit = 80
+
+    /// The one app a name no tier matched was probably meant to be, typed or
+    /// heard a little wrong ("Calculatr", "goole chrome"). Compared `folded`:
+    /// the same first character, the same number of "." ("notes.c" is not
+    /// Notes), and at most one edit, two from 8 characters. Only the closest
+    /// app counts, and only when it is one app: copies with the same name or
+    /// bundle id are one. Nil for a name `open` could not send back.
+    static func guess(_ name: String, in apps: [URL]) -> String? {
+        let query = name.trimmingCharacters(in: .whitespaces)
+        guard !query.contains("/"), !query.hasPrefix("~"), let want = folded(query),
+              want.count <= guessLimit + 2 else { return nil }
+        func dots(_ s: [Character]) -> Int { s.reduce(0) { $1 == "." ? $0 + 1 : $0 } }
+        var best = want.count >= 8 ? 2 : 1
+        var closest: [URL] = []
+        for url in apps {
+            guard let have = folded(shownName(url)), have.first == want.first, dots(have) == dots(want),
+                  let edits = distance(want, have, atMost: best) else { continue }
+            if edits < best { closest = [] }
+            best = edits
+            closest.append(url)
+        }
+        guard let first = closest.min(by: { shownName($0) < shownName($1) }) else { return nil }
+        let name = shownName(first)
+        func id(_ url: URL) -> String? { Bundle(url: url)?.bundleIdentifier?.lowercased() }
+        let firstID = id(first)
+        let oneApp = closest.allSatisfy { url in
+            shownName(url).caseInsensitiveCompare(name) == .orderedSame || (firstID?.isEmpty == false && id(url) == firstID)
+        }
+        guard oneApp, !name.isEmpty, name.count <= guessLimit,
+              name.rangeOfCharacter(from: CharacterSet(charactersIn: "/:~").union(.newlines)) == nil else { return nil }
+        return name
+    }
+
+    /// Edits from `a` to `b` (insert, delete, replace, or swap two
+    /// neighbours: optimal string alignment), or nil when more than `limit`.
+    static func distance(_ a: [Character], _ b: [Character], atMost limit: Int) -> Int? {
+        guard abs(a.count - b.count) <= limit else { return nil }
+        if a.isEmpty || b.isEmpty { return max(a.count, b.count) }
+        var d = [[Int]](repeating: [Int](repeating: 0, count: b.count + 1), count: a.count + 1)
+        for i in 0...a.count { d[i][0] = i }
+        for j in 0...b.count { d[0][j] = j }
+        for i in 1...a.count {
+            for j in 1...b.count {
+                let cost = a[i - 1] == b[j - 1] ? 0 : 1
+                d[i][j] = min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + cost)
+                if i > 1, j > 1, a[i - 1] == b[j - 2], a[i - 2] == b[j - 1] {
+                    d[i][j] = min(d[i][j], d[i - 2][j - 2] + 1)
+                }
             }
         }
-        switch byWord(query, in: apps, signingTeamID: signingTeamID) {
-        case .one(let url): return .app(path: url.path)
-        case .ambiguous: return nil
-        case .none: break
-        }
-        if case .one(let url) = exact(query, in: search(query).filter(isStandalone), signingTeamID: signingTeamID) {
-            return .app(path: url.path)
-        }
-        return nil
+        return d[a.count][b.count] <= limit ? d[a.count][b.count] : nil
     }
 
     enum Hit: Equatable { case none, one(URL), ambiguous }

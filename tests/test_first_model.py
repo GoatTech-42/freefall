@@ -118,6 +118,34 @@ def test_vision_model_prefers_the_local_default_then_a_vision_name():
     assert first_model.vision_model(["qwen3-vl:235b-cloud", "gemma3:4b"]) == "gemma3:4b"
 
 
+def test_an_ollama_cloud_tag_is_never_picked_as_local():
+    """`qwen3-vl:235b-cloud` looks like a vision model, but Ollama sends its
+    requests on to Ollama's servers: it is never the Local pick."""
+    assert first_model.vision_model(["qwen3-vl:235b-cloud"]) is None
+    assert first_model.vision_model(["qwen3-vl:cloud", "llava:cloud"]) is None
+    assert first_model.vision_model(["QWEN3-VL:235B-CLOUD ", "qwen2.5vl:7b"]) == "qwen2.5vl:7b"
+    assert first_model.vision_model(["qwen3-vl:235b-cloud", "qwen3-vl:4b-instruct"]) == "qwen3-vl:4b-instruct"
+    assert (
+        first_model.pick(lambda _: False, lambda: False, lambda: ["qwen3-vl:235b-cloud"], data={})
+        == first_model.DEMO_SPEC
+    )
+
+
+def test_the_cloud_rule_is_the_brains():
+    from freefall.safety import egress
+
+    for name in [
+        "gemma4:cloud",
+        "qwen3-vl:235b-cloud",
+        "Qwen3-VL:CLOUD",
+        " llava:13b-cloud ",
+        "qwen3-vl:4b-instruct",
+        "cloudy:7b",
+        "llava:13b",
+    ]:
+        assert first_model.ollama_cloud(name) == egress._ollama_cloud(name), name
+
+
 def test_the_app_uses_the_same_static_defaults_and_hints():
     launch = BRAIN_LAUNCH.read_text()
     for vendor, model in first_model.STATIC_DEFAULTS:

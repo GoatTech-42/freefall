@@ -133,6 +133,15 @@ def normalize_gemini_key(raw: str) -> str | None:
     return command_key(key) if key is not None else None
 
 
+def _line_key(key: str) -> str:
+    """Spell a normalized key the way a command line needs it.
+
+    The line parser splits arguments on commas, so a bare `,` leaves `press`,
+    `hold` and `release` with no key. Its key name `comma` parses back to `,`.
+    """
+    return "comma" if key == "," else key
+
+
 def _extract_xy(
     args: Mapping[str, Any], width: int, height: int, x_key: str = "x", y_key: str = "y"
 ) -> tuple[int, int] | None:
@@ -285,7 +294,7 @@ def action_to_lines(
         norm = normalize_gemini_key(raw_key) if isinstance(raw_key, str) else None
         if norm is None:
             return [_unsupported_say(action, data, f"unknown key {raw_key!r}")]
-        return [f"press {norm}"]
+        return [f"press {_line_key(norm)}"]
 
     if action in {"hotkey", "key_combination"}:
         raw_keys = data.get("keys")
@@ -303,21 +312,21 @@ def action_to_lines(
             if norm is None:
                 return [_unsupported_say(action, data, f"unknown key {p!r} in {raw_keys!r}")]
             normalized.append(norm)
-        return [f"press {'+'.join(normalized)}"]
+        return [f"press {'+'.join(_line_key(k) for k in normalized)}"]
 
     if action == "key_down":
         raw_key = data.get("key")
         norm = normalize_gemini_key(raw_key) if isinstance(raw_key, str) else None
         if norm is None:
             return [_unsupported_say(action, data, f"unknown key {raw_key!r}")]
-        return [f"hold {norm}"]
+        return [f"hold {_line_key(norm)}"]
 
     if action == "key_up":
         raw_key = data.get("key")
         norm = normalize_gemini_key(raw_key) if isinstance(raw_key, str) else None
         if norm is None:
             return [_unsupported_say(action, data, f"unknown key {raw_key!r}")]
-        return [f"release {norm}"]
+        return [f"release {_line_key(norm)}"]
 
     if action in {"wait", "wait_5_seconds"}:
         raw_sec = 5 if action == "wait_5_seconds" else data.get("seconds", 1)

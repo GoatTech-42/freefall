@@ -19,6 +19,7 @@ private extension Step {
         case .press: action = "Key press"
         case .pressElement: action = "Control press"
         case .focusElement: action = "Focus request"
+        case .menu: action = "Menu press"
         case .open: action = "Open request"
         case .copyRegion: action = "Copy request"
         case .hold: action = "Key hold"

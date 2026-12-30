@@ -423,9 +423,13 @@ public enum Apps {
     /// camera notch. A constant, so the read runs off the main thread.
     static let menuBarHeight: CGFloat = 38
 
-    public static func menuBarPanelApp() -> NSRunningApplication? {
+    /// Candidate processes of open menu bar panels (Control Center or one of
+    /// its modules, a menu extra), front to back and distinct, read from the
+    /// window list now (`ScreenTableFilter.menuBarPanels`). Freefall's own
+    /// windows and the app in front never count.
+    public static func menuBarPanelPIDs() -> [pid_t] {
         guard let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
-            as? [[String: Any]] else { return nil }
+            as? [[String: Any]] else { return [] }
         var apps: [pid_t: NSRunningApplication?] = [:]
         func app(_ pid: pid_t) -> NSRunningApplication? {
             if let a = apps[pid] { return a }
@@ -442,11 +446,14 @@ public enum Apps {
             return ScreenTableFilter.PanelWindow(pid: pid, rect: rect, layer: layer, alpha: alpha,
                                                  bundle: a?.bundleIdentifier, accessory: a?.activationPolicy == .accessory)
         }
-        let pid = ScreenTableFilter.menuBarPanel(windows, displays: displayBounds(),
-                                                 menuBarHeight: menuBarHeight,
-                                                 front: frontmost?.processIdentifier,
-                                                 own: ProcessInfo.processInfo.processIdentifier)
-        return pid.flatMap { app($0) }
+        return ScreenTableFilter.menuBarPanels(windows, displays: displayBounds(),
+                                               menuBarHeight: menuBarHeight,
+                                               front: frontmost?.processIdentifier,
+                                               own: ProcessInfo.processInfo.processIdentifier)
+    }
+
+    public static func menuBarPanelApp() -> NSRunningApplication? {
+        menuBarPanelPIDs().first.flatMap { NSRunningApplication(processIdentifier: $0) }
     }
 
     /// On-screen windows that can cover an element (ScreenTableFilter.covers:

@@ -8,6 +8,7 @@ import re
 from datetime import datetime, timedelta
 
 from ..commands import MAX_STROKE_POINTS, MAX_STROKES_PER_TURN
+from ..elements import BROWSER_APP_NAMES
 from .. import platforms
 from ..types import Frame
 
@@ -67,6 +68,8 @@ press KEY[+KEY]           (e.g. press {modifier}+l, press return, press {modifie
 hold KEY | release KEY    (modifiers only, release what you hold)
 hold mouse [left|right|middle] | release mouse   (press or release a button at the pointer; move while held drags)
 wait MS                   (max 10000)
+wait_for "text" [MS]      (wait up to 5000 ms for visible text to appear; skips rest on timeout)
+wait_gone "text" [MS]     (wait up to 5000 ms for visible text to disappear; skips rest on timeout)
 inspect X Y W H           (zoom into a region; you get it next turn)
 say "short reply"         (spoken/printed to the user, keep it brief)
 note "text"               (remember something for later turns)
@@ -154,7 +157,8 @@ SYSTEM_PROMPT = _platform_prompt()
 # With the Freefall app as the client, `open "Name"` opens and switches apps in
 # every mode. The terminal runner has no such command and keeps Spotlight.
 _MAC_SPOTLIGHT_LINE = """- Prefer keyboard shortcuts: cmd+space opens Spotlight, cmd+l focuses a browser address bar, cmd+t opens a new tab, cmd+tab switches apps."""
-_MAC_OPEN_LINES = """- To open an app or a folder, or to switch to an app, write open "Name" (open "Safari", open "TextEdit", open "Downloads"). Never use Spotlight (cmd+space) or cmd+tab for that: system-wide shortcuts do not reach the app you are working in.
+_MAC_OPEN_LINES = """- Use menu "File > Save" for an exact app menu path (two or three titles, even when collapsed). Wait for confirmation and check the result.
+- To open an app or a folder, or to switch to an app, write open "Name" (open "Safari", open "TextEdit", open "Downloads"). Never use Spotlight (cmd+space) or cmd+tab for that: system-wide shortcuts do not reach the app you are working in.
 - To copy text, select it and press cmd+c, never copy a region: copy X Y W H puts a picture on the clipboard, so a paste gives an image, never the text. Select it while its app is in front: a whole line or paragraph (a headline, a title) with three clicks on it, click X Y left x3, which never cuts a word off; part of a line by a drag from its first to its last character. Or read it in the element list and type it in the other app instead of pasting. Once another window covers the text, never inspect a window behind it: open the first app again to read it.
 - In Finder, cmd+x does nothing to a file. To move one, select it, press cmd+c, go to the target folder, then press cmd+option+v; or drag the file onto the folder. Select the file with press #N on its own entry in the element list, not a click on its name: a click on the name of a selected file starts a rename (click an empty part of the window to leave it). Go to the target folder with press #N on its sidebar entry, the number from this turn's list (the sidebar order changes between runs), or with open "Documents"; paste only once the list shows that folder's files, and then press cmd+option+v at once: the file stays in its old folder until that paste moves it, so seeing it there is no reason to copy it again. drag takes screen points (drag X1 Y1 X2 Y2), never #N.
 - To reach another window of the same app, press cmd+grave (cmd and the ` key) to cycle its windows, or search the menus with cmd+shift+/ for the window's name.
@@ -544,6 +548,12 @@ def build_context(
     lines.append(label + ("; ".join(confirmed[-12:]) if confirmed else "none"))
     if feedback:
         lines.append("Feedback: " + " | ".join(feedback[-6:]))
+    if not guide and elements_app in BROWSER_APP_NAMES and any(c.startswith('open "') for c in confirmed[-12:]):
+        lines.append(
+            'Before switching apps, use note "facts" for the non-sensitive page details you need later. '
+            'Read table cells on the same row together. Switch with open "Name" instead of clicking the Dock. '
+            "After switching tabs, check the page title and content before using its new element numbers."
+        )
     for h in hints or []:
         lines.append(h)
     lines.append(now_line())

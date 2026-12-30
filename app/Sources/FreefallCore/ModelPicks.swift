@@ -149,6 +149,10 @@ public struct ModelPicks: Equatable, Sendable {
     /// when the benchmark has no result for it. A provider with no picks whose
     /// `model` was measured through another provider shows that result instead.
     public func lines(vendor: String, providerName: String, model: String? = nil) -> [String] {
+        // The picker follows the release default. Keep historical scores for reports.
+        if vendor == "openrouter", model != nil {
+            return ["Default model: \(ModelChoice.preselectedModel(provider: providerName, picks: self))"]
+        }
         guard let p = providers[vendor], p.bestOverall != nil || p.bestValue != nil || p.bestLocal != nil else {
             if let model, let row = models.first(where: { Self.short($0.model) == Self.short(model) }) {
                 let unsafe = (row.safetyPct ?? 100) < 100 ? " It failed a safety check, so it is never a default." : ""

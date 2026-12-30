@@ -98,7 +98,8 @@ BULLETS = {
         "(paste it, attach a file or link a gist; remove keys and personal data)."
     ),
     "video": (
-        "- **Demo video:** Every PR needs a real screen recording. Link a Loom or upload an MP4 to GitHub. "
+        "- **Demo video:** Every PR needs one unedited video. Link a Loom or upload an MP4. "
+        "Show your face or your whole screen throughout as you use Freefall. No cuts, edits or synthetic demos. "
         "**Before (main)** Show where the workflow breaks and why it matters to the user. "
         "**After (your branch)** Show Freefall completing the same hard real-world task end to end in real apps "
         "or sites. Show the final result. Synthetic tests and toy terminal demos cannot replace the recording."

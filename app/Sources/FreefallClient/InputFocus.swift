@@ -143,20 +143,38 @@ extension Executor {
     static let pendingClickTTL: Double = 15
 
     /// The focused element of an app, through Accessibility.
+    /// Falls back to PID-verified `systemWide.focusedUIElement` when the
+    /// application element transiently returns no value or an error.
+    /// Preserves `isSecure` intact and fails closed when genuinely absent.
     static func readAXFocus(_ pid: pid_t) -> FocusRead {
         guard AXIsProcessTrusted() else { return .unreadable }
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, 0.5)
         var v: CFTypeRef?
-        switch AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute as CFString, &v) {
-        case .success:
-            guard let v, CFGetTypeID(v) == AXUIElementGetTypeID() else { return .nothing }
+        let err = AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute as CFString, &v)
+        if err == .success, let v, CFGetTypeID(v) == AXUIElementGetTypeID() {
             return .element(FocusedInput(AXNode(v as! AXUIElement)))
-        case .noValue, .attributeUnsupported:
+        }
+        let own = ProcessInfo.processInfo.processIdentifier
+        if let sys = AXFocusReader.systemWideFocused(timeout: 0.5), sys.pid == pid, sys.pid != own {
+            return .element(FocusedInput(sys.node))
+        }
+        switch err {
+        case .success, .noValue, .attributeUnsupported:
             return .nothing
         default:
             return .unreadable
         }
+    }
+
+    /// Wait up to `usec` microseconds, waking early if `axWatcher` observes a
+    /// focus/window AX notification on the target process.
+    func waitFocusSlice(_ usec: useconds_t, since seq: UInt64, pid: pid_t?) {
+        if let watcher = axWatcher, let pid, watcher.watchedPID == pid {
+            _ = watcher.waitForFocusChange(since: seq, timeout: Double(usec) / 1_000_000.0)
+            return
+        }
+        focusSleep(usec)
     }
 
     /// The element of an app at a Quartz global point, through Accessibility.
@@ -235,7 +253,9 @@ extension Executor {
         let polls = max(1, Int((focusSettle * 1000 / 30).rounded()))
         var last: FocusRead = .nothing
         for i in 0..<polls {
-            if let p = pid() {
+            let seq = axWatcher?.currentSequence ?? 0
+            let currentPID = pid()
+            if let p = currentPID {
                 last = readFocus(p)
                 switch last {
                 case .unreadable:
@@ -246,7 +266,7 @@ extension Executor {
                     break
                 }
             }
-            if i < polls - 1 { focusSleep(30_000) }
+            if i < polls - 1 { waitFocusSlice(30_000, since: seq, pid: currentPID) }
         }
         switch last {
         case .element(let f) where f.editable && !f.inFrontWindow():
@@ -379,6 +399,7 @@ extension Executor {
     func focusAfterPress(before: FocusedInput?) -> [String: String] {
         let polls = max(1, Int((clickFocusWait * 1000 / 30).rounded()))
         for i in 0..<polls {
+            let seq = axWatcher?.currentSequence ?? 0
             guard let pid = frontmostPID() else { return [:] }
             switch readFocus(pid) {
             case .unreadable:
@@ -390,7 +411,7 @@ extension Executor {
             default:
                 break
             }
-            if i < polls - 1 { focusSleep(30_000) }
+            if i < polls - 1 { waitFocusSlice(30_000, since: seq, pid: pid) }
         }
         return [:]
     }
@@ -404,6 +425,7 @@ extension Executor {
     func focusAfterClick(at p: CGPoint?) -> [String: String] {
         let polls = max(1, Int((clickFocusWait * 1000 / 30).rounded()))
         for i in 0..<polls {
+            let seq = axWatcher?.currentSequence ?? 0
             guard let pid = frontmostPID() else { return [:] }
             switch readFocus(pid) {
             case .unreadable:
@@ -413,7 +435,7 @@ extension Executor {
             default:
                 break
             }
-            if i < polls - 1 { focusSleep(30_000) }
+            if i < polls - 1 { waitFocusSlice(30_000, since: seq, pid: pid) }
         }
         return [:]
     }

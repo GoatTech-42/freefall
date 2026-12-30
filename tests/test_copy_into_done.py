@@ -110,6 +110,73 @@ def test_a_fragment_inside_a_line_is_a_legitimate_copy():
     assert dp.copy_not_pasted("copy the code into the form", lines, [dict(role="AXTextField", value="R-4417")]) is None
 
 
+FORM_TASK = "Copy the reference number into the Memo field"
+REFERENCE = dict(role="AXStaticText", title="Reference", value="RC-2038", x=10, y=30, w=130, h=24)
+MEMO = dict(role="AXTextField", title="Memo", x=10, y=80, w=250, h=24)
+
+
+def form_copied():
+    return copied("RC-2038", table(dict(REFERENCE, n=1), dict(MEMO, n=2), seq=1))
+
+
+def test_the_source_still_on_screen_is_not_the_paste():
+    # #3624: the unchanged Reference label held the copied text, so an empty
+    # or unrelated Memo passed as done.
+    for memo in ("", "unrelated"):
+        why = dp.copy_not_pasted(FORM_TASK, form_copied(), [dict(REFERENCE), dict(MEMO, value=memo)])
+        assert why is not None and "no field after the paste holds" in why, memo
+        assert "RC-2038" not in why
+
+
+def test_a_paste_beside_the_visible_source_or_without_it_stands():
+    assert dp.copy_not_pasted(FORM_TASK, form_copied(), [dict(REFERENCE), dict(MEMO, value="RC-2038")]) is None
+    assert dp.copy_not_pasted(FORM_TASK, form_copied(), [dict(MEMO, value="RC-2038")]) is None
+    for memo in ("", "unrelated"):
+        assert dp.copy_not_pasted(FORM_TASK, form_copied(), [dict(MEMO, value=memo)]) is not None, memo
+
+
+def test_pasting_into_a_second_untitled_same_role_field_stands():
+    first = dict(role="AXTextField", value="RC-2038", x=10, y=20, w=80, h=20)
+    second = dict(role="AXTextField", value="", x=10, y=50, w=80, h=20)
+    lines = copied("RC-2038", table(dict(first, n=1), dict(second, n=2), seq=1))
+    assert (
+        dp.copy_not_pasted(
+            "Copy the code into the second field",
+            lines,
+            [dict(first), dict(second, value="RC-2038")],
+        )
+        is None
+    )
+    assert dp.copy_not_pasted("Copy the code into the second field", lines, [dict(first), dict(second)]) is not None
+    # Coord-less synthetic rows with the same role and text still count by multiplicity.
+    no_xy_src = type("T", (), {"elements": {1: dict(role="AXTextField", value="RC-2038")}})()
+    no_xy_lines = copied("RC-2038", no_xy_src)
+    assert (
+        dp.copy_not_pasted(
+            "Copy the code into the second field",
+            no_xy_lines,
+            [dict(role="AXTextField", value="RC-2038"), dict(role="AXTextField", value="RC-2038")],
+        )
+        is None
+    )
+    assert (
+        dp.copy_not_pasted(
+            "Copy the code into the second field",
+            no_xy_lines,
+            [dict(role="AXTextField", value="RC-2038")],
+        )
+        is not None
+    )
+
+
+def test_cross_window_paste_into_untitled_editor_at_new_position_stands():
+    win1 = dict(role="AXTextArea", value="RC-2038", x=100, y=100, w=200, h=120)
+    win2 = dict(role="AXTextArea", value="RC-2038", x=122, y=122, w=200, h=120)
+    lines = copied("RC-2038", table(dict(win1, n=1), seq=1, size=(600, 400)))
+    assert dp.copy_not_pasted("Copy the code into a new document", lines, [dict(win2)]) is None
+    assert dp.copy_not_pasted("Copy the code into a new document", lines, [dict(win1)]) is not None
+
+
 def test_the_dispatcher_takes_the_text_out_of_observed():
     observed = {"copied": "text", "copied_text": "Local library opens late", "copied_chars": "24"}
     assert take_copied_text("press", observed) == "Local library opens late"

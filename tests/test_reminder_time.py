@@ -22,6 +22,34 @@ def test_the_asked_time():
     assert done_state.asked_time("remind me at 9 am and at 5 pm") is None  # two times: not judged
 
 
+# A space before PM read "at 9:30 PM" as 9:30 AM: the 24-hour "at H:MM"
+# alternative took "at 9:30" first (public issue #3642).
+def test_a_space_before_pm_does_not_reverse_the_reminder_check():
+    task = "remind me to call mum tomorrow at 9:30 PM"
+    morning = {"role": "AXCell", "label": "Incomplete, call mum, Reminders, Tomorrow at 9:30 AM"}
+    evening = {"role": "AXCell", "label": "Incomplete, call mum, Reminders, Tomorrow at 9:30 PM"}
+    assert done_state.against_task(task, [morning]) == "the reminder shows another time than 9:30 PM"
+    assert done_state.against_task(task, [evening]) is None
+
+
+def test_midnight_and_two_distinct_times_with_minutes():
+    assert done_state.asked_time("remind me at 12:15 a.m. to stretch") == (0, 15)
+    assert done_state.asked_time("remind me at 12:15 PM to stretch") == (12, 15)
+    assert done_state.asked_time("remind me at 9:30 am and at 9:30 pm") is None
+
+
+def test_at_with_minutes_and_a_period_or_none():
+    assert done_state.asked_time("remind me at 21:30 to stretch") == (21, 30)
+    assert done_state.asked_time("remind me at 14:30 to stretch") == (14, 30)
+    assert done_state.asked_time("remind me at 9:30 to stretch") == (9, 30)
+    assert done_state.asked_time("remind me at 9:30pm to stretch") == (21, 30)
+    assert done_state.asked_time("remind me at 9:30 PM to stretch") == (21, 30)
+    assert done_state.asked_time("remind me at 9:30 p.m. to stretch") == (21, 30)
+    assert done_state.asked_time("remind me at 9:30 a.m. to stretch") == (9, 30)
+    # "at" inside a word is not "at": the AM/PM time alone is read.
+    assert done_state.asked_time("remind me to chat 9:30 PM") == (21, 30)
+
+
 def test_another_time_is_refused():
     row = {"role": "AXCell", "label": "Incomplete, call mum, Reminders, Tomorrow at 10:00 AM"}
     why = done_state.reminder_wrong_time(TASK, [row])

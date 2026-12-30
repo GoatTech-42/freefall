@@ -32,6 +32,7 @@ pub mod front;
 pub mod hooks;
 pub mod keys;
 pub mod launch;
+pub mod layout;
 pub mod names;
 pub mod secrets;
 pub mod surface;

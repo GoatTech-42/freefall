@@ -222,7 +222,7 @@ import Testing
         let e = executor(.drive, opens: opens)
         let resolve = e.resolveOpen
         let notes = URL(fileURLWithPath: "/System/Applications/Notes.app")
-        e.resolveOpen = { $0.lowercased() == "notes" ? .app(path: notes.path) : resolve($0) }
+        e.resolveOpen = { $0.lowercased() == "notes" ? .app(path: notes.path) : try resolve($0) }
         let page = try #require(URL(string: "https://example.com/a"))
         // The real check: Notes opens no web links.
         #expect(!e.isBrowser(notes, page))

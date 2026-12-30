@@ -302,6 +302,17 @@ private func runOverlayErrorReset(_ state: AppState) {
     state.endLive(notify: false)
 }
 
+@MainActor @Test func talkDoesNotDismissAConfirmation() {
+    let state = watchState(FakeMic())
+    #expect(state.countdown == 10)
+    state.overlay.model.requestConfirm(id: "close", summary: "Quit Calculator", countdown: 10)
+    state.startListening()
+    #expect(state.overlay.draws == 1)
+    #expect(!state.listening)
+    #expect(state.overlay.model.confirm?.id == "close")
+    #expect(state.overlay.model.state == .waiting)
+}
+
 @MainActor @Test func theFirstWarningNeverAnswersAPendingConfirmation() {
     let mic = FakeMic()
     let state = watchState(mic)

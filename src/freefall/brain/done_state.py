@@ -291,8 +291,12 @@ def reminder_wrong_day(task: str, rows: list[dict], today: datetime.date | None 
 
 
 # The time a task asks for: "at 9 am", "9:30pm", "at 21:00", noon, midnight.
+# Start the AM/PM alternative at "at" too, or the 24-hour alternative
+# consumes "at 9:30" before the matcher reaches the "PM" in "at 9:30 PM".
+# Only the groups are read, never the span of the match.
 _ASKED_TIME = re.compile(
-    r"\b(\d{1,2})(?::(\d\d))?\s*([ap])\.?\s*m\b\.?|\bat\s+(\d{1,2}):(\d\d)\b|\b(noon|midnight)\b", re.IGNORECASE
+    r"\b(?:at\s+)?(\d{1,2})(?::(\d\d))?\s*([ap])\.?\s*m\b\.?|\bat\s+(\d{1,2}):(\d\d)\b|\b(noon|midnight)\b",
+    re.IGNORECASE,
 )
 # A time as Reminders shows it: "9:00 AM", "21:00".
 _SHOWN_TIME = re.compile(r"\b(\d{1,2}):(\d\d)(?:\s*([AP])\.?M\b)?", re.IGNORECASE)
@@ -619,6 +623,31 @@ def open_target(task: str) -> str | None:
     return phrase.strip(" \"'`“”‘’.!?").casefold() or ""
 
 
+def explicit_address(task: str) -> str | None:
+    """The host and path of an http(s) address the task opens ("open
+    https://docs.example.org/team/guide"), in the form active_page reads:
+    lower-case host with no www., decoded path, no trailing slash, query or
+    fragment. None for a named destination or no open."""
+    from urllib.parse import unquote, urlsplit
+
+    m = _OPEN_WEB.search(task or "")
+    url = re.match(r"https?://[^\s]+", m[1], re.I) if m else None
+    if not url:
+        return None
+    try:
+        page = urlsplit(url[0].rstrip(".,;:!?)\"'”’"))
+        host = page.hostname
+    except ValueError:
+        return None
+    if not host or page.username:
+        return None
+    return _address_key(host + unquote(page.path).rstrip("/"))
+
+
+def _address_key(address: str) -> str:
+    return address.casefold().removeprefix("www.")
+
+
 def active_page(rows: list[dict]) -> tuple[str, str]:
     """Only the focused browser window, or a single unambiguous address
     and web area on older clients. Never a link, background tab or query."""
@@ -688,6 +717,13 @@ def navigation_reason(brain: loop.Brain) -> str | None:
     changed = [b for a, b in pairs if a != b]
     if not changed:
         return _NAV_SAME
+    if (address := explicit_address(brain.task or "")) is not None:
+        # An explicit address names one page: its host and its path in
+        # order. A title or an address that holds the same words elsewhere
+        # (another host, a reversed path, a subpage) is another page.
+        if not new[0]:
+            return _NAV_UNREAD
+        return None if _address_key(new[0]) == address else _NAV_WRONG
     words = set(re.findall(r"[^\W_]+", target.casefold()))
     if generic and not words:
         return None  # An unnamed click has only the page change to verify.
@@ -789,6 +825,7 @@ _JSON_EDIT = re.compile(
 _DIRTY = "the active editor document still has unsaved changes"
 _READBACK = "the saved editor document does not show the requested value"
 _SAVE_UNKNOWN = "the editor has not confirmed the save in the requested document"
+_SIBLINGS = "the saved editor document lost or changed settings the task did not ask to change"
 
 
 def json_edit(task: str) -> re.Match | None:
@@ -807,16 +844,38 @@ def editor_save(brain: loop.Brain) -> str | None:
     rec = table_proof.record_for(brain)
     frame = brain.ring.newest()
     rows = rows_after_input(brain)
+    # A follow-up can start in a duplicate while an earlier save was
+    # interrupted. A replacement in that copy does not prove the original.
+    replacement = re.search(r"""\b(?:change|replace)\s+['"]([^'"]+)['"]\s+(?:to|with)\s+['"]([^'"]+)['"]""", task, re.I)
+    original = re.search(r"\b(?:editable )?original\b", task, re.I)
+    version = re.search(r"\bversion of (?:[^\s]+/)?([^/\s]+\.\w+) to (v\d+)\b", task, re.I)
+    revision = bool(version or (replacement and original))
     if not rec.lines:
-        return None
+        return _SAVE_UNKNOWN if revision else None
     before = rec.lines[-1].table
     known_editor = before and any(r.get("editor_file") for r in before.elements.values())
     fields = [r for r in rows or [] if r.get("editor_file") and not r.get("covered")]
     if not rows or len(fields) != 1 or frame is None or not brain._shows_last_input(frame):
-        return _SAVE_UNKNOWN if known_editor and json_edit(task) else None
+        return _SAVE_UNKNOWN if revision or (known_editor and json_edit(task)) else None
     field = fields[0]
     if field.get("editor_dirty") is True:
         return _DIRTY
+    if revision:
+        if field.get("editor_dirty") is not False or not rec.same_task(task) or rec.changed:
+            return _SAVE_UNKNOWN
+        value = field.get("value") or ""
+        if version and (field["editor_file"] != version[1] or version[2] not in value.split()):
+            return _READBACK
+        if replacement and original:
+            # Never guess the original from a copy's title or the file
+            # mentioned only in a "leave untouched" instruction.
+            initial = rec.lines[0].table
+            sources = [r for r in initial.elements.values() if r.get("editor_file")] if initial else []
+            if len(sources) != 1 or sources[0]["editor_file"] != field["editor_file"]:
+                return _SAVE_UNKNOWN
+            old = sources[0].get("value") or ""
+            if replacement[1] not in old or value != old.replace(replacement[1], replacement[2]):
+                return _READBACK
     edit = json_edit(task)
     if not edit:
         return None
@@ -834,6 +893,9 @@ def editor_save(brain: loop.Brain) -> str | None:
         or any(r.get("layer") or r.get("dialog") for r in rows)
     ):
         return _SAVE_UNKNOWN
+    baseline = _edited_document(rec.lines, edit[3])
+    if baseline is None:
+        return _SAVE_UNKNOWN
     try:
         # Keep duplicate keys: two different values cannot prove the edit.
         text = field.get("value", "")
@@ -842,11 +904,69 @@ def editor_save(brain: loop.Brain) -> str | None:
         items = json.loads(text, object_pairs_hook=lambda pairs: pairs)
         values = [value for key, value in items if key == edit[1]]
         wanted = json.loads(edit[2].lower())
+        saved, start = json.loads(text), json.loads(baseline)
     except (ValueError, TypeError):
         return _SAVE_UNKNOWN
     if len(values) != 1 or type(values[0]) is not type(wanted) or values[0] != wanted:
         return _READBACK
+    # The task names one setting: every other one the document showed
+    # before the first edit is still there with the same value. Key order
+    # and whitespace do not count.
+    if not isinstance(start, dict) or not isinstance(saved, dict):
+        return _SAVE_UNKNOWN
+    if any(k != edit[1] and (k not in saved or _typed(saved[k]) != _typed(v)) for k, v in start.items()):
+        return _SIBLINGS
     return ""
+
+
+# Keys that select, move or delete inside the document. Any other line
+# (a click, a tab or window shortcut, Return in a dialog) may change which
+# document the editor shows, so it cannot sit between the edit and the save.
+_IN_DOCUMENT_KEYS = frozenset(
+    "cmd command ctrl control shift alt option a z left right up down home end pageup pagedown "
+    "backspace delete forwarddelete".split()
+)
+
+
+def _stays_in_document(line) -> bool:
+    if line.verb in ("type", "el_type"):
+        return True
+    return line.verb == "press" and bool(line.keys) and {k.casefold() for k in line.keys} <= _IN_DOCUMENT_KEYS
+
+
+def _edited_document(lines: list, file: str) -> str | None:
+    """The requested document's text as the first typing line saw it, when
+    that line, every line after it up to the closing save, and every line
+    before it in its own turn could not have switched to another document,
+    and each typing line and the save were planned on a table whose one
+    editor shows the requested file. None: the edit or the save may have
+    gone to another document."""
+    typed = [i for i, r in enumerate(lines) if r.verb in ("type", "el_type")]
+    if not typed:
+        return None
+    first, save = typed[0], len(lines) - 1
+    if not all(_stays_in_document(r) for r in lines[first:save]):
+        return None
+    if not all(_stays_in_document(r) for r in lines[:first] if r.turn == lines[first].turn):
+        return None
+    shown = None
+    for i in [*typed, save]:
+        table = lines[i].table
+        rows = [r for r in table.elements.values() if r.get("editor_file") and not r.get("covered")] if table else []
+        if len(rows) != 1 or rows[0]["editor_file"] != file:
+            return None
+        if i == first:
+            shown = rows[0].get("value")
+    return shown if isinstance(shown, str) else None
+
+
+def _typed(value: object) -> object:
+    """A JSON value compared by type as well: 1, 1.0 and true differ."""
+    if isinstance(value, dict):
+        return ("object", sorted((k, _typed(v)) for k, v in value.items()))
+    if isinstance(value, list):
+        return ("array", [_typed(v) for v in value])
+    return (type(value).__name__, value)
 
 
 def new_event_popover(rows: list[dict]) -> bool:
@@ -942,15 +1062,18 @@ def _items(text: str) -> list[str]:
 
 
 def _tab_pages(brain: loop.Brain, match: re.Match, rows: list[dict]) -> bool:
-    from urllib.parse import urlsplit
+    from urllib.parse import unquote, urlsplit
     from ..instant import is_browser
     from . import table_proof
 
     names = {_flat(name) for name in _items(match[1])}
+    # One page name per requested tab: "User Guide" and "User-Guide" name
+    # the same page, so one URL would answer both.
+    pages = {_page_name(name) for name in names}
     count = match[3].casefold()
     expected = int(count) if count.isdecimal() and len(count) <= 2 else _NUMBER_WORDS.get(count)
     front = brain.frontmost_app()
-    if not is_browser(front) or len(names) != expected:
+    if not is_browser(front) or len(names) != expected or len(pages) != len(names):
         return False
     # A page link or a prior visit is not a tab. Require distinct current
     # tabs and a matching browser address observed for each destination.
@@ -974,9 +1097,15 @@ def _tab_pages(brain: loop.Brain, match: re.Match, rows: list[dict]) -> bool:
         except ValueError:
             continue
         if url.scheme in {"http", "https"} and url.netloc.casefold() == host:
-            page = url.path.rstrip("/").rsplit("/", 1)[-1].casefold()
-            seen.add(page.removesuffix(".html").removesuffix(".htm"))
-    return names <= seen
+            page = unquote(url.path.rstrip("/").rsplit("/", 1)[-1]).casefold()
+            seen.add(_page_name(page.removesuffix(".html").removesuffix(".htm")))
+    return pages <= seen
+
+
+def _page_name(text: str) -> str:
+    """A tab title or URL basename as words: "User Guide", "user-guide",
+    "user_guide" and "User%20Guide" (decoded) are the same page name."""
+    return " ".join(re.split(r"[\s_-]+", _flat(text).strip(" _-")))
 
 
 def content_result(brain: loop.Brain) -> str | None:
@@ -1106,9 +1235,16 @@ def switch_result(brain: loop.Brain) -> str | None:
     return _TAB_CONTENT
 
 
+def revision_dependency(previous: bool, task: str) -> bool:
+    """Only carry an unfinished edit into a step that depends on its output."""
+    return previous and bool(re.search(r"\b(?:that saved|editable original|frozen copy|that revision)\b", task, re.I))
+
+
 def unconfirmed(brain: loop.Brain) -> str | None:
     """Why the table read after the last input contradicts the done, or None
     when the done stands."""
+    if getattr(brain, "unfinished_revision", False):
+        return "an earlier revision required by this step did not finish. Check the original and its saved copy"
     if why := navigation_reason(brain) or editor_save(brain) or content_result(brain):
         brain._log("done_state", ok=False, why=why)
         brain._refused_why = why

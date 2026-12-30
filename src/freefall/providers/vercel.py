@@ -18,10 +18,9 @@ import json
 from typing import Any, AsyncIterator, Sequence
 
 from ..commands import quote
-from ..redact import redact_provider_text
 from ._http import sse_json
 from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec
-from .openai_compatible import OpenAICompatibleProvider
+from .openai_compatible import OpenAICompatibleProvider, stream_error_text
 
 BASE_URL = "https://ai-gateway.vercel.sh/v1"
 KEY_ENV = "AI_GATEWAY_API_KEY"
@@ -107,9 +106,7 @@ class VercelProvider(OpenAICompatibleProvider):
             model_spec=self.name,
         ):
             if "error" in ev:
-                err = ev["error"]
-                msg = err.get("message", "") if isinstance(err, dict) else str(err)
-                raise ProviderError(f"vercel error: {redact_provider_text(msg)[:200]}")
+                raise ProviderError(f"vercel error: {stream_error_text(ev['error'])}")
             for choice in ev.get("choices") or []:
                 delta = choice.get("delta") or {}
                 text = delta.get("content")

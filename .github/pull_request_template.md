@@ -15,7 +15,9 @@ from everything you paste.
 
 ## Demo video
 
-<!-- Every PR needs a real screen recording. Link a Loom or upload an MP4.
+<!-- Every PR needs one unedited video. Link a Loom or upload an MP4.
+     Show your face or your whole screen throughout as you use Freefall.
+     No cuts, edits or synthetic demos. Hide private data before recording.
      Before (main): Show where the workflow breaks and why it matters to the user.
      After (your branch): Show Freefall completing the same hard real-world task
      end to end in real apps or sites. Show the final result.
@@ -48,7 +50,7 @@ from everything you paste.
 
 ## Checklist
 
-- [ ] My recording shows the failure on main and Freefall completing the same task on my branch.
+- [ ] My unedited video shows my face or my whole screen throughout, including the failure on main and Freefall completing the same task on my branch.
 - [ ] One topic, no unrelated changes, and nothing in release, signing, CI or secrets.
 - [ ] A test in this PR fails on main and passes here; `make ci` passes on my machine.
 - [ ] Tests stay offline: fake provider, synthetic frames, no network, no real input.

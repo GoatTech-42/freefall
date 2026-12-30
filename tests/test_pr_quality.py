@@ -335,7 +335,9 @@ def test_recording_policy_in_missing_video_comment_and_contributor_docs(q):
     comment = q.missing_comment(ev(q, body(video="")), NOW, NOW)
     for source in (comment, TEMPLATE.read_text(), (ROOT / "CONTRIBUTING.md").read_text()):
         text = " ".join(source.lower().split())
-        assert "every pr needs a real screen recording" in text
+        assert "every pr needs one unedited video" in text
+        assert "show your face or your whole screen throughout as you use freefall" in text
+        assert "no cuts, edits or synthetic demos" in text
         assert "loom" in text and "mp4" in text
         assert "before (main)" in text and "where the workflow breaks" in text
         assert "after (your branch)" in text and "same hard real-world task end to end" in text

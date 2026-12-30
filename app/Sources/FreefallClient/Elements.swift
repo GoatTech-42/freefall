@@ -54,7 +54,7 @@ public enum ElementReader {
         guard let bundle = app.bundleIdentifier, !rows.isEmpty else { return }
         let browser = Executor.addressBarBrowsers.contains(bundle)
         let editors = ["com.microsoft.VSCode", "com.microsoft.VSCodeInsiders", "com.todesktop.230313mzl4w4u92"]
-        guard browser || bundle == "com.apple.finder" || editors.contains(bundle) else { return }
+        guard browser || bundle == "com.apple.TextEdit" || bundle == "com.apple.finder" || editors.contains(bundle) else { return }
         let root = AXNode.application(pid: app.processIdentifier)
         AXUIElementSetMessagingTimeout(root.element, 0.1)
         guard let window = root.node(kAXFocusedWindowAttribute), window.pid == app.processIdentifier,
@@ -68,6 +68,17 @@ public enum ElementReader {
             }) else { return }
             let value = CFPreferencesCopyAppValue("AppleShowAllFiles" as CFString, bundle as CFString)
             rows[i].info.finder_shows_hidden = finderVisibility(value)
+            return
+        }
+        if bundle == "com.apple.TextEdit" {
+            guard let url = window.string(kAXDocumentAttribute).flatMap({ URL(string: $0) }),
+                  url.isFileURL, !url.lastPathComponent.isEmpty,
+                  let focus = root.focused, let owner = focus.node(kAXWindowAttribute),
+                  CFEqual(owner.element, window.element),
+                  let i = rows.firstIndex(where: { $0.info.role == "AXTextArea" && CFEqual($0.ref.element, focus.element) })
+            else { return }
+            rows[i].info.editor_file = url.lastPathComponent
+            rows[i].info.editor_dirty = window.attr("AXEdited") as? Bool
             return
         }
         if browser {

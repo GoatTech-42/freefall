@@ -34,6 +34,17 @@ public struct MenuSnapshot: Equatable, @unchecked Sendable {
 /// screenshot pixels. The brain matches spoken targets ("the search field",
 /// "the second result") against these before it pays for a grounding model.
 public enum AXSearch {
+    /// A table may expose the same text through both rows and columns.
+    /// Compare AX identity within this walk only. Equal text in distinct
+    /// cells must survive, as must every interactive or sensitive control.
+    struct WebTextVisits {
+        private var seen = Set<AXUIElement>()
+
+        mutating func include(_ node: AXNode, role: String, browser: Bool) -> Bool {
+            !browser || role != "AXStaticText" || seen.insert(node.element).inserted
+        }
+    }
+
     /// AXSlider is listed with its value (System Settings' Output volume
     /// slider, case real-046: only its Decrease and Increase buttons were).
     static let roles: Set<String> = AXNode.textRoles.union(AXNode.pressRoles).union([
@@ -85,8 +96,10 @@ public enum AXSearch {
         role == "AXStaticText" && underList && layer != nil && pressable()
     }
 
-    public static func elements(of a: NSRunningApplication?, mapping: Mapping?, limit: Int = 300, maxNodes: Int = 4000) -> (String?, [AXElementInfo]) {
-        let (name, found) = collect(of: a, mapping: mapping, limit: limit, maxNodes: maxNodes)
+    public static func elements(of a: NSRunningApplication?, mapping: Mapping?, limit: Int = 300, maxNodes: Int = 4000,
+                                messagingTimeout: Float? = nil) -> (String?, [AXElementInfo]) {
+        let (name, found) = collect(of: a, mapping: mapping, limit: limit, maxNodes: maxNodes,
+                                    messagingTimeout: messagingTimeout)
         return (name, found.map(\.1))
     }
 
@@ -223,16 +236,19 @@ public enum AXSearch {
     /// `menuOpener`: the page's menu button whose press just opened its menu
     /// (Executor.openMenuOpener); the menu found near it is walked first.
     static func collect(of a: NSRunningApplication?, mapping: Mapping?, limit: Int, maxNodes: Int,
-                        menuOpener: AXNode? = nil) -> (String?, [(AXNode, AXElementInfo)]) {
+                        menuOpener: AXNode? = nil, messagingTimeout: Float? = nil) -> (String?, [(AXNode, AXElementInfo)]) {
         guard let a, let m = mapping else { return (nil, []) }
         let root = AXNode.application(pid: a.processIdentifier)
+        if let messagingTimeout { AXUIElementSetMessagingTimeout(root.element, messagingTimeout) }
         var out: [(AXNode, AXElementInfo)] = []
+        let browser = Executor.addressBarBrowsers.contains(a.bundleIdentifier ?? "")
+        var visits = WebTextVisits()
         let windows = root.allWindows
         // Open menus, popovers, sheets and dialogs are walked first, so the
         // node and element caps never cut them for controls behind them.
         // Only this app's tree: the same root, the same secure-field rule.
         let opener = menuOpener.flatMap { $0.pid == a.processIdentifier ? $0 : nil }
-        let transient = transientRoots(root, windows: windows, menuOpener: opener)
+        let transient = transientRoots(root, windows: windows, menuOpener: opener, messagingTimeout: messagingTimeout)
         // Each node with the nearest named ancestor and the dialog text it
         // inherits (ElementContext), for the brain's safety gate, and the
         // open container it sits in (`layer`).
@@ -250,6 +266,7 @@ public enum AXSearch {
             // from its window, nor from a dialog window it sits in (a popover
             // or sheet inside a dialog).
             if !isRoot, transient.contains(where: { CFEqual($0.node.element, n.element) }) { continue }
+            if let messagingTimeout { AXUIElementSetMessagingTimeout(n.element, messagingTimeout) }
             // Two batched reads per node (NodeRead), not one per attribute.
             let read = NodeRead(n, listed: { roles.contains($0) }, walk: { !AXNode.textRoles.contains($0) })
             let role = read.role, subrole = read.subrole
@@ -290,7 +307,8 @@ public enum AXSearch {
                 let readOnly = role == "AXTextArea"
                     && Executor.readOnlyTextArea(role: role, valueSettable: n.isSettable(kAXValueAttribute),
                                                  editableAncestor: n.attr("AXEditableAncestor") != nil)
-                if named || ElementContext.listsUnnamed(pressable: AXNode.pressRoles.contains(role), help: help, ancestor: ancestor,
+                if visits.include(n, role: role, browser: browser),
+                   named || ElementContext.listsUnnamed(pressable: AXNode.pressRoles.contains(role), help: help, ancestor: ancestor,
                                                         textInput: AXNode.textRoles.contains(role) && !readOnly) {
                     let unnamed = title.isEmpty && label.isEmpty && placeholder.isEmpty && help.isEmpty && id.isEmpty
                     let shown = mailBody ? "AXTextArea" : readOnly ? "AXStaticText" : reportedRole(role: role, subrole: subrole)
@@ -329,25 +347,35 @@ public enum AXSearch {
     /// app (context and pop-up menus), the open menu of the menu bar, and
     /// the container the focused element sits in. Closed menus have no
     /// frame and are left out. Never another app: everything comes from `root`.
-    static func transientRoots(_ root: AXNode, windows: [AXNode], menuOpener: AXNode? = nil) -> [(node: AXNode, layer: String)] {
+    static func transientRoots(_ root: AXNode, windows: [AXNode], menuOpener: AXNode? = nil,
+                               messagingTimeout: Float? = nil) -> [(node: AXNode, layer: String)] {
         var out: [(node: AXNode, layer: String)] = []
-        func add(_ n: AXNode) {
+        func bound(_ n: AXNode) -> AXNode {
+            if let messagingTimeout { AXUIElementSetMessagingTimeout(n.element, messagingTimeout) }
+            return n
+        }
+        func add(_ raw: AXNode) {
+            let n = bound(raw)
             guard let layer = ElementContext.layer(role: n.role, subrole: n.subrole) else { return }
             guard let f = n.frame, f.width > 1, f.height > 1 else { return }
             if out.contains(where: { CFEqual($0.node.element, n.element) }) { return }
             out.append((n, layer))
         }
         root.children.forEach(add)  // context and pop-up menus
-        for w in windows {
+        for rawWindow in windows {
+            let w = bound(rawWindow)
             add(w)  // a dialog or alert window
             w.children.forEach(add)  // its sheet or popover
         }
         // An open menu bar menu hangs off its selected item.
-        if let bar = root.node(kAXMenuBarAttribute) {
-            for item in bar.children where (item.attr(kAXSelectedAttribute) as? Bool) == true { item.children.forEach(add) }
+        if let bar = root.node(kAXMenuBarAttribute).map(bound) {
+            for rawItem in bar.children {
+                let item = bound(rawItem)
+                if (item.attr(kAXSelectedAttribute) as? Bool) == true { item.children.forEach(add) }
+            }
         }
         // Focus sits in what just opened (a menu item, a popover's field).
-        var p = root.focused
+        var p = (AXFocusReader.focusedNode(pid: root.pid, timeout: messagingTimeout ?? 0.1) ?? root.focused).map(bound)
         for _ in 0..<16 {
             guard let n = p else { break }
             let role = n.role
@@ -356,7 +384,7 @@ public enum AXSearch {
                 break
             }
             if role == "AXApplication" || role == "AXWindow" { break }
-            p = n.parent
+            p = n.parent.map(bound)
         }
         // A menu a web page draws itself sits deep in the page, not off the
         // app or a window, and focus can move into it late (a YouTube
@@ -428,10 +456,31 @@ public enum AXSearch {
     /// app's own chrome (`chrome`, see `chromeWalk`). Never a value.
     /// Call it off the main thread: an app that hangs answers late.
     public static func focus(of a: NSRunningApplication?) -> (role: String, title: String, context: String, chrome: Bool?)? {
+        focus(of: a, watcher: nil, settleBudget: 0)
+    }
+
+    /// `focus(of:)`, optionally waiting up to `settleBudget` seconds via
+    /// `watcher` when focus is transiently `nil` right after an action or
+    /// app activation. Fails closed (`nil`) if focus remains absent.
+    public static func focus(
+        of a: NSRunningApplication?,
+        watcher: AXUIWatcher?,
+        settleBudget: TimeInterval
+    ) -> (role: String, title: String, context: String, chrome: Bool?)? {
         guard let a else { return nil }
         let root = AXNode.application(pid: a.processIdentifier)
         AXUIElementSetMessagingTimeout(root.element, 0.1)
-        guard let f = keyboardFocus(root) else { return nil }
+        let f: AXNode?
+        if let direct = keyboardFocus(root) {
+            f = direct
+        } else if settleBudget > 0,
+                  let recovered = AXFocusReader.focusedNodeWithSettle(
+                      pid: a.processIdentifier, watcher: watcher, budget: settleBudget, timeout: 0.1) {
+            f = keyboardTarget(root, preloadedFocus: recovered)?.focus ?? recovered
+        } else {
+            f = nil
+        }
+        guard let f else { return nil }
         let role = isSecure(role: f.role, subrole: f.subrole) ? "AXSecureTextField" : reportedRole(role: f.role, subrole: f.subrole)
         var title = ElementContext.name(title: f.title, label: f.label, placeholder: f.string("AXPlaceholderValue") ?? "",
                                         help: f.string(kAXHelpAttribute) ?? "")
@@ -537,8 +586,8 @@ public enum AXSearch {
 
     /// `keyboardFocus`, and the pop-up button whose open menu holds it
     /// (nil for the app's focused element and for an app-level menu).
-    static func keyboardTarget(_ root: AXNode) -> (focus: AXNode, opener: AXNode?)? {
-        let focused = root.focused
+    static func keyboardTarget(_ root: AXNode, preloadedFocus: AXNode? = nil) -> (focus: AXNode, opener: AXNode?)? {
+        let focused = preloadedFocus ?? AXFocusReader.focusedNode(pid: root.pid)
         let (menus, opener) = openMenus(root, focused: focused)
         let pick = menuSelection(Array(menus.prefix(4)), items: { Array($0.children.prefix(200)) }, role: { $0.role },
                                  selected: { ($0.attr(kAXSelectedAttribute) as? Bool) == true })
@@ -563,7 +612,7 @@ public enum AXSearch {
         guard let a else { return nil }
         let root = AXNode.application(pid: a.processIdentifier)
         AXUIElementSetMessagingTimeout(root.element, 0.1)
-        guard let menu = openMenus(root, focused: root.focused).menus.first.flatMap({ timed($0) }) else { return nil }
+        guard let menu = openMenus(root, focused: AXFocusReader.focusedNode(pid: root.pid)).menus.first.flatMap({ timed($0) }) else { return nil }
         let items: [MenuSnapshot.Item] = menu.children.prefix(maxItems).compactMap { c in
             guard let n = timed(c), n.role == "AXMenuItem", let f = n.frame else { return nil }
             return MenuSnapshot.Item(title: menuItemTitle(n), frame: f)
@@ -583,7 +632,7 @@ public enum AXSearch {
     public static func menuTakingKeys(pid: pid_t) -> AXNode? {
         let root = AXNode.application(pid: pid)
         AXUIElementSetMessagingTimeout(root.element, 0.1)
-        let focused = root.focused
+        let focused = AXFocusReader.focusedNode(pid: pid)
         let (menus, opener) = openMenus(root, focused: focused)
         if opener != nil, !menus.isEmpty { return nil }
         func shown(_ n: AXNode) -> Bool { n.frame.map { $0.width > 1 && $0.height > 1 } ?? false }
@@ -690,7 +739,7 @@ public enum AXSearch {
     static func fieldFocus(_ field: AXNode, app: AXNode) -> FocusGuard<AXContainer>.FieldFocus {
         AXUIElementSetMessagingTimeout(app.element, 0.1)
         return FocusGuard<AXContainer>.fieldFocus(
-            focused: timed(app.focused), field: field, container: { walkContainer(of: $0) },
+            focused: timed(AXFocusReader.focusedNode(pid: app.pid)), field: field, container: { walkContainer(of: $0) },
             window: { timed($0.node(kAXWindowAttribute)) }, role: { $0.role }, subrole: { $0.subrole },
             same: { CFEqual($0.element, $1.element) })
     }

@@ -205,6 +205,43 @@ def test_vercel_errors_never_carry_the_key(offline, server, monkeypatch, caplog)
     assert KEY not in caplog.text
 
 
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        ({"message": None, "code": "rate_limit"}, "vercel error: rate_limit"),
+        ({"message": None, "type": "server_error"}, "vercel error: server_error"),
+        ({"message": 503, "type": "server_error"}, "vercel error: server_error (503)"),
+        ({"message": {"detail": "bad request"}}, "bad request"),
+        ({"message": ["first", "second"]}, "first"),
+    ],
+)
+def test_vercel_stream_error_handles_non_string_message(offline, server, monkeypatch, error, expected):
+    server.routes[("POST", "/v1/chat/completions")] = lambda body: sse({"error": error})
+    p = get_provider("vercel:a/b", vercel_cfg(monkeypatch, server))
+    with pytest.raises(ProviderError) as exc:
+        collect(p)
+    assert expected in str(exc.value)
+    if error.get("message") is None:
+        assert str(exc.value) == expected
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        {"message": None, "detail": KEY},
+        {"message": {"detail": KEY}},
+        {"message": f"upstream rejected key {KEY}"},
+    ],
+)
+def test_vercel_stream_error_redacts_secret(offline, server, monkeypatch, error):
+    server.routes[("POST", "/v1/chat/completions")] = lambda body: sse({"error": error})
+    p = get_provider("vercel:a/b", vercel_cfg(monkeypatch, server))
+    with pytest.raises(ProviderError) as exc:
+        collect(p)
+    assert KEY not in str(exc.value)
+    assert str(exc.value).startswith("vercel error: ")
+
+
 def test_tool_call_lines_follow_the_declared_argument_order():
     assert tool_call_line("click", '{"y": 2, "x": 1}', [CLICK]) == "click 1 2"
     assert tool_call_line("type", '{"text": "hi \\"you\\""}') == 'type "hi \\"you\\""'

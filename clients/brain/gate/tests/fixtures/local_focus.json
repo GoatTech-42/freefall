@@ -1,0 +1,16 @@
+[
+  ["com.apple.TextEdit", "AXTextArea", false, false, false, "document"],
+  ["com.apple.TextEdit", "AXTextField", false, false, false, ""],
+  ["com.apple.TextEdit", "AXTextArea", true, false, false, ""],
+  ["com.apple.TextEdit", "AXTextArea", false, true, false, ""],
+  ["com.apple.mail", "AXTextArea", false, false, true, ""],
+  ["com.apple.MobileSMS", "AXTextArea", false, false, true, ""],
+  ["com.apple.Safari", "AXTextArea", false, false, true, ""],
+  ["com.apple.iCal", "AXTextField", false, false, false, "event"],
+  ["com.apple.iCal", "AXSecureTextField", false, false, false, ""],
+  ["com.apple.finder", "AXTextField", false, false, true, "rename"],
+  ["com.apple.finder", "AXSearchField", false, false, true, "search"],
+  ["com.apple.finder", "AXSearchField", false, false, false, ""],
+  ["com.apple.finder", "AXTextField", false, true, true, ""],
+  ["com.apple.finder", "AXButton", false, false, true, ""]
+]

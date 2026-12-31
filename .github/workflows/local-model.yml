@@ -8,7 +8,7 @@ permissions:
 jobs:
   ollama:
     runs-on: windows-latest
-    timeout-minutes: 90
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
@@ -42,8 +42,8 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force "$HOME\.config\freefall" | Out-Null
-          Set-Content "$HOME\.config\freefall\config.toml" "drive_allowed = true`nmax_seconds = 900`nmax_turns = 25"
-          $brain = Start-Process freefall -ArgumentList 'serve','--provider','ollama:${{ matrix.model }}','--decider','local' -PassThru -RedirectStandardOutput brain.log -RedirectStandardError brain.err
+          Set-Content "$HOME\.config\freefall\config.toml" "drive_allowed = true`nmax_seconds = 1500`nmax_turns = 25"
+          $brain = Start-Process freefall -ArgumentList 'serve','--provider','ollama:${{ matrix.model }}','--decider','structured:ollama:${{ matrix.model }}' -PassThru -RedirectStandardOutput brain.log -RedirectStandardError brain.err
           Start-Sleep 15
           Add-Type -AssemblyName System.Windows.Forms,System.Drawing
           $tasks = @{
@@ -56,7 +56,7 @@ jobs:
             $extra = @('--confirm','ask')
             if ('${{ matrix.scope }}' -eq 'notepad-only') { $extra += @('--private','notepad') }
             # The piped "y" lines stand in for the user clicking Allow; each one is printed in the log.
-            (1..40 | ForEach-Object { 'y' }) | & clients\target\release\freefall-windows.exe --text $tasks[$name] --mode drive --drive-consent --yes --seconds 900 @extra 2>&1 | Tee-Object "client-$name.log"
+            (1..40 | ForEach-Object { 'y' }) | & clients\target\release\freefall-windows.exe --text $tasks[$name] --mode drive --drive-consent --yes --seconds 1500 @extra 2>&1 | Tee-Object "client-$name.log"
             $b = [System.Windows.Forms.SystemInformation]::VirtualScreen
             $img = New-Object System.Drawing.Bitmap $b.Width, $b.Height
             [System.Drawing.Graphics]::FromImage($img).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)

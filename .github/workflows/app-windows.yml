@@ -154,7 +154,7 @@ jobs:
         run: clients/app/packaging/build-windows.ps1 -HostPython python
       - name: Defender scan of the bundles (report only)
         run: |
-          Update-MpSignature
+          try { Update-MpSignature } catch { "signature update failed, scanning with the installed ones: $_" }
           Get-MpComputerStatus | Select-Object AMServiceEnabled, AntivirusEnabled, AntivirusSignatureVersion
           $mp = "$env:ProgramFiles\Windows Defender\MpCmdRun.exe"
           Get-ChildItem clients/app/packaging/dist -File | ForEach-Object { & $mp -Scan -ScanType 3 -File $_.FullName -DisableRemediation }

@@ -1468,13 +1468,6 @@ impl<T: Transport> Client<T> {
         let target = self.binding();
         safety::check_mode(self.cfg.mode, c.mode, self.cfg.drive_consent, target.is_some())?;
         let named = c.frame_seq.or(c.seq);
-        eprintln!(
-            "diag cmd: {:?} named={named:?} frames={:?}..{:?} confirmed={:?}",
-            c.line,
-            self.frames.front().map(|s| s.seq),
-            self.frames.back().map(|s| s.seq),
-            c.confirmed,
-        );
         let lets_go = matches!(&line, Line::Release { .. });
         if self.cfg.mode != Mode::DryRun
             && !lets_go
@@ -1690,11 +1683,15 @@ impl<T: Transport> Client<T> {
             elsewhere: false,
         };
         if self.secure_focus {
-            eprintln!("diag keys_land: secure_focus flag set");
             return secret;
         }
         let Some(target) = self.binding() else {
-            return secret;
+            // Full-screen Drive: ask the OS about the focused control, or every
+            // typed line would need the password yes.
+            return KeysLand {
+                in_secret: self.cfg.mode != Mode::Drive || self.b.input.focus_may_be_password(),
+                elsewhere: false,
+            };
         };
         let (clicked, m) = match self.clicked {
             Some((p, m)) => (Some(p), m),
@@ -1707,13 +1704,6 @@ impl<T: Transport> Client<T> {
             Ok(tree) => {
                 let now = privacy::focus_of(&tree, target);
                 let unseen = self.b.ax.cut_short() && !now.as_ref().is_some_and(Focus::is_control);
-                eprintln!(
-                    "diag keys_land: cut_short={} focus={} into_secure={} focused={:?} clicked={clicked:?}",
-                    self.b.ax.cut_short(),
-                    now.is_some(),
-                    privacy::types_into_secure(&tree, target, clicked),
-                    privacy::focused_element(&tree, target).map(|f| f.0),
-                );
                 KeysLand {
                     in_secret: unseen || privacy::types_into_secure(&tree, target, clicked),
                     elsewhere: planned
@@ -1882,7 +1872,6 @@ impl<T: Transport> Client<T> {
         // before the `secure_field` check, whether or not the line carries the
         // yes: the user is never asked for a line that cannot run.
         let secure_row = current.role == privacy::SECURE_ROLE;
-        eprintln!("diag element: role={} title={:?}", current.role, current.title);
         if self.cfg.mode == Mode::Background && secure_row {
             return Err(privacy::SECURE_BACKGROUND_FOCUS.into());
         }

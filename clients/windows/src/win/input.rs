@@ -1442,6 +1442,10 @@ impl Input for WinInput {
         self.frame_layouts.sent(seq, oldest_kept, layout_now());
     }
 
+    fn focus_may_be_password(&mut self) -> bool {
+        real_focus_may_be_password(self.uia())
+    }
+
     fn check_frame(&mut self, seq: u32, events: &[PlannedEvent]) -> Result<(), String> {
         let dragging = self.held.names().iter().any(|n| n.starts_with("mouse_"));
         self.frame_layouts.check(seq, events, dragging, layout_now)

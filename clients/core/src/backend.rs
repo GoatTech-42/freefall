@@ -161,6 +161,13 @@ pub trait Input {
     /// of its points is not the one that was there when `seq` went out, or
     /// when that is unknown. Nothing is posted then; the brain waits for a
     /// newer frame and plans again. Default: no check.
+    /// Full-screen Drive has no bound target whose tree could be read: whether
+    /// the control with the keyboard is, or may be, a password field. A backend
+    /// that cannot tell says yes.
+    fn focus_may_be_password(&mut self) -> bool {
+        true
+    }
+
     fn check_frame(&mut self, _seq: u32, _events: &[PlannedEvent]) -> Result<(), String> {
         Ok(())
     }

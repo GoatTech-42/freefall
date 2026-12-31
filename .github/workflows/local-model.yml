@@ -41,6 +41,8 @@ jobs:
           # A user's model runs on the GPU. Here it takes every CPU core, so let the
           # app and the brain go first; the model runner inherits this priority.
           $server.PriorityClass = 'BelowNormal'
+          # Keep one core free of the model (children inherit the affinity too).
+          $server.ProcessorAffinity = [IntPtr]([long](1 -shl ([Environment]::ProcessorCount - 1)) - 1)
           Start-Sleep 10
           C:\ollama\ollama.exe pull ${{ matrix.model }}
       - name: Tasks on the real desktop
@@ -70,6 +72,8 @@ jobs:
             Start-Sleep 3
           }
           Get-Content brain.log, brain.err -Tail 80
+          Get-Process ollama*, llama* -ErrorAction SilentlyContinue | Select-Object Name, PriorityClass, ProcessorAffinity, CPU, WorkingSet64 | Format-List | Out-File machine.log
+          Get-CimInstance Win32_OperatingSystem | Select-Object TotalVisibleMemorySize, FreePhysicalMemory | Format-List | Out-File machine.log -Append
           Copy-Item "$HOME\.freefall","runs" -Destination evidence -Recurse -ErrorAction SilentlyContinue
           Copy-Item "$env:LOCALAPPDATA\Ollama\*.log" -Destination . -ErrorAction SilentlyContinue
           exit 0

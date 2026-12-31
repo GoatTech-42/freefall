@@ -14,6 +14,10 @@ jobs:
       matrix:
         model: ["qwen2.5vl:7b"]
         scope: ["full-screen", "notepad-only"]
+        set: ["basic", "harder"]
+        exclude:
+          # Opening an app needs the whole screen shared.
+          - {scope: "notepad-only", set: "harder"}
     env:
       # Must be set where `ollama serve` starts; its default cuts the prompt short.
       OLLAMA_CONTEXT_LENGTH: "16384"
@@ -53,12 +57,20 @@ jobs:
           $brain = Start-Process python -ArgumentList 'scripts/ci/brain_trace.py','serve','--provider','ollama:${{ matrix.model }}','--only-named-hosted' -PassThru -RedirectStandardOutput brain.log -RedirectStandardError brain.err
           Start-Sleep 15
           Add-Type -AssemblyName System.Windows.Forms,System.Drawing
-          $tasks = @{
-            one = "In the open Notepad window, type the words hello from a local model"
-            two = "In the open Notepad window, write a shopping list with milk, eggs and bread, each on its own line"
+          $sets = @{
+            basic = [ordered]@{
+              one = "In the open Notepad window, type the words hello from a local model"
+              two = "In the open Notepad window, write a shopping list with milk, eggs and bread, each on its own line"
+            }
+            harder = [ordered]@{
+              open = "Open Notepad and type the words opened by a local model"
+              save = "In the open Notepad window, type the words meeting at noon, then save the file to the Desktop with the name ffnote"
+            }
           }
-          foreach ($name in 'one','two') {
-            $pad = Start-Process notepad -PassThru
+          $tasks = $sets['${{ matrix.set }}']
+          foreach ($name in $tasks.Keys) {
+            $pad = $null
+            if ($name -ne 'open') { $pad = Start-Process notepad -PassThru }
             Start-Sleep 5
             $extra = @('--confirm','ask')
             if ('${{ matrix.scope }}' -eq 'notepad-only') { $extra += @('--private','notepad') }
@@ -68,7 +80,8 @@ jobs:
             $img = New-Object System.Drawing.Bitmap $b.Width, $b.Height
             [System.Drawing.Graphics]::FromImage($img).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
             $img.Save("$PWD\after-$name.png")
-            Stop-Process -Id $pad.Id -Force -ErrorAction SilentlyContinue
+            Get-ChildItem "$HOME\Desktop" -Filter 'ffnote*' | ForEach-Object { "$($_.Name): $(Get-Content $_.FullName -Raw)" } | Tee-Object "files-$name.log"
+            Get-Process notepad -ErrorAction SilentlyContinue | Stop-Process -Force
             Start-Sleep 3
           }
           Get-Content brain.log, brain.err -Tail 80

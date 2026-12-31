@@ -1468,6 +1468,13 @@ impl<T: Transport> Client<T> {
         let target = self.binding();
         safety::check_mode(self.cfg.mode, c.mode, self.cfg.drive_consent, target.is_some())?;
         let named = c.frame_seq.or(c.seq);
+        eprintln!(
+            "diag cmd: {:?} named={named:?} frames={:?}..{:?} confirmed={:?}",
+            c.line,
+            self.frames.front().map(|s| s.seq),
+            self.frames.back().map(|s| s.seq),
+            c.confirmed,
+        );
         let lets_go = matches!(&line, Line::Release { .. });
         if self.cfg.mode != Mode::DryRun
             && !lets_go
@@ -1875,6 +1882,7 @@ impl<T: Transport> Client<T> {
         // before the `secure_field` check, whether or not the line carries the
         // yes: the user is never asked for a line that cannot run.
         let secure_row = current.role == privacy::SECURE_ROLE;
+        eprintln!("diag element: role={} title={:?}", current.role, current.title);
         if self.cfg.mode == Mode::Background && secure_row {
             return Err(privacy::SECURE_BACKGROUND_FOCUS.into());
         }

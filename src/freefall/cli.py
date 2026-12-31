@@ -2383,7 +2383,7 @@ def _keep_unnamed(cfg: Config) -> list[str]:
     """`serve --only-named-hosted`: the safety check and speech-to-text go only
     to a company the user named. Saving its key in the app names it too; a key
     that was only in the environment the app was started from does not."""
-    from .safety.egress import keep_unnamed_local
+    from .safety.egress import keep_unnamed_local, local_done_check
 
     saved = set(filter(None, os.environ.get(APP_KEYS_ENV, "").split(",")))
 
@@ -2397,7 +2397,8 @@ def _keep_unnamed(cfg: Config) -> list[str]:
         if own_stt and key_saved(own_stt):
             cfg.stt = own_stt
     also_named = [job for job in ("decider", "stt") if key_saved(getattr(cfg, job))]
-    return keep_unnamed_local(cfg, "this brain sends data only to hosted services you named", also_named=also_named)
+    notes = keep_unnamed_local(cfg, "this brain sends data only to hosted services you named", also_named=also_named)
+    return notes + ([] if "decider" in also_named else local_done_check(cfg))
 
 
 def cmd_serve(args):

@@ -294,7 +294,7 @@ LOCAL_DECIDE_TIMEOUT_S = 90.0
 
 def decide_timeout_s(decider) -> float:
     """How long one done or setting question may wait for `decider`."""
-    if str(getattr(decider, "name", "")).startswith("structured:ollama"):
+    if str(getattr(decider, "name", "")).startswith(("structured:ollama", "split:structured:ollama")):
         return LOCAL_DECIDE_TIMEOUT_S
     return DECIDE_TIMEOUT_S
 # The longest wait before the one retry of the done check, whatever a

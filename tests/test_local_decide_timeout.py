@@ -1,6 +1,8 @@
 from types import SimpleNamespace
 
 from freefall.brain.loop import DECIDE_TIMEOUT_S, LOCAL_DECIDE_TIMEOUT_S, decide_timeout_s
+from freefall.config import Config
+from freefall.safety.egress import is_local, keep_local, local_done_check
 
 
 def test_local_ollama_decider_gets_longer_to_answer():
@@ -11,3 +13,24 @@ def test_local_ollama_decider_gets_longer_to_answer():
 def test_other_deciders_keep_the_short_limit():
     for decider in (None, SimpleNamespace(name="local"), SimpleNamespace(name="structured:openai:gpt")):
         assert decide_timeout_s(decider) == DECIDE_TIMEOUT_S
+
+
+def test_app_brain_with_ollama_checks_done_itself_and_keeps_safety_offline():
+    cfg = Config(provider="ollama:qwen2.5vl:7b")
+    keep_local(cfg)
+    assert local_done_check(cfg)
+    assert cfg.decider == "split:structured:ollama:qwen2.5vl:7b|local"
+    assert is_local("decider", cfg.decider, cfg)
+    assert decide_timeout_s(SimpleNamespace(name=cfg.decider)) == LOCAL_DECIDE_TIMEOUT_S
+
+
+def test_split_with_a_hosted_half_is_not_local():
+    assert not is_local("decider", "split:structured:ollama:qwen2.5vl:7b|openai:gpt-6-luna", Config())
+
+
+def test_cloud_models_and_named_deciders_are_left_alone():
+    cloud = Config(provider="ollama:qwen3-vl:235b-cloud")
+    keep_local(cloud)
+    assert not local_done_check(cloud)
+    named = Config(provider="ollama:qwen2.5vl:7b", decider="local", named=frozenset({"decider"}))
+    assert not local_done_check(named) and named.decider == "local"

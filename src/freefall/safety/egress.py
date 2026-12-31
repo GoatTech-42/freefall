@@ -56,6 +56,9 @@ def is_local(kind: str, spec: str, cfg: Config) -> bool:
         return False
     vendor, rest = split_spec(spec)
     if kind == "decider":
+        if vendor == "split":  # split:<done spec>|<other spec>: both halves
+            done, sep, other = rest.partition("|")
+            return bool(sep) and is_local(kind, done.strip(), cfg) and is_local(kind, other.strip(), cfg)
         if vendor in OFFLINE_DECIDERS:
             return True
         if vendor == "structured":  # structured:<provider spec>
@@ -122,6 +125,23 @@ def screen_stays_local(cfg: Config) -> bool:
         )
     except Exception:  # unsure: say the screen may leave
         return False
+
+
+def local_done_check(cfg: Config) -> list[str]:
+    """For the app's brain: a local Ollama planner also says whether the task
+    is done, because it can look at the screen and the offline checker cannot.
+    The safety check stays with the offline checker, and a decider the user
+    named is kept. Changes `cfg`; returns what it changed, in plain words.
+    """
+    if (
+        "decider" in cfg.named
+        or cfg.decider != "local"
+        or split_spec(cfg.provider)[0] != "ollama"
+        or not is_local("provider", cfg.provider, cfg)
+    ):
+        return []
+    cfg.decider = f"split:structured:{cfg.provider}|local"
+    return [f"{cfg.provider} on this computer also checks whether the task is done"]
 
 
 def keep_local(cfg: Config) -> list[str]:

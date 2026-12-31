@@ -20,6 +20,11 @@ OLLAMA_PORT = 11434
 # reads `think`. Ollama ignores fields it does not know, so both are sent and
 # whichever this Ollama version reads takes effect.
 OLLAMA_THINK_OFF = {"reasoning_effort": "none", "think": False}
+# qwen3-vl on Ollama does the opposite with thinking "off": it thinks anyway,
+# uses up max_tokens and returns no text (seen on Ollama 0.40.26). Left alone
+# it thinks briefly and answers, and the thinking needs room.
+THINKS_REGARDLESS = ("qwen3-vl",)
+THINKING_MIN_TOKENS = 4000
 
 
 def _requires_unit_temperature(model: str) -> bool:
@@ -128,7 +133,9 @@ class OpenAICompatibleProvider:
 
     def payload(self, messages: list[Message], images: Sequence[Frame], max_tokens: int) -> dict:
         p = build_payload(self.model, messages, images, max_tokens)
-        if self.think_off:
+        if self.think_off and self.model.rsplit("/", 1)[-1].startswith(THINKS_REGARDLESS):
+            p["max_tokens"] = max(max_tokens, THINKING_MIN_TOKENS)
+        elif self.think_off:
             p.update(OLLAMA_THINK_OFF)
         elif self.reasoning_effort:
             p["reasoning_effort"] = self.reasoning_effort

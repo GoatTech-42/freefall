@@ -45,7 +45,7 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force "$HOME\.config\freefall" | Out-Null
           Set-Content "$HOME\.config\freefall\config.toml" "drive_allowed = true`nmax_seconds = 1500`nmax_turns = 25`nlog_sessions = true"
-          $brain = Start-Process freefall -ArgumentList 'serve','--provider','ollama:${{ matrix.model }}','--decider','structured:ollama:${{ matrix.model }}' -PassThru -RedirectStandardOutput brain.log -RedirectStandardError brain.err
+          $brain = Start-Process python -ArgumentList 'scripts/ci/brain_trace.py','serve','--provider','ollama:${{ matrix.model }}','--decider','structured:ollama:${{ matrix.model }}' -PassThru -RedirectStandardOutput brain.log -RedirectStandardError brain.err
           Start-Sleep 15
           Add-Type -AssemblyName System.Windows.Forms,System.Drawing
           $tasks = @{

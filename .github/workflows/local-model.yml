@@ -36,7 +36,7 @@ jobs:
           OLLAMA_CONTEXT_LENGTH: "16384"
         run: |
           New-Item -ItemType Directory -Force "$HOME\.config\freefall" | Out-Null
-          Set-Content "$HOME\.config\freefall\config.toml" "drive_allowed = true"
+          Set-Content "$HOME\.config\freefall\config.toml" "drive_allowed = true`nmax_seconds = 900"
           $brain = Start-Process freefall -ArgumentList 'serve','--provider','ollama:qwen2.5vl:3b','--decider','local' -PassThru -RedirectStandardOutput brain.log -RedirectStandardError brain.err
           Start-Sleep 15
           $pad = Start-Process notepad -PassThru

@@ -221,6 +221,9 @@ pub struct FakeInput {
     /// Frames whose window or control under the point has changed since:
     /// `check_frame` refuses lines planned on them with `stale_target`.
     pub stale_frames: Rc<RefCell<Vec<u32>>>,
+    /// The focused control is readable and is not a password field. Unset,
+    /// `focus_may_be_password` fails closed like the trait's default.
+    pub plain_focus: Rc<RefCell<bool>>,
 }
 
 impl Input for FakeInput {
@@ -268,6 +271,9 @@ impl Input for FakeInput {
     }
     fn frame_sent(&mut self, seq: u32, oldest_kept: u32) {
         self.frames_sent.borrow_mut().push((seq, oldest_kept));
+    }
+    fn focus_may_be_password(&mut self) -> bool {
+        !*self.plain_focus.borrow()
     }
     fn check_frame(&mut self, seq: u32, _events: &[PlannedEvent]) -> Result<(), String> {
         self.frames_checked.borrow_mut().push(seq);
@@ -332,6 +338,7 @@ pub struct FakeHandles {
     pub unplugs_during_grab: Rc<RefCell<bool>>,
     pub ax_cut_short: Rc<RefCell<bool>>,
     pub allowed_secure: Rc<RefCell<Vec<bool>>>,
+    pub plain_focus: Rc<RefCell<bool>>,
 }
 
 /// Fake backends. `target` makes the fake capture report frames from that
@@ -382,6 +389,7 @@ pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
         unplugs_during_grab: capture.unplugs_during_grab.clone(),
         ax_cut_short: ax.cut_short.clone(),
         allowed_secure: input.allowed_secure.clone(),
+        plain_focus: input.plain_focus.clone(),
     };
     (
         Backends {

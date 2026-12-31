@@ -790,6 +790,19 @@ fn esc(t: f64) -> UserEvent {
 }
 
 #[test]
+fn full_screen_drive_asks_only_for_a_field_that_may_be_a_password() {
+    let (mut c, mut brain, h) = drive_session();
+    let r = command(&mut brain, &mut c, json!([cmd("c1", "type \"hello\"")]));
+    assert_eq!(r[0]["error"], json!("secure_field"), "{r:?}");
+    assert!(h.posted.borrow().is_empty());
+
+    *h.plain_focus.borrow_mut() = true;
+    let r = command(&mut brain, &mut c, json!([cmd("c2", "type \"hello\"")]));
+    assert_eq!(r[0]["ok"], json!(true), "{r:?}");
+    assert!(!h.posted.borrow().is_empty());
+}
+
+#[test]
 fn escape_twice_releases_what_the_agent_holds() {
     let (mut c, mut brain, h) = drive_session();
     let r = command(

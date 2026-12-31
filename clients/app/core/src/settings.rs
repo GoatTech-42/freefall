@@ -55,6 +55,9 @@ pub struct Settings {
     /// "Allow Drive mode": Drive uses the real pointer and keyboard. Off by
     /// default; only the user's explicit action in Settings turns it on.
     pub drive_consent: bool,
+    /// Remember recent tasks and stated preferences (`~/.freefall/memory.json`)
+    /// and give them to the model. On, as in the Mac app.
+    pub memory_on: bool,
     /// Home: "one-box" (the request box on top, the last task under it) or
     /// "conversation" (requests and answers stack up, the box at the bottom).
     pub home_layout: String,
@@ -89,6 +92,7 @@ impl Default for Settings {
             display: String::new(),
             hidden_apps: Vec::new(),
             drive_consent: false,
+            memory_on: true,
             home_layout: "one-box".into(),
             theme: String::new(),
         }

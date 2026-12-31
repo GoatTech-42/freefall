@@ -24,6 +24,7 @@ use freefall_client_core::session::UserMonitor;
 use freefall_client_core::ui::{AudioMsg, CompanionState, ConfirmAnswer, UiEvent};
 use serde::Serialize;
 
+use crate::memory::Memory;
 use crate::os::{AppEntry, BackendFactory, DisplayEntry};
 use crate::overlay::OverlayModel;
 use crate::owner::OwnerToken;
@@ -177,11 +178,14 @@ pub struct Bridge {
     factory: Arc<dyn BackendFactory>,
     sink: Arc<dyn EventSink>,
     shared: Arc<Mutex<Shared>>,
+    /// Off until the app says otherwise ([`Bridge::memory`]).
+    memory: Memory,
 }
 
 impl Bridge {
     pub fn new(cfg: BridgeConfig, factory: Arc<dyn BackendFactory>, sink: Arc<dyn EventSink>) -> Self {
         Bridge {
+            memory: Memory::in_memory(),
             cfg,
             factory,
             sink,
@@ -201,6 +205,16 @@ impl Bridge {
                 drawn_at: None,
             })),
         }
+    }
+
+    /// Keep the user's memory here; set before the first task.
+    pub fn with_memory(mut self, memory: Memory) -> Self {
+        self.memory = memory;
+        self
+    }
+
+    pub fn memory(&self) -> &Memory {
+        &self.memory
     }
 
     pub fn tasks(&self) -> Vec<TaskInfo> {
@@ -529,6 +543,7 @@ impl Bridge {
                 .is_some()
         };
         if named {
+            self.memory.record(title);
             self.emit(id);
         }
         named
@@ -646,7 +661,13 @@ impl Bridge {
         let this = self.clone();
         let observer = self.clone();
         let answers = self.clone();
+        // Read before this request is recorded, so it is not its own history.
+        let memory = self.memory.context();
+        if let Some(text) = text {
+            self.memory.record(text);
+        }
         let ui = UiHooks {
+            memory,
             observer: Some(Box::new(move |e: UiEvent| {
                 match &e {
                     UiEvent::Say { text } => observer.sink.said(text),

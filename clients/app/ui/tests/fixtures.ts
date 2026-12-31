@@ -5,7 +5,7 @@ import type { Settings, SettingsView } from '../src/types'
 export const settings = (over: Partial<Settings> = {}): Settings => ({
   language: '', onboarded: true, onboarding_step: 'agent', provider: 'openai', model: '', server_url: '', default_mode: 'dry-run',
   talk_shortcut: 'ctrl+space', open_shortcut: '', stop_shortcut: '', voice_on: false, voice_rate: 0.5, stt: '', stt_language: '', microphone: '', auto_start_brain: true,
-  launch_at_login: false, update_daily: false, consent_given: true, consent_recipients: ['OpenAI'], private_app: '', drive_consent: false,
+  launch_at_login: false, update_daily: false, consent_given: true, consent_recipients: ['OpenAI'], private_app: '', drive_consent: false, memory_on: true,
   home_layout: 'one-box', theme: '', hidden_apps: [], display: '', ...over,
 })
 
@@ -61,6 +61,8 @@ export function mockApi(over: Record<string, unknown> = {}) {
     historyList: vi.fn(async () => []),
     historyRemove: vi.fn(async () => {}),
     historyClear: vi.fn(async () => {}),
+    memoryList: vi.fn(async () => ({ tasks: [], preferences: [] })),
+    memoryClear: vi.fn(async () => {}),
     notes: vi.fn(async () => ({ ok: true, error: null, app: null, apps: {}, enabled: true })),
     updateCheck: vi.fn(async () => ({ status: 'up-to-date' })),
     micList: vi.fn(async () => ({ names: ['Headset (USB)', 'Microphone Array'], refused: false })),

@@ -452,5 +452,12 @@
   "layout.one-box": "One box",
   "layout.one-box.hint": "The request box is on top, with the last task under it.",
   "layout.conversation": "Conversation",
-  "layout.conversation.hint": "Requests and answers stack up. The box stays at the bottom."
+  "layout.conversation.hint": "Requests and answers stack up. The box stays at the bottom.",
+  "memory.title": "Memory",
+  "memory.on": "Remember my recent tasks and preferences",
+  "memory.hint": "Kept on this computer and given to your model, so it can follow up.",
+  "memory.clear": "Forget everything",
+  "memory.empty": "Nothing remembered yet.",
+  "share.memory": "Your memory",
+  "share.memory.text": "A short list of your recent tasks and stated preferences. You can turn this off in Settings, Privacy."
 }

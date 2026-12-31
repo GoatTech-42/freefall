@@ -34,6 +34,8 @@
     "allow-speech-remove",
     "allow-history-list",
     "allow-history-clear",
+    "allow-memory-list",
+    "allow-memory-clear",
     "allow-notes",
     "allow-update-check",
     "allow-permissions-check",

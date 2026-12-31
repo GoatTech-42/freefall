@@ -71,7 +71,7 @@ fn length(value: &str) -> String {
 /// One line of a request: `type X`, also after a list mark or a "please", with
 /// X as its length (X goes to `values`). "type a reply to Anna" is a task for
 /// the model, not a value (the brain's instant.py), and stays.
-fn scrub_request(line: &str, values: &mut Vec<String>) -> String {
+pub(crate) fn scrub_request(line: &str, values: &mut Vec<String>) -> String {
     let words: Vec<&str> = line.split_whitespace().collect();
     let lower = |i: usize| words.get(i).map(|w| w.to_lowercase()).unwrap_or_default();
     let mark =

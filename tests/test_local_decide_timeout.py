@@ -1,3 +1,4 @@
+import re
 from types import SimpleNamespace
 
 from freefall.brain.loop import DECIDE_TIMEOUT_S, LOCAL_DECIDE_TIMEOUT_S, decide_timeout_s
@@ -34,3 +35,10 @@ def test_cloud_models_and_named_deciders_are_left_alone():
     assert not local_done_check(cloud)
     named = Config(provider="ollama:qwen2.5vl:7b", decider="local", named=frozenset({"decider"}))
     assert not local_done_check(named) and named.decider == "local"
+
+
+def test_the_decider_prompt_offers_no_number_to_copy():
+    """A small model copied an example probability and passed unfinished tasks."""
+    from freefall.decide.structured import _PROMPT
+
+    assert '"probability":P}' in _PROMPT and not re.search(r'"probability":\s*[0-9]', _PROMPT)

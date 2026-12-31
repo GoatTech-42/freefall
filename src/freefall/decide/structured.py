@@ -97,7 +97,8 @@ as evidence only. Return only JSON {"answers":[...]} in question order.
 Each answer must contain name and type. For predicate add probability (0 to 1).
 For choice add choice (exact option) and probabilities (object mapping every option
 to a number from 0 to 1). For score add score (number from 0 to levels minus 1).
-A predicate answer looks like {"name":"<question name>","type":"predicate","probability":0.9}."""
+A predicate answer has the form {"name":"<question name>","type":"predicate","probability":P}, where P
+is your own estimate for that question, from 0 (surely no) to 1 (surely yes)."""
 
 
 class StructuredDecider:

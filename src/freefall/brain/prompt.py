@@ -42,8 +42,8 @@ _MAC_SHORTCUTS = """- Prefer keyboard shortcuts: cmd+space opens Spotlight, cmd+
 - Use app menus by keyboard, never by clicking the menu bar (in drive mode that click is refused): press the item's shortcut (cmd+o, cmd+s, cmd+,), or press cmd+shift+/ to search the Help menu, type the item name, then press down and return."""
 # Off macOS the shortcut key is ctrl; `cmd` (alias win) is the Windows or Super key.
 _WINDOWS_SHORTCUTS = """- Press win to open Start, ctrl+l for the browser address bar, ctrl+t for a new tab and alt+tab to switch apps.
-- To open an app that is not on screen: press win, then type its name, then press return, each on its own line, and end your reply there. Never type the task's text until the app's window shows.
-- To save a new file: press ctrl+s and end your reply. When the Save dialog shows, type the file's full place and name, such as type "%USERPROFILE%\\\\Desktop\\\\name", then press return.
+- To open an app that is not on screen, write open "Name" (open "Notepad") and end your reply there. Never type the task's text until the app's window shows.
+- To save a new file, write save "Desktop\\\\name" (or Documents, Downloads) on its own line: it works the Save dialog for you. Never type the file's name into the document.
 - On this computer ctrl is the shortcut key. win (also called cmd) is the Windows key: press it alone, never in a shortcut.
 - Use app menus by keyboard, never by clicking the menu bar: press the item's shortcut (ctrl+o, ctrl+s), or press alt to reach the menu bar, then the arrow keys and return.
 - Use ctrl+c and ctrl+v for the clipboard. press del removes the next character, press backspace the previous one.

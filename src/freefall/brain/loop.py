@@ -98,7 +98,7 @@ from . import (
     start_launch,
     table_proof,
 )
-from . import mail_subject
+from . import mail_subject, windows_steps
 from . import tips as app_tips
 from .redraw import REDRAW_QUIET_S, REDRAW_WAIT_S, band_changed
 from ..safety.gate import (
@@ -9793,7 +9793,13 @@ class Brain:
         if replan and not self.cfg.guide:
             replan_task = asyncio.create_task(self._replan_watch(request_t))
         tool_args = {"tools": planner_tools.TOOLS} if self._batch else {}
-        stream = self.provider.stream(messages, images=images, max_tokens=self.cfg.max_tokens, **tool_args)
+        windows = not tool_args and not self.cfg.guide and resolve_platform(self.cfg.platform) == "windows"
+        if windows and turn == 1 and (opening := windows_steps.first_line(self.task)):
+            stream = windows_steps.only(opening)
+        else:
+            stream = self.provider.stream(messages, images=images, max_tokens=self.cfg.max_tokens, **tool_args)
+            if windows:
+                stream = windows_steps.expand(stream)
         stop_task = asyncio.create_task(self._stop_watch())
         line_start: float | None = None
         stopped = False

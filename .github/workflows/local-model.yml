@@ -37,7 +37,10 @@ jobs:
         run: |
           Invoke-WebRequest https://github.com/ollama/ollama/releases/latest/download/ollama-windows-amd64.zip -OutFile ollama.zip
           Expand-Archive ollama.zip C:\ollama
-          Start-Process C:\ollama\ollama.exe -ArgumentList serve -WindowStyle Hidden
+          $server = Start-Process C:\ollama\ollama.exe -ArgumentList serve -WindowStyle Hidden -PassThru
+          # A user's model runs on the GPU. Here it takes every CPU core, so let the
+          # app and the brain go first; the model runner inherits this priority.
+          $server.PriorityClass = 'BelowNormal'
           Start-Sleep 10
           C:\ollama\ollama.exe pull ${{ matrix.model }}
       - name: Tasks on the real desktop

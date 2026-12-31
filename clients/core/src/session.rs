@@ -1683,6 +1683,7 @@ impl<T: Transport> Client<T> {
             elsewhere: false,
         };
         if self.secure_focus {
+            eprintln!("diag keys_land: secure_focus flag set");
             return secret;
         }
         let Some(target) = self.binding() else {
@@ -1699,6 +1700,13 @@ impl<T: Transport> Client<T> {
             Ok(tree) => {
                 let now = privacy::focus_of(&tree, target);
                 let unseen = self.b.ax.cut_short() && !now.as_ref().is_some_and(Focus::is_control);
+                eprintln!(
+                    "diag keys_land: cut_short={} focus={} into_secure={} focused={:?} clicked={clicked:?}",
+                    self.b.ax.cut_short(),
+                    now.is_some(),
+                    privacy::types_into_secure(&tree, target, clicked),
+                    privacy::focused_element(&tree, target).map(|f| f.0),
+                );
                 KeysLand {
                     in_secret: unseen || privacy::types_into_secure(&tree, target, clicked),
                     elsewhere: planned

@@ -287,6 +287,16 @@ TAKEOVER_IDLE_S = 1.5
 KILL_POLL_S = 0.1
 # The longest one question to the decision model may take.
 DECIDE_TIMEOUT_S = 8.0
+# A local vision model answering the done check can take far longer than a
+# hosted one, and it may have to wait for the planner on the same server.
+LOCAL_DECIDE_TIMEOUT_S = 90.0
+
+
+def decide_timeout_s(decider) -> float:
+    """How long one done or setting question may wait for `decider`."""
+    if str(getattr(decider, "name", "")).startswith("structured:ollama"):
+        return LOCAL_DECIDE_TIMEOUT_S
+    return DECIDE_TIMEOUT_S
 # The longest wait before the one retry of the done check, whatever a
 # server's Retry-After says: a large value must not hold the step.
 DONE_RETRY_MAX_WAIT_S = 5.0
@@ -3476,7 +3486,7 @@ class Brain:
         try:
             # asyncio.timeout, not wait_for: on Python 3.11 wait_for drops a
             # cancel that lands as the answer arrives (tests/test_no_wait_for.py).
-            async with asyncio.timeout(DECIDE_TIMEOUT_S):
+            async with asyncio.timeout(decide_timeout_s(self.decider)):
                 answers = await self.decider.decide(questions, text=text, images=list(images))
         except Exception as exc:
             self._decide_blip = BLIP_WAIT_S if isinstance(exc, TimeoutError) else blip_delay(exc)

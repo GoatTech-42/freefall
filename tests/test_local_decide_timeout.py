@@ -1,3 +1,4 @@
+import asyncio
 import re
 from types import SimpleNamespace
 
@@ -42,3 +43,24 @@ def test_the_decider_prompt_offers_no_number_to_copy():
     from freefall.decide.structured import _PROMPT
 
     assert '"probability":P}' in _PROMPT and not re.search(r'"probability":\s*[0-9]', _PROMPT)
+
+
+def test_part_done_questions_reach_the_model_when_the_rest_is_local():
+    """ "local" answers 0.5, the lowest answer counts: a two-part task never finished."""
+    from freefall.brain.done_proof import part_questions
+    from freefall.decide.base import Question
+    from freefall.decide.split import SplitDecider
+
+    asked = {}
+
+    def half(name):
+        async def decide(questions, **_):
+            asked[name] = [q.name for q in questions]
+            return [SimpleNamespace(name=q.name) for q in questions]
+
+        return SimpleNamespace(name=name, decide=decide)
+
+    qs = [Question(name="step_done", kind="predicate", instructions="x"), *part_questions("open Notepad and type hi")]
+    assert len(qs) == 3
+    asyncio.run(SplitDecider(half("model"), half("local")).decide(qs))
+    assert asked == {"model": [q.name for q in qs]}

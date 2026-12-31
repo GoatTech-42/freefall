@@ -9,6 +9,13 @@ jobs:
   ollama:
     runs-on: windows-latest
     timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        model: ["qwen2.5vl:3b", "qwen2.5vl:7b"]
+    env:
+      # Must be set where `ollama serve` starts; its default cuts the prompt short.
+      OLLAMA_CONTEXT_LENGTH: "16384"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -29,15 +36,13 @@ jobs:
           Expand-Archive ollama.zip C:\ollama
           Start-Process C:\ollama\ollama.exe -ArgumentList serve -WindowStyle Hidden
           Start-Sleep 10
-          C:\ollama\ollama.exe pull qwen2.5vl:3b
+          C:\ollama\ollama.exe pull ${{ matrix.model }}
       - name: Task on the real desktop
         shell: pwsh
-        env:
-          OLLAMA_CONTEXT_LENGTH: "16384"
         run: |
           New-Item -ItemType Directory -Force "$HOME\.config\freefall" | Out-Null
-          Set-Content "$HOME\.config\freefall\config.toml" "drive_allowed = true`nmax_seconds = 900"
-          $brain = Start-Process freefall -ArgumentList 'serve','--provider','ollama:qwen2.5vl:3b','--decider','local' -PassThru -RedirectStandardOutput brain.log -RedirectStandardError brain.err
+          Set-Content "$HOME\.config\freefall\config.toml" "drive_allowed = true`nmax_seconds = 1500"
+          $brain = Start-Process freefall -ArgumentList 'serve','--provider','ollama:${{ matrix.model }}','--decider','local' -PassThru -RedirectStandardOutput brain.log -RedirectStandardError brain.err
           Start-Sleep 15
           $pad = Start-Process notepad -PassThru
           Start-Sleep 5
@@ -48,11 +53,15 @@ jobs:
           [System.Drawing.Graphics]::FromImage($img).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
           $img.Save("$PWD\after.png")
           Get-Content brain.log, brain.err -Tail 80
+          Copy-Item "$HOME\.freefall","runs" -Destination evidence -Recurse -ErrorAction SilentlyContinue
+          Copy-Item "$env:LOCALAPPDATA\Ollama\*.log" -Destination . -ErrorAction SilentlyContinue
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
-          name: local-model-evidence
+          name: local-model-evidence-${{ strategy.job-index }}
           path: |
+            evidence/**
+            runs/**
             *.log
             brain.err
             after.png

@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use freefall_app_core::brain::{BrainManager, BrainStatus, START_WAIT};
 use freefall_app_core::bridge::{Bridge, BridgeConfig, EventSink, NullSink, TaskInfo, TaskState};
 use freefall_app_core::keys::KeyStore;
+use freefall_app_core::memory::Memory;
 use freefall_app_core::os::FakeFactory;
 use freefall_app_core::overlay::OverlayModel;
 use freefall_client_core::ui::{CompanionState, DrawOp};
@@ -712,4 +713,70 @@ mod drive {
         );
         drop(m);
     }
+}
+
+#[test]
+fn memory_reaches_the_brain_before_the_request_and_not_when_off() {
+    let Some(py) = python() else { return };
+    let seen = root().join(".scratch/app-memory-seen.jsonl");
+    std::fs::create_dir_all(seen.parent().unwrap()).unwrap();
+    let script = r#"
+import asyncio, json, sys
+from websockets.asyncio.server import serve
+async def h(ws):
+    try:
+        async for m in ws:
+            if not isinstance(m, str):
+                continue
+            with open(sys.argv[1], "a") as f:
+                f.write(m + "\n")
+            if '"session.create"' in m:
+                await ws.send(json.dumps({"type": "session.created", "id": "e1", "session": "s1", "ts": 0,
+                                          "data": {"session": "s1", "brain": "stub"}}))
+    except Exception:
+        pass
+async def main():
+    async with serve(h, "127.0.0.1", 0, origins=[None]) as s:
+        print("PORT", s.sockets[0].getsockname()[1], flush=True)
+        await asyncio.get_running_loop().run_in_executor(None, sys.stdin.read)
+asyncio.run(main())
+"#;
+    let run = |memory: Memory, text: &str| {
+        let _ = std::fs::remove_file(&seen);
+        let mut child = Command::new(&py)
+            .args(["-I", "-c", script])
+            .arg(&seen)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("start the stand-in brain");
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let port = line.trim().strip_prefix("PORT ").unwrap().to_string();
+        let server = Server {
+            child,
+            url: format!("ws://127.0.0.1:{port}/v1/session"),
+        };
+        let b = bridge(&server.url, 2).with_memory(memory);
+        let id = b.ask(text, "dry-run", None).unwrap();
+        finished(&b, id);
+        std::fs::read_to_string(&seen).unwrap()
+    };
+    let memory = Memory::in_memory();
+    memory.set_on(true);
+    memory.record("I prefer dark mode");
+    let wire = run(memory.clone(), "open Notepad");
+    let sent = wire.find("\"memory.set\"").expect("memory.set");
+    assert!(
+        sent < wire.find("\"input.text.append\"").expect("the request"),
+        "{wire}"
+    );
+    let line = wire.lines().find(|l| l.contains("\"memory.set\"")).unwrap();
+    // The request itself is not part of its own history.
+    assert!(line.contains("dark mode") && !line.contains("Notepad"), "{line}");
+    assert!(memory.context().unwrap().contains("open Notepad"));
+    memory.set_on(false);
+    assert!(!run(memory, "open Paint").contains("\"memory.set\""));
 }

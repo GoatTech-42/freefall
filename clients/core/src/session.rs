@@ -767,6 +767,10 @@ impl<T: Transport> Client<T> {
 
     /// Nothing once the user stopped: the brain already has the stop, so the
     /// request would start a new task after it.
+    pub fn send_memory(&mut self, text: &str) -> Result<(), String> {
+        self.send(ev::MEMORY_SET, &json!({ "text": text }))
+    }
+
     pub fn send_text(&mut self, text: &str) -> Result<(), String> {
         if self.stopped {
             return Ok(());

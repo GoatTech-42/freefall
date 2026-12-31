@@ -533,6 +533,8 @@ pub struct UiHooks {
     /// The user's explicit, revocable consent to Drive mode (the app's
     /// Settings). The bare CLIs never set it and still refuse Drive.
     pub drive_consent: bool,
+    /// The user's local memory, for the planner (`memory.set`).
+    pub memory: Option<String>,
 }
 
 /// [`run_with_output`] with a UI attached. The owner proof and the consent
@@ -629,6 +631,10 @@ pub fn run_with_ui(
     };
     // A brain on another machine gets every frame: named, never "this computer".
     output(disclosure::line_for(&created, &base_url, &a.brain));
+    // Only now: the user has accepted who receives what, and before any request.
+    if let Some(memory) = &ui.memory {
+        c.send_memory(memory)?;
+    }
     // No request, no frame: a bare launch (the Linux menu entry, the Windows
     // Start menu check) only checks the connection and sends no frame. The
     // binaries give such a run the fake backends, so no screen backend (on

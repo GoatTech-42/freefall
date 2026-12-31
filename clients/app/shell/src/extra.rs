@@ -157,6 +157,7 @@ pub async fn list_displays(app: State<'_, Arc<App>>) -> Result<Vec<freefall_app_
 
 /// Side effects of a settings change.
 fn apply_change(handle: &AppHandle, app: &Arc<App>, before: &Settings, after: &Settings) {
+    crate::sync_memory(&app.bridge, after);
     let shortcuts = |s: &Settings| [&s.talk_shortcut, &s.open_shortcut, &s.stop_shortcut].map(String::clone);
     if shortcuts(before) != shortcuts(after) {
         // The new one was recorded.
@@ -502,6 +503,16 @@ pub fn history_clear(app: State<'_, Arc<App>>) -> Result<(), String> {
     app.history.clear()
 }
 
+#[tauri::command]
+pub fn memory_list(app: State<'_, Arc<App>>) -> freefall_app_core::memory::Contents {
+    app.bridge.memory().contents()
+}
+
+#[tauri::command]
+pub fn memory_clear(app: State<'_, Arc<App>>) -> Result<(), String> {
+    app.bridge.memory().clear()
+}
+
 #[tauri::command(async)]
 pub fn history_remove(app: State<'_, Arc<App>>, uid: String) -> Result<(), String> {
     app.history.remove(&uid)
@@ -671,6 +682,7 @@ pub fn onboarding(app: State<'_, Arc<App>>, action: String) -> Result<Onboarding
         "next" => {
             if cur.next(f) && cur.finished {
                 app.settings.update(|s| s.onboarded = true)?;
+                crate::sync_memory(&app.bridge, &app.settings.get());
             }
         }
         "back" => {
@@ -679,10 +691,12 @@ pub fn onboarding(app: State<'_, Arc<App>>, action: String) -> Result<Onboarding
         "later" => {
             cur.later();
             app.settings.update(|s| s.onboarded = true)?;
+            crate::sync_memory(&app.bridge, &app.settings.get());
         }
         "restart" => {
             *cur = Flow::default();
             app.settings.update(|s| s.onboarded = false)?;
+            crate::sync_memory(&app.bridge, &app.settings.get());
         }
         _ => return Err("unknown onboarding action".into()),
     }

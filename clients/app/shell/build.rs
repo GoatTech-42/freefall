@@ -29,6 +29,8 @@ fn main() {
         "speech_remove",
         "history_list",
         "history_clear",
+        "memory_list",
+        "memory_clear",
         "notes",
         "update_check",
         "permissions_check",

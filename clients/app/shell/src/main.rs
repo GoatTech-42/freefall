@@ -24,13 +24,14 @@ use freefall_app_core::hotkey::{HotkeySupport, Recorder};
 use freefall_app_core::i18n::{self, Lang};
 use freefall_app_core::keys::KeyStore;
 use freefall_app_core::log::{self, Log};
+use freefall_app_core::memory::Memory;
 use freefall_app_core::mic;
 use freefall_app_core::mic_check::MicCheck;
 use freefall_app_core::onboarding::Flow;
 use freefall_app_core::os::AppEntry;
 use freefall_app_core::os::{self, BackendFactory, FakeFactory, OsFactory};
 use freefall_app_core::overlay::OverlayModel;
-use freefall_app_core::settings::{SettingsStore, Speech, UNREAD_COPY};
+use freefall_app_core::settings::{Settings, SettingsStore, Speech, UNREAD_COPY};
 use freefall_app_core::speech::{self, Voice};
 use freefall_app_core::stop::{self, Stops};
 use freefall_app_core::voice::Ptt;
@@ -212,6 +213,11 @@ fn lost_brain(error: &str) -> bool {
     ["cannot reach the brain", "brain closed the session"]
         .iter()
         .any(|x| error.contains(x))
+}
+
+/// Memory follows its switch, and keeps nothing before setup is over.
+pub(crate) fn sync_memory(bridge: &Bridge, s: &Settings) {
+    bridge.memory().set_on(s.memory_on && s.onboarded);
 }
 
 struct Sink {
@@ -790,6 +796,8 @@ fn main() {
             extra::speech_remove,
             extra::history_list,
             extra::history_clear,
+            extra::memory_list,
+            extra::memory_clear,
             extra::notes,
             extra::update_check,
             extra::permissions_check,
@@ -860,6 +868,12 @@ fn main() {
                     log: log.clone(),
                 }),
             );
+            let bridge = bridge.with_memory(if fake {
+                Memory::in_memory()
+            } else {
+                Memory::open_default()
+            });
+            sync_memory(&bridge, &settings.get());
             let ptt = Ptt::new(bridge.clone(), microphone);
             let another = || -> Box<dyn mic::Microphone> {
                 if fake {

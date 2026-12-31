@@ -18,6 +18,7 @@ const who = computed(() => props.view.recipients.join(', '))
   <dl class="facts panel" :class="{ flat }" data-testid="share">
     <div><dt>{{ t('share.screen') }}</dt><dd>{{ t('share.screen.text') }}</dd></div>
     <div><dt>{{ t('share.request') }}</dt><dd>{{ request }}</dd></div>
+    <div v-if="view.settings.memory_on"><dt>{{ t('share.memory') }}</dt><dd>{{ t('share.memory.text') }}</dd></div>
     <div>
       <dt>{{ t('share.to') }}</dt>
       <dd data-testid="share-who"><template v-if="view.own_brain">{{ t('share.own_brain') }}</template><span v-else-if="who" class="ic"><BrandMark :id="view.settings.provider" />{{ who }}</span><template v-else>{{ t('share.nobody') }}</template></dd>

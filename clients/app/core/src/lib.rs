@@ -6,6 +6,7 @@
 //!   brain with the OS backend for this platform (or the fakes).
 //! - [`keys`]: provider keys in the OS credential store, handed to the brain
 //!   only as environment.
+//! - [`memory`]: recent tasks and stated preferences, for the model the user chose.
 //! - [`log`]: a small log for problem reports, without anything the user typed or asked.
 //! - [`overlay`]: the companion overlay and confirm pill model.
 //! - [`stop`]: Stop, wherever it is pressed.
@@ -22,6 +23,7 @@ pub mod hotkey;
 pub mod i18n;
 pub mod keys;
 pub mod log;
+pub mod memory;
 pub mod mic;
 pub mod mic_check;
 pub mod models;

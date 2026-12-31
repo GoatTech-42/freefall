@@ -8,6 +8,7 @@ import ModelSettings from './ModelSettings.vue'
 import DisplaySettings from './DisplaySettings.vue'
 import HiddenApps from './HiddenApps.vue'
 import MoreGroup from './MoreGroup.vue'
+import MemoryPanel from './MemoryPanel.vue'
 import NotesPanel from './NotesPanel.vue'
 import SelectMenu from './SelectMenu.vue'
 import ShareFacts from './ShareFacts.vue'
@@ -148,6 +149,9 @@ async function checkUpdate() {
       <template v-else-if="tab === 'privacy'">
         <h2 class="grph">{{ t('share.title') }}</h2>
         <ShareFacts :view="view" flat />
+        <h2 class="grph">{{ t('memory.title') }}</h2>
+        <SwitchRow data-testid="memory-switch" :on="view.settings.memory_on" :label="t('memory.on')" :hint="t('memory.hint')" @toggle="(v) => set({ memory_on: v })" />
+        <MemoryPanel :api="api" />
         <h2 class="grph">{{ t('privacy.notes') }}</h2>
         <p class="mute sm">{{ t('privacy.notes.hint') }}</p>
         <NotesPanel :api="api" />

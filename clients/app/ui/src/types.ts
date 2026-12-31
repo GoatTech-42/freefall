@@ -119,6 +119,7 @@ export interface Settings {
   consent_recipients: string[]
   private_app: string
   drive_consent: boolean
+  memory_on: boolean
   /** The key of the display to share; '' = the main one. */
   display: string
   /** Programs that are black in every picture. */
@@ -211,4 +212,10 @@ export interface OnboardingView {
   can_continue: boolean
   can_back: boolean
   may_send: boolean
+}
+
+/** What the app remembers for the model (`~/.freefall/memory.json`). */
+export interface Memory {
+  tasks: { text: string }[]
+  preferences: { text: string }[]
 }

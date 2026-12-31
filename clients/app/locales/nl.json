@@ -452,5 +452,12 @@
   "layout.one-box": "Eén vak",
   "layout.one-box.hint": "Het verzoekvak staat bovenaan, met de laatste taak eronder.",
   "layout.conversation": "Gesprek",
-  "layout.conversation.hint": "Verzoeken en antwoorden staan onder elkaar. Het vak blijft onderaan."
+  "layout.conversation.hint": "Verzoeken en antwoorden staan onder elkaar. Het vak blijft onderaan.",
+  "memory.title": "Geheugen",
+  "memory.on": "Onthoud mijn recente taken en voorkeuren",
+  "memory.hint": "Blijft op deze computer en gaat mee naar je model, zodat het kan doorgaan waar je was.",
+  "memory.clear": "Alles vergeten",
+  "memory.empty": "Nog niets onthouden.",
+  "share.memory": "Je geheugen",
+  "share.memory.text": "Een korte lijst van je recente taken en voorkeuren. Uit te zetten in Instellingen, Privacy."
 }

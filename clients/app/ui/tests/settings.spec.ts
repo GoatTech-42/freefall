@@ -17,6 +17,22 @@ describe('SettingsView', () => {
     return { ...m, w: mount(SettingsView, { props: { api: m.api, view: v, tab, 'onUpdate:tab': () => {} }, attachTo: document.body }) }
   }
 
+  it('shows what is remembered, forgets it on request, and turns memory off', async () => {
+    let tasks = [{ text: 'open Notepad' }]
+    const { api, w } = mountIt('privacy', {
+      memoryList: vi.fn(async () => ({ tasks, preferences: [{ text: 'I use Arc' }] })),
+      memoryClear: vi.fn(async () => { tasks = [] }),
+    })
+    await flushPromises()
+    expect(w.get('[data-testid="memory-list"]').text()).toContain('open Notepad')
+    expect(w.get('[data-testid="share"]').text()).toContain('Your memory')
+    await w.get('[data-testid="memory-clear"]').trigger('click')
+    await flushPromises()
+    expect(api.memoryClear).toHaveBeenCalledOnce()
+    await w.get('[data-testid="memory-switch"]').trigger('click')
+    expect(api.settingsSet).toHaveBeenCalledWith({ memory_on: false })
+    w.unmount()
+  })
   it('the arrow and the title are one back button', async () => {
     const { w } = mountIt('model')
     const back = w.get('[data-testid="back"]')

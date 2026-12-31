@@ -3,7 +3,7 @@
 import { invoke } from '@tauri-apps/api/core'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import type {
-  AppEntry, AppError, Boot, BrainStatus, ChatgptSignIn, DisplayEntry, HistoryEntry, KeyVerdict, Mics, NotesAnswer, OnboardingView, OverlayModel,
+  AppEntry, AppError, Boot, BrainStatus, ChatgptSignIn, DisplayEntry, HistoryEntry, Memory, KeyVerdict, Mics, NotesAnswer, OnboardingView, OverlayModel,
   PermissionRow, SettingsView, SpeechProgress, SpeechStatus, TaskInfo,
 } from './types'
 
@@ -42,6 +42,8 @@ export const api = {
   historyList: () => invoke<HistoryEntry[]>('history_list'),
   historyRemove: (uid: string) => invoke<void>('history_remove', { uid }),
   historyClear: () => invoke<void>('history_clear'),
+  memoryList: () => invoke<Memory>('memory_list'),
+  memoryClear: () => invoke<void>('memory_clear'),
   notes: (action: 'list' | 'add' | 'remove', appName?: string, note?: string) =>
     invoke<NotesAnswer>('notes', { action, appName: appName ?? null, note: note ?? null }),
   updateCheck: () => invoke<{ status: string; version?: string; error?: string }>('update_check'),

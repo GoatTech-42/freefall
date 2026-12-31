@@ -289,7 +289,7 @@ KILL_POLL_S = 0.1
 DECIDE_TIMEOUT_S = 8.0
 # A local vision model answering the done check can take far longer than a
 # hosted one, and it may have to wait for the planner on the same server.
-LOCAL_DECIDE_TIMEOUT_S = 90.0
+LOCAL_DECIDE_TIMEOUT_S = 240.0
 
 
 def decide_timeout_s(decider) -> float:

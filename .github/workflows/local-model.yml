@@ -17,6 +17,8 @@ jobs:
     env:
       # Must be set where `ollama serve` starts; its default cuts the prompt short.
       OLLAMA_CONTEXT_LENGTH: "16384"
+      # Logs any call that blocks the brain's event loop.
+      PYTHONASYNCIODEBUG: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -42,7 +44,7 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force "$HOME\.config\freefall" | Out-Null
-          Set-Content "$HOME\.config\freefall\config.toml" "drive_allowed = true`nmax_seconds = 1500`nmax_turns = 25"
+          Set-Content "$HOME\.config\freefall\config.toml" "drive_allowed = true`nmax_seconds = 1500`nmax_turns = 25`nlog_sessions = true"
           $brain = Start-Process freefall -ArgumentList 'serve','--provider','ollama:${{ matrix.model }}','--decider','structured:ollama:${{ matrix.model }}' -PassThru -RedirectStandardOutput brain.log -RedirectStandardError brain.err
           Start-Sleep 15
           Add-Type -AssemblyName System.Windows.Forms,System.Drawing

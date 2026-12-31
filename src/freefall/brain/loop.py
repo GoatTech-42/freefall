@@ -297,6 +297,8 @@ def decide_timeout_s(decider) -> float:
     if str(getattr(decider, "name", "")).startswith(("structured:ollama", "split:structured:ollama")):
         return LOCAL_DECIDE_TIMEOUT_S
     return DECIDE_TIMEOUT_S
+
+
 # The longest wait before the one retry of the done check, whatever a
 # server's Retry-After says: a large value must not hold the step.
 DONE_RETRY_MAX_WAIT_S = 5.0

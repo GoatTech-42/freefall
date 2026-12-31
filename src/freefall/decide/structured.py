@@ -104,6 +104,9 @@ is your own estimate for that question, from 0 (surely no) to 1 (surely yes)."""
 class StructuredDecider:
     def __init__(self, provider: Provider):
         self.provider = provider
+        # A small local model often breaks the JSON when asked several questions.
+        if getattr(provider, "vendor", "") == "ollama":
+            provider.json_only = True
         self.name = f"structured:{provider.name}"
 
     async def decide(self, questions: list[Question], *, text="", images=(), state=None):

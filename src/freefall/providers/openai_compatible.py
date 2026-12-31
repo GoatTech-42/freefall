@@ -96,6 +96,8 @@ class OpenAICompatibleProvider:
     supports_images = True
     supports_audio_in = False
     vendor = "openai-compatible"
+    # Set by the structured decider on Ollama: the reply must be valid JSON.
+    json_only = False
 
     def __init__(
         self,
@@ -139,6 +141,8 @@ class OpenAICompatibleProvider:
             p.update(OLLAMA_THINK_OFF)
         elif self.reasoning_effort:
             p["reasoning_effort"] = self.reasoning_effort
+        if self.json_only:
+            p["response_format"] = {"type": "json_object"}
         return p
 
     async def stream(

@@ -64,3 +64,13 @@ def test_part_done_questions_reach_the_model_when_the_rest_is_local():
     assert len(qs) == 3
     asyncio.run(SplitDecider(half("model"), half("local")).decide(qs))
     assert asked == {"model": [q.name for q in qs]}
+
+
+def test_a_local_decider_asks_ollama_for_valid_json():
+    from freefall.decide.structured import StructuredDecider
+    from freefall.providers import get_provider
+
+    local = get_provider("ollama:qwen2.5vl:7b", Config())
+    StructuredDecider(local)
+    assert local.payload([], [], 800)["response_format"] == {"type": "json_object"}
+    assert "response_format" not in get_provider("ollama:qwen2.5vl:7b", Config()).payload([], [], 800)
